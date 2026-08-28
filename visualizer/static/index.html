@@ -5,13 +5,33 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>🏆 HEXUDON Procon 2026 - Đấu Trường Thi Đấu & Điều Hành Trận Đấu</title>
   <link rel="stylesheet" href="/static/style.css">
+  <style>
+    .agent-roles-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
+      gap: 6px;
+      margin-top: 6px;
+    }
+    .agent-role-card {
+      background: #1e293b;
+      padding: 6px;
+      border-radius: 6px;
+      font-size: 11px;
+      border: 1px solid #334155;
+    }
+    .agent-role-card select {
+      margin-top: 3px;
+      font-size: 11px;
+      padding: 3px;
+    }
+  </style>
 </head>
 <body>
   <div class="layout">
     <header class="header">
       <div class="header-content">
         <h1>🍜 HEXUDON Procon 2026 - Tournament Arena Dashboard</h1>
-        <p>Hệ Thống Thiết Lập, Điều Hành & Chấm Điểm Trực Tiếp Đa Đội (2 – 8 Đội Thi Đấu Đồng Thời)</p>
+        <p>Tùy Biến Chỉ Định Loại Tác Nhân (2 – 8 Xe: Tuần Tra / Tiếp Tế) & Đấu Trường Đa Đội</p>
       </div>
       <div class="server-badge">
         <span class="status-dot"></span> Server: <strong>SẴN SÀNG (Port 8000)</strong>
@@ -35,7 +55,7 @@
       <!-- Right Column: Tournament Setup & Live Leaderboard -->
       <div class="sidebar">
         <div class="panel">
-          <h3>⚙️ 1. Thiết Lập Cấu Hình Trận Đấu</h3>
+          <h3>⚙️ 1. Cấu Hình Bản Đồ & Trận Đấu</h3>
           <div class="grid-2">
             <div class="form-group">
               <label>Kích thước Map:</label>
@@ -52,7 +72,7 @@
                 <option value="3">3 Ngày</option>
                 <option value="4" selected>4 Ngày</option>
                 <option value="5">5 Ngày</option>
-                <option value="7">7 Ngày (Vòng Chung Kết)</option>
+                <option value="7">7 Ngày (Chung Kết)</option>
               </select>
             </div>
           </div>
@@ -62,21 +82,27 @@
               <input type="number" id="inputSteps" value="25" min="15" max="50">
             </div>
             <div class="form-group">
-              <label>Số xe / Đội:</label>
-              <select id="selectAgents">
-                <option value="4" selected>4 Xe (1 Tiếp Tế + 3 Tuần Tra)</option>
-                <option value="6">6 Xe (1 Tiếp Tế + 5 Tuần Tra)</option>
-                <option value="8">8 Xe (1 Tiếp Tế + 7 Tuần Tra)</option>
+              <label>Số lượng Xe:</label>
+              <select id="selectAgents" onchange="onFleetSizeChange()">
+                <option value="2">2 Xe</option>
+                <option value="4" selected>4 Xe</option>
+                <option value="6">6 Xe</option>
+                <option value="8">8 Xe (Tối đa)</option>
               </select>
             </div>
           </div>
         </div>
 
         <div class="panel">
-          <h3>👥 2. Danh Sách Đội Thi Đấu (2 – 8 Đội)</h3>
-          <div id="teamsContainer" class="teams-list">
-            <!-- Dynamically populated team rows -->
+          <h3>🚗 2. Chỉ Định Loại Tác Nhân Cho Từng Vị Trí</h3>
+          <div id="agentRolesContainer" class="agent-roles-grid">
+            <!-- Dynamically populated per agent -->
           </div>
+        </div>
+
+        <div class="panel">
+          <h3>👥 3. Danh Sách Đội Thi Đấu (2 – 8 Đội)</h3>
+          <div id="teamsContainer" class="teams-list"></div>
           <button id="btnAddTeam" class="btn-secondary">+ Thêm Đội Đối Thủ</button>
         </div>
 
@@ -85,9 +111,9 @@
         </div>
 
         <div class="panel">
-          <h3>🏆 3. Bảng Xếp Hạng & Điểm Số Trực Tiếp</h3>
+          <h3>🏆 4. Bảng Xếp Hạng Trực Tiếp</h3>
           <div id="leaderboardContainer">
-            <em style="color:#94a3b8; font-size:12px;">Nhấn "BẮT ĐẦU GIẢI ĐẤU" để thi đấu và cập nhật bảng xếp hạng...</em>
+            <em style="color:#94a3b8; font-size:12px;">Nhấn "BẮT ĐẦU GIẢI ĐẤU" để thi đấu...</em>
           </div>
         </div>
       </div>

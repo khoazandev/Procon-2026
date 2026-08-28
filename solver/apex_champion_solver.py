@@ -1,7 +1,7 @@
 from enum import Enum
 from core.simulator import SimulationEngine
 from core.agent import AgentType, AgentAction, AgentActionType, AgentState
-from solver.flying_rendezvous import plan_flying_rendezvous
+from solver.flying_rendezvous import plan_multi_flying_rendezvous
 from solver.traffic_sabotage import detect_chokepoints_and_plan_sabotage, plan_sabotage_route
 from solver.mcmf_vrp_optimizer import solve_mcmf_vrp_daily_plan
 from solver.evolutionary_optimizer import StrategyGenome, ParameterizedEvolutionarySolver
@@ -15,7 +15,7 @@ class ApexChampionSolver:
     """
     The Apex Grandmaster Championship Solver.
     Integrates all 4 top-tier weapons:
-    1. Flying Rendezvous (Tiếp tế lướt không dừng)
+    1. Multi-Fleet Flying Rendezvous (Hỗ trợ tùy ý 1, 2, 3... xe tiếp tế và bất kỳ số lượng xe tuần tra)
     2. Traffic Sabotage (Gài bẫy kẹt xe đối thủ)
     3. MCMF VRP (Quy hoạch toàn cục tối ưu toán học)
     4. Tactical Mode Switching (Chuyển đổi chiến thuật tác chiến tức thì)
@@ -45,18 +45,15 @@ class ApexChampionSolver:
         if self.mode == TacticalPlanMode.PLAN_BRAVO_SABOTAGE and engine.current_day == 1 and refuels:
             chokepoints = detect_chokepoints_and_plan_sabotage(game_map, num_teams=8)
             if chokepoints:
-                refuel_actions = plan_sabotage_route(game_map, refuels[0], chokepoints, max_steps)
-                # Patrol cars proceed with standard hunting
                 base_plan = self.base_solver.plan_day(engine)
-                base_plan[refuels[0].agent_id] = refuel_actions
+                # First refuel executes sabotage, others assist
+                for r in refuels:
+                    base_plan[r.agent_id] = plan_sabotage_route(game_map, r, chokepoints, max_steps)
                 return base_plan
 
-        # Tactical Branch 2: Plan Alpha (Flying Rendezvous Blitzkrieg)
-        if self.mode == TacticalPlanMode.PLAN_ALPHA_BLITZ and refuels:
-            refuel_actions, patrol_plans = plan_flying_rendezvous(game_map, refuels[0], patrols, max_steps)
-            plans = dict(patrol_plans)
-            plans[refuels[0].agent_id] = refuel_actions
-            return plans
+        # Tactical Branch 2: Plan Alpha (Multi-Fleet Flying Rendezvous Blitzkrieg)
+        if self.mode == TacticalPlanMode.PLAN_ALPHA_BLITZ:
+            return plan_multi_flying_rendezvous(game_map, refuels, patrols, max_steps)
 
         # Tactical Branch 3: Plan Charlie / Standard Evolved Baseline
         return self.base_solver.plan_day(engine)

@@ -30,6 +30,34 @@ let teamsList = [
   { name: "Team 4 (⚡ Greedy Baseline)", solver_key: "greedy_baseline" }
 ];
 
+let agentRoles = ["REFUEL", "PATROL", "PATROL", "PATROL"];
+
+function onFleetSizeChange() {
+  const count = parseInt(document.getElementById("selectAgents").value);
+  while (agentRoles.length < count) {
+    agentRoles.push("PATROL");
+  }
+  agentRoles = agentRoles.slice(0, count);
+  renderAgentRolesUI();
+}
+
+function renderAgentRolesUI() {
+  const container = document.getElementById("agentRolesContainer");
+  container.innerHTML = agentRoles.map((role, idx) => `
+    <div class="agent-role-card">
+      <div><strong>Vị trí #${idx}</strong></div>
+      <select onchange="updateAgentRole(${idx}, this.value)">
+        <option value="PATROL" ${role === 'PATROL' ? 'selected' : ''}>🚗 Xe Tuần Tra</option>
+        <option value="REFUEL" ${role === 'REFUEL' ? 'selected' : ''}>⛽ Xe Tiếp Tế</option>
+      </select>
+    </div>
+  `).join("");
+}
+
+function updateAgentRole(idx, val) {
+  agentRoles[idx] = val;
+}
+
 function renderTeamsUI() {
   const container = document.getElementById("teamsContainer");
   container.innerHTML = teamsList.map((team, idx) => `
@@ -94,7 +122,7 @@ function drawHexagon(cx, cy, radius, fillColor, strokeColor = "#1e293b", lineWid
 
 function renderMap(data) {
   if (!data) return;
-  const { width, height, terrain_grid, spots, agent_positions, road_states } = data;
+  const { width, height, terrain_grid, spots, agent_positions, road_states, agent_types } = data;
 
   const totalWidth = 70 + (width + 0.5) * SQRT3 * HEX_RADIUS;
   const totalHeight = 70 + (height * 1.5 + 0.5) * HEX_RADIUS;
@@ -157,13 +185,13 @@ function renderMap(data) {
     }
   }
 
-  // Draw Agents
+  // Draw Agents with designated types
   agent_positions.forEach((pos, idx) => {
     const x = pos % width;
     const y = Math.floor(pos / width);
     const { cx, cy } = getHexCenter(x, y, HEX_RADIUS);
 
-    const isRefuel = idx === 0;
+    const isRefuel = agent_types ? (agent_types[idx] === "REFUEL") : (agentRoles[idx] === "REFUEL");
     ctx.beginPath();
     ctx.arc(cx, cy, 11, 0, 2 * Math.PI);
     ctx.fillStyle = isRefuel ? "#8b5cf6" : "#3b82f6";
@@ -175,7 +203,7 @@ function renderMap(data) {
     ctx.fillStyle = "#ffffff";
     ctx.font = "bold 9px sans-serif";
     ctx.textAlign = "center";
-    ctx.fillText(isRefuel ? "⛽R" : `P${idx}`, cx, cy + 3);
+    ctx.fillText(isRefuel ? `⛽R${idx}` : `P${idx}`, cx, cy + 3);
   });
 }
 
@@ -189,7 +217,7 @@ async function startTournament() {
   lbContainer.innerHTML = `<div style="color:#38bdf8; font-size:12px;">⏳ Đang khởi tạo trận đấu & chạy mô phỏng ${teamsList.length} đội...</div>`;
 
   try {
-    // 1. Create Match
+    // 1. Create Match with customized agent_types
     const createRes = await fetch("/api/match/create", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -202,6 +230,7 @@ async function startTournament() {
         num_days: days,
         steps_per_day: steps,
         seed: Math.floor(Math.random() * 100000),
+        agent_types: agentRoles,
         teams: teamsList
       })
     });
@@ -241,6 +270,7 @@ document.getElementById("btnAddTeam").addEventListener("click", addTeam);
 document.getElementById("btnStartTournament").addEventListener("click", startTournament);
 
 window.addEventListener("load", () => {
+  renderAgentRolesUI();
   renderTeamsUI();
   startTournament();
 });

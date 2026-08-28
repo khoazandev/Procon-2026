@@ -48,7 +48,8 @@ class CreateMatchRequest(BaseModel):
     num_days: int = 4
     steps_per_day: int = 25
     seed: int = 42
-    teams: list[dict]  # [{"name": "Team 1", "solver_key": "apex_alpha_blitz"}, ...]
+    agent_types: list[str] | None = None  # e.g. ["REFUEL", "PATROL", "PATROL", "PATROL"]
+    teams: list[dict]
 
 active_matches = {}
 
@@ -56,8 +57,8 @@ active_matches = {}
 def get_status():
     return {
         "status": "ok",
-        "version": "4.0.0",
-        "arena_mode": "Championship Grand Arena with 4 Secret Weapons",
+        "version": "5.0.0",
+        "arena_mode": "Arbitrary Multi-Fleet Composition Tournament Arena",
         "available_solvers": {k: v[0] for k, v in AVAILABLE_SOLVERS.items()},
     }
 
@@ -106,6 +107,9 @@ def api_create_match(req: CreateMatchRequest):
     solvers = {}
     teams_agents = {}
 
+    # Parse custom agent types if provided
+    specified_types = req.agent_types or []
+
     for idx, t in enumerate(req.teams, start=1):
         team_name = t.get("name", f"Team_{idx}")
         solver_key = t.get("solver_key", "apex_alpha_blitz")
@@ -114,7 +118,11 @@ def api_create_match(req: CreateMatchRequest):
 
         t_agents = {}
         for i, pos in enumerate(agent_positions):
-            atype = AgentType.REFUEL if i == 0 else AgentType.PATROL
+            if i < len(specified_types):
+                atype = AgentType.REFUEL if specified_types[i] == "REFUEL" else AgentType.PATROL
+            else:
+                atype = AgentType.REFUEL if i == 0 else AgentType.PATROL
+
             fuel = 999 if atype == AgentType.REFUEL else 12
             t_agents[i] = AgentState(agent_id=i, agent_type=atype, cell_id=pos, fuel=fuel, max_fuel=fuel)
         teams_agents[team_name] = t_agents
@@ -146,6 +154,10 @@ def api_create_match(req: CreateMatchRequest):
                 for s in game_map.spots.values()
             ],
             "agent_positions": agent_positions,
+            "agent_types": [
+                "REFUEL" if teams_agents[list(teams_agents.keys())[0]][i].agent_type == AgentType.REFUEL else "PATROL"
+                for i in range(len(agent_positions))
+            ],
         },
     }
 
