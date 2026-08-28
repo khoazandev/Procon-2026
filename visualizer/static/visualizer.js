@@ -24,10 +24,10 @@ const CHAIN_COLORS = [
 
 // Initial default teams
 let teamsList = [
-  { name: "Team 1 (AI Quán Quân)", solver_key: "adaptive_champion" },
-  { name: "Team 2 (Tham Lam Alpha)", solver_key: "greedy_baseline" },
-  { name: "Team 3 (Bất Khả Chiến Bại)", solver_key: "invincible_fast" },
-  { name: "Team 4 (Siêu Tầm Xa)", solver_key: "supreme_range" }
+  { name: "Team 1 (👑 APEX Plan Alpha Blitz)", solver_key: "apex_alpha_blitz" },
+  { name: "Team 2 (💣 APEX Plan Bravo Sabotage)", solver_key: "apex_bravo_sabotage" },
+  { name: "Team 3 (🔥 Invincible Fast AI)", solver_key: "invincible_fast" },
+  { name: "Team 4 (⚡ Greedy Baseline)", solver_key: "greedy_baseline" }
 ];
 
 function renderTeamsUI() {
@@ -36,11 +36,12 @@ function renderTeamsUI() {
     <div class="team-row">
       <input type="text" value="${team.name}" onchange="updateTeamName(${idx}, this.value)">
       <select onchange="updateTeamSolver(${idx}, this.value)">
+        <option value="apex_alpha_blitz" ${team.solver_key === 'apex_alpha_blitz' ? 'selected' : ''}>⚡ APEX Plan Alpha (Tấn Công Tiếp Tế Lướt)</option>
+        <option value="apex_bravo_sabotage" ${team.solver_key === 'apex_bravo_sabotage' ? 'selected' : ''}>💣 APEX Plan Bravo (Gài Bẫy Kẹt Xe Đối Thủ)</option>
+        <option value="apex_charlie_range" ${team.solver_key === 'apex_charlie_range' ? 'selected' : ''}>🛡️ APEX Plan Charlie (Phòng Thủ Tầm Xa)</option>
         <option value="adaptive_champion" ${team.solver_key === 'adaptive_champion' ? 'selected' : ''}>👑 Adaptive Champion</option>
         <option value="invincible_fast" ${team.solver_key === 'invincible_fast' ? 'selected' : ''}>🔥 Invincible Fast</option>
         <option value="supreme_range" ${team.solver_key === 'supreme_range' ? 'selected' : ''}>🛡️ Supreme Range</option>
-        <option value="two_phase_sweeper" ${team.solver_key === 'two_phase_sweeper' ? 'selected' : ''}>📦 Ultimate Sweeper</option>
-        <option value="standard_lns" ${team.solver_key === 'standard_lns' ? 'selected' : ''}>🤖 Standard LNS</option>
         <option value="greedy_baseline" ${team.solver_key === 'greedy_baseline' ? 'selected' : ''}>⚡ Greedy Baseline</option>
       </select>
       ${teamsList.length > 2 ? `<button class="btn-remove-team" onclick="removeTeam(${idx})">✕</button>` : ''}
@@ -122,7 +123,7 @@ function renderMap(data) {
         fillColor = ROAD_STATE_COLORS[rstate] || "#475569";
         if (rstate === 2) {
           strokeColor = "#f87171";
-          lineWidth = 2.2;
+          lineWidth = 2.4;
         } else if (rstate === 1) {
           strokeColor = "#fde047";
           lineWidth = 1.8;

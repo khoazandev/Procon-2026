@@ -11,6 +11,7 @@ from core.agent import AgentType, AgentState, AgentActionType
 from core.terrain import TerrainType, RoadState
 from mock_server.map_generator import generate_benchmark_map
 from mock_server.multi_team_engine import MultiTeamSimulationEngine
+from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
 from solver.adaptive_live_solver import AdaptiveLiveTournamentSolver
 from solver.invincible_solver import InvincibleStochasticFastSolver
 from solver.supreme_solver import SupremeAdaptiveSolver
@@ -21,11 +22,12 @@ from solver.baseline_solver import BaselineSolver
 app = FastAPI(title="HEXUDON Procon Tournament Arena Server")
 
 AVAILABLE_SOLVERS = {
-    "adaptive_champion": ("👑 AI Quán Quân Thích Ứng (OURS)", AdaptiveLiveTournamentSolver),
-    "invincible_fast": ("🔥 AI Bất Khả Chiến Bại (Invincible Fast)", InvincibleStochasticFastSolver),
+    "apex_alpha_blitz": ("⚡ APEX Plan Alpha (Tấn Công Tiếp Tế Lướt)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ)),
+    "apex_bravo_sabotage": ("💣 APEX Plan Bravo (Gài Bẫy Kẹt Xe Đối Thủ)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_BRAVO_SABOTAGE)),
+    "apex_charlie_range": ("🛡️ APEX Plan Charlie (Phòng Thủ Siêu Tầm Xa)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_CHARLIE_RANGE)),
+    "adaptive_champion": ("👑 AI Quán Quân Thích Ứng (Adaptive)", AdaptiveLiveTournamentSolver),
+    "invincible_fast": ("🔥 AI Bất Khả Chiến Bại (Invincible)", InvincibleStochasticFastSolver),
     "supreme_range": ("🛡️ AI Siêu Tầm Xa Đồng Bằng (Supreme)", SupremeAdaptiveSolver),
-    "two_phase_sweeper": ("📦 AI Quét Kho Hai Pha (Ultimate)", UltimateChampionSolver),
-    "standard_lns": ("🤖 AI LNS Tiêu Chuẩn (Standard)", LNSSolver),
     "greedy_baseline": ("⚡ Đối Thủ Tham Lam (Greedy Baseline)", BaselineSolver),
 }
 
@@ -46,7 +48,7 @@ class CreateMatchRequest(BaseModel):
     num_days: int = 4
     steps_per_day: int = 25
     seed: int = 42
-    teams: list[dict]  # [{"name": "Team 1", "solver_key": "adaptive_champion"}, ...]
+    teams: list[dict]  # [{"name": "Team 1", "solver_key": "apex_alpha_blitz"}, ...]
 
 active_matches = {}
 
@@ -54,8 +56,8 @@ active_matches = {}
 def get_status():
     return {
         "status": "ok",
-        "version": "3.0.0",
-        "arena_mode": "Multi-Team Tournament Web Platform",
+        "version": "4.0.0",
+        "arena_mode": "Championship Grand Arena with 4 Secret Weapons",
         "available_solvers": {k: v[0] for k, v in AVAILABLE_SOLVERS.items()},
     }
 
@@ -106,9 +108,9 @@ def api_create_match(req: CreateMatchRequest):
 
     for idx, t in enumerate(req.teams, start=1):
         team_name = t.get("name", f"Team_{idx}")
-        solver_key = t.get("solver_key", "adaptive_champion")
-        solver_cls = AVAILABLE_SOLVERS.get(solver_key, AVAILABLE_SOLVERS["adaptive_champion"])[1]
-        solvers[team_name] = solver_cls()
+        solver_key = t.get("solver_key", "apex_alpha_blitz")
+        solver_factory = AVAILABLE_SOLVERS.get(solver_key, AVAILABLE_SOLVERS["apex_alpha_blitz"])[1]
+        solvers[team_name] = solver_factory()
 
         t_agents = {}
         for i, pos in enumerate(agent_positions):
@@ -129,7 +131,6 @@ def api_create_match(req: CreateMatchRequest):
         "solvers": solvers,
         "current_day": 0,
         "total_days": req.num_days,
-        "match_history": [],
         "initial_map": {
             "width": game_map.width,
             "height": game_map.height,
