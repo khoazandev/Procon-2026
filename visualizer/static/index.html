@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>HEXUDON - Procon 2026 Visualizer</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div class="app-container">
+    <header class="header">
+      <div class="title-section">
+        <h1>🍜 HEXUDON Visualizer</h1>
+        <span class="badge">NAPROCK 18th Procon</span>
+      </div>
+      <div class="controls-bar">
+        <button id="btnGenerate" class="btn btn-primary">Generate New Map</button>
+        <label>Map Size:
+          <select id="selectSize">
+            <option value="8">8x8</option>
+            <option value="12" selected>12x12</option>
+            <option value="16">16x16</option>
+            <option value="20">20x20</option>
+          </select>
+        </label>
+        <label>Agents:
+          <select id="selectAgents">
+            <option value="3">3 Agents</option>
+            <option value="4" selected>4 Agents</option>
+            <option value="6">6 Agents</option>
+            <option value="8">8 Agents</option>
+          </select>
+        </label>
+      </div>
+    </header>
+
+    <main class="main-content">
+      <div class="canvas-container">
+        <canvas id="hexCanvas"></canvas>
+      </div>
+
+      <aside class="sidebar">
+        <div class="panel">
+          <h3>🗺️ Map Legend</h3>
+          <div class="legend-grid">
+            <div class="legend-item"><span class="color-box plain"></span> Plain (2 steps, 1 fuel)</div>
+            <div class="legend-item"><span class="color-box mountain"></span> Mountain (3 steps, 2 fuel)</div>
+            <div class="legend-item"><span class="color-box pond"></span> Pond (Impassable)</div>
+            <div class="legend-item"><span class="color-box road-smooth"></span> Road: Smooth (1 step)</div>
+            <div class="legend-item"><span class="color-box road-congested"></span> Road: Congested (2 steps)</div>
+            <div class="legend-item"><span class="color-box road-jam"></span> Road: Jam (4 steps)</div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>🍜 Franchise Chains & Spots</h3>
+          <div id="spotsList" class="spots-list">
+            <em>No map loaded.</em>
+          </div>
+        </div>
+
+        <div class="panel">
+          <h3>🚗 Fleet Status</h3>
+          <div id="fleetList" class="fleet-list">
+            <em>No agents active.</em>
+          </div>
+        </div>
+      </aside>
+    </main>
+  </div>
+  <script src="/static/visualizer.js"></script>
+</body>
+</html>
