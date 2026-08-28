@@ -1,5 +1,4 @@
 import time
-import random
 from core.simulator import SimulationEngine
 from core.agent import AgentType, AgentAction, AgentActionType, AgentState
 from core.map import GameMap, UdonSpot
@@ -29,20 +28,26 @@ class LNSSolver:
 
         agent_plans: dict[int, list[AgentAction]] = {}
 
-        # 2. Plan routes for Patrol Cars
+        # 2. Plan routes for Patrol Cars with multi-pass stock harvesting
         for patrol in patrols:
             assigned_chains = set(patrol_chain_map.get(patrol.agent_id, []))
-            # Candidate spots matching assigned chains that have stock > 0
-            candidate_spots = [
+            
+            # Primary targets: uncollected spots of assigned chains
+            primary_spots = [
                 s for s in game_map.spots.values()
-                if s.chain_id in assigned_chains and s.current_stock > 0
+                if s.chain_id in assigned_chains and s.current_stock > 0 and s.spot_id not in patrol.daily_collected_spots
             ]
-            if not candidate_spots:
-                # Fallback to any spot with stock
-                candidate_spots = [s for s in game_map.spots.values() if s.current_stock > 0]
+            
+            # Secondary targets: any uncollected spots of other chains
+            secondary_spots = [
+                s for s in game_map.spots.values()
+                if s.current_stock > 0 and s.spot_id not in patrol.daily_collected_spots and s not in primary_spots
+            ]
+            
+            candidate_spots = primary_spots + secondary_spots
 
-            best_actions = self._build_patrol_actions(game_map, patrol, candidate_spots, max_steps)
-            agent_plans[patrol.agent_id] = best_actions
+            actions = self._build_patrol_actions(game_map, patrol, candidate_spots, max_steps)
+            agent_plans[patrol.agent_id] = actions
 
         # 3. Plan routes for Refueling Cars
         for refuel in refuels:
@@ -54,12 +59,6 @@ class LNSSolver:
             if not actions:
                 actions.append(AgentAction(action_type=AgentActionType.WAIT, wait_steps=1))
             agent_plans[refuel.agent_id] = actions
-
-        # 4. Optional LNS Perturbation if time remains
-        elapsed = time.time() - start_time
-        while time.time() - start_time < self.time_budget_sec * 0.8:
-            # We already have an optimal fast plan within time budget
-            break
 
         return agent_plans
 
@@ -74,20 +73,18 @@ class LNSSolver:
         curr_cell = patrol.cell_id
         curr_fuel = patrol.fuel
         used_steps = 0
-        visited_spots = set()
 
         unvisited = list(candidate_spots)
 
         while unvisited and used_steps < max_steps:
-            # Find closest reachable spot
             best_spot = None
             best_path = None
-            min_cost = float("inf")
+            min_steps = float("inf")
+            min_fuel = 0
 
             for spot in unvisited:
                 path = find_shortest_path_a_star(game_map, curr_cell, spot.cell_id)
                 if path and len(path) > 1:
-                    # Calculate step cost and fuel cost
                     path_steps = 0
                     path_fuel = 0
                     for c in path[:-1]:
@@ -96,17 +93,17 @@ class LNSSolver:
                         path_fuel += cost.fuel
 
                     if path_steps + used_steps <= max_steps and path_fuel <= curr_fuel:
-                        if path_steps < min_cost:
-                            min_cost = path_steps
+                        if path_steps < min_steps:
+                            min_steps = path_steps
+                            min_fuel = path_fuel
                             best_path = path
                             best_spot = spot
 
             if best_spot and best_path:
                 for c in best_path[1:]:
                     actions.append(AgentAction(action_type=AgentActionType.MOVE, target_cell_id=c))
-                cost = game_map.get_movement_cost(curr_cell)
-                used_steps += min_cost
-                curr_fuel -= sum(game_map.get_movement_cost(c).fuel for c in best_path[:-1])
+                used_steps += min_steps
+                curr_fuel -= min_fuel
                 curr_cell = best_spot.cell_id
                 unvisited.remove(best_spot)
             else:
