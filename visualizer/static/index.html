@@ -1,103 +1,94 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="vi">
 <head>
   <meta charset="UTF-8">
-  <title>🍜 HEXUDON Procon-2026 Interactive Canvas Visualizer</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>🏆 HEXUDON Procon 2026 - Đấu Trường Thi Đấu & Điều Hành Trận Đấu</title>
   <link rel="stylesheet" href="/static/style.css">
-  <style>
-    .live-match-btn {
-      background: linear-gradient(135deg, #f59e0b, #ef4444);
-      color: white;
-      font-weight: bold;
-      border: none;
-      padding: 10px 16px;
-      border-radius: 6px;
-      cursor: pointer;
-      margin-top: 10px;
-      width: 100%;
-      transition: transform 0.15s ease;
-    }
-    .live-match-btn:hover {
-      transform: scale(1.02);
-    }
-    .leaderboard-card {
-      background: #1e293b;
-      border-left: 4px solid #10b981;
-      padding: 8px 12px;
-      margin-bottom: 8px;
-      border-radius: 4px;
-    }
-    .traffic-legend {
-      display: flex;
-      gap: 8px;
-      margin-top: 8px;
-      font-size: 11px;
-    }
-    .traffic-badge {
-      padding: 2px 6px;
-      border-radius: 3px;
-      font-weight: bold;
-    }
-  </style>
 </head>
 <body>
   <div class="layout">
     <header class="header">
-      <h1>🍜 HEXUDON Procon 2026 - AI Competition Arena</h1>
-      <p>Odd-r Hexagonal Grid, Dynamic Multi-Day Congestion & Autonomous Fleet Simulator</p>
+      <div class="header-content">
+        <h1>🍜 HEXUDON Procon 2026 - Tournament Arena Dashboard</h1>
+        <p>Hệ Thống Thiết Lập, Điều Hành & Chấm Điểm Trực Tiếp Đa Đội (2 – 8 Đội Thi Đấu Đồng Thời)</p>
+      </div>
+      <div class="server-badge">
+        <span class="status-dot"></span> Server: <strong>SẴN SÀNG (Port 8000)</strong>
+      </div>
     </header>
 
     <div class="main-content">
+      <!-- Left Column: Hex Canvas Viewport -->
       <div class="canvas-container">
-        <canvas id="hexCanvas"></canvas>
-      </div>
-
-      <div class="sidebar">
-        <div class="panel">
-          <h3>⚙️ Cấu Hình Bản Đồ</h3>
-          <div class="form-group">
-            <label>Kích thước (Size):</label>
-            <select id="selectSize">
-              <option value="12">12 x 12 (Mini)</option>
-              <option value="16" selected>16 x 16 (Standard)</option>
-              <option value="24">24 x 24 (Large)</option>
-              <option value="32">32 x 32 (Tournament Max)</option>
-            </select>
-          </div>
-          <div class="form-group">
-            <label>Số lượng Xe (Fleet Size):</label>
-            <select id="selectAgents">
-              <option value="2">2 Xe (1 Tiếp Tế + 1 Tuần Tra)</option>
-              <option value="4" selected>4 Xe</option>
-              <option value="6">6 Xe</option>
-              <option value="8">8 Xe (Tối đa)</option>
-            </select>
-          </div>
-          <button id="btnGenerate" class="btn-primary">🎲 Tạo Bản Đồ Mới</button>
-          <button id="btnLiveMatch" class="live-match-btn">⚔️ Mô Phỏng Đấu Trực Tiếp</button>
-
+        <div class="canvas-toolbar">
+          <span id="mapStatusText">🗺️ Bản đồ: Chưa khởi tạo</span>
           <div class="traffic-legend">
             <span class="traffic-badge" style="background:#475569; color:#38bdf8;">Đường Mượt</span>
             <span class="traffic-badge" style="background:#d97706; color:#ffffff;">Đông Đúc</span>
-            <span class="traffic-badge" style="background:#dc2626; color:#ffffff;">Ùn Tắc (JAM)</span>
+            <span class="traffic-badge" style="background:#dc2626; color:#ffffff;">Ùn Tắc (`JAM`)</span>
+          </div>
+        </div>
+        <canvas id="hexCanvas"></canvas>
+      </div>
+
+      <!-- Right Column: Tournament Setup & Live Leaderboard -->
+      <div class="sidebar">
+        <div class="panel">
+          <h3>⚙️ 1. Thiết Lập Cấu Hình Trận Đấu</h3>
+          <div class="grid-2">
+            <div class="form-group">
+              <label>Kích thước Map:</label>
+              <select id="selectSize">
+                <option value="12">12 x 12</option>
+                <option value="16" selected>16 x 16 (Chuẩn)</option>
+                <option value="24">24 x 24</option>
+                <option value="32">32 x 32 (Đại Đô Thị)</option>
+              </select>
+            </div>
+            <div class="form-group">
+              <label>Số ngày thi:</label>
+              <select id="selectDays">
+                <option value="3">3 Ngày</option>
+                <option value="4" selected>4 Ngày</option>
+                <option value="5">5 Ngày</option>
+                <option value="7">7 Ngày (Vòng Chung Kết)</option>
+              </select>
+            </div>
+          </div>
+          <div class="grid-2">
+            <div class="form-group">
+              <label>Bước/Ngày (Steps):</label>
+              <input type="number" id="inputSteps" value="25" min="15" max="50">
+            </div>
+            <div class="form-group">
+              <label>Số xe / Đội:</label>
+              <select id="selectAgents">
+                <option value="4" selected>4 Xe (1 Tiếp Tế + 3 Tuần Tra)</option>
+                <option value="6">6 Xe (1 Tiếp Tế + 5 Tuần Tra)</option>
+                <option value="8">8 Xe (1 Tiếp Tế + 7 Tuần Tra)</option>
+              </select>
+            </div>
           </div>
         </div>
 
         <div class="panel">
-          <h3>🏆 Bảng Điểm Đấu Trực Tiếp</h3>
-          <div id="matchLeaderboard">
-            <em style="color:#94a3b8; font-size:12px;">Nhấn "Mô Phỏng Đấu Trực Tiếp" để xem kết quả thi đấu...</em>
+          <h3>👥 2. Danh Sách Đội Thi Đấu (2 – 8 Đội)</h3>
+          <div id="teamsContainer" class="teams-list">
+            <!-- Dynamically populated team rows -->
           </div>
+          <button id="btnAddTeam" class="btn-secondary">+ Thêm Đội Đối Thủ</button>
+        </div>
+
+        <div class="panel action-panel">
+          <button id="btnStartTournament" class="btn-start">🚀 BẮT ĐẦU GIẢI ĐẤU (RUN MATCH)</button>
         </div>
 
         <div class="panel">
-          <h3>📍 Danh Sách Điểm Udon (Spots)</h3>
-          <div id="spotsList" class="scroll-list"></div>
-        </div>
-
-        <div class="panel">
-          <h3>🚗 Trạng Thái Đội Xe</h3>
-          <div id="fleetList" class="scroll-list"></div>
+          <h3>🏆 3. Bảng Xếp Hạng & Điểm Số Trực Tiếp</h3>
+          <div id="leaderboardContainer">
+            <em style="color:#94a3b8; font-size:12px;">Nhấn "BẮT ĐẦU GIẢI ĐẤU" để thi đấu và cập nhật bảng xếp hạng...</em>
+          </div>
         </div>
       </div>
     </div>

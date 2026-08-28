@@ -1,18 +1,33 @@
-from fastapi import FastAPI
+import os
+import copy
+import time
+from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-import os
-import copy
+
+from core.map import GameMap, UdonSpot
+from core.agent import AgentType, AgentState, AgentActionType
+from core.terrain import TerrainType, RoadState
 from mock_server.map_generator import generate_benchmark_map
 from mock_server.multi_team_engine import MultiTeamSimulationEngine
-from core.map import GameMap
-from core.agent import AgentType, AgentState, AgentActionType
-from core.terrain import RoadState
 from solver.adaptive_live_solver import AdaptiveLiveTournamentSolver
+from solver.invincible_solver import InvincibleStochasticFastSolver
+from solver.supreme_solver import SupremeAdaptiveSolver
+from solver.champion_solver import UltimateChampionSolver
+from solver.lns_solver import LNSSolver
 from solver.baseline_solver import BaselineSolver
 
-app = FastAPI(title="HEXUDON Visualizer Server")
+app = FastAPI(title="HEXUDON Procon Tournament Arena Server")
+
+AVAILABLE_SOLVERS = {
+    "adaptive_champion": ("👑 AI Quán Quân Thích Ứng (OURS)", AdaptiveLiveTournamentSolver),
+    "invincible_fast": ("🔥 AI Bất Khả Chiến Bại (Invincible Fast)", InvincibleStochasticFastSolver),
+    "supreme_range": ("🛡️ AI Siêu Tầm Xa Đồng Bằng (Supreme)", SupremeAdaptiveSolver),
+    "two_phase_sweeper": ("📦 AI Quét Kho Hai Pha (Ultimate)", UltimateChampionSolver),
+    "standard_lns": ("🤖 AI LNS Tiêu Chuẩn (Standard)", LNSSolver),
+    "greedy_baseline": ("⚡ Đối Thủ Tham Lam (Greedy Baseline)", BaselineSolver),
+}
 
 class GenerateMapRequest(BaseModel):
     width: int = 16
@@ -22,26 +37,30 @@ class GenerateMapRequest(BaseModel):
     num_spots: int = 8
     seed: int | None = 42
 
-class SimulateMatchRequest(BaseModel):
+class CreateMatchRequest(BaseModel):
     width: int = 16
     height: int = 16
     num_agents: int = 4
     num_chains: int = 4
     num_spots: int = 8
-    num_days: int = 3
-    steps_per_day: int = 20
+    num_days: int = 4
+    steps_per_day: int = 25
     seed: int = 42
+    teams: list[dict]  # [{"name": "Team 1", "solver_key": "adaptive_champion"}, ...]
 
-current_map: GameMap | None = None
-current_agent_positions: list[int] = []
+active_matches = {}
 
 @app.get("/api/status")
 def get_status():
-    return {"status": "ok", "version": "2.0.0", "ai_model": "AdaptiveLiveTournamentSolver"}
+    return {
+        "status": "ok",
+        "version": "3.0.0",
+        "arena_mode": "Multi-Team Tournament Web Platform",
+        "available_solvers": {k: v[0] for k, v in AVAILABLE_SOLVERS.items()},
+    }
 
 @app.post("/api/generate_map")
 def api_generate_map(req: GenerateMapRequest):
-    global current_map, current_agent_positions
     game_map, agent_positions = generate_benchmark_map(
         width=req.width,
         height=req.height,
@@ -50,9 +69,6 @@ def api_generate_map(req: GenerateMapRequest):
         num_spots=req.num_spots,
         seed=req.seed,
     )
-    current_map = game_map
-    current_agent_positions = agent_positions
-
     spots_data = [
         {
             "spot_id": s.spot_id,
@@ -63,7 +79,6 @@ def api_generate_map(req: GenerateMapRequest):
         }
         for s in game_map.spots.values()
     ]
-
     return {
         "width": game_map.width,
         "height": game_map.height,
@@ -73,8 +88,8 @@ def api_generate_map(req: GenerateMapRequest):
         "road_states": {str(k): int(v) for k, v in game_map.road_states.items()},
     }
 
-@app.post("/api/simulate_match")
-def api_simulate_match(req: SimulateMatchRequest):
+@app.post("/api/match/create")
+def api_create_match(req: CreateMatchRequest):
     game_map, agent_positions = generate_benchmark_map(
         width=req.width,
         height=req.height,
@@ -84,13 +99,17 @@ def api_simulate_match(req: SimulateMatchRequest):
         seed=req.seed,
     )
 
-    solvers = {
-        "Team_Champion (OURS)": AdaptiveLiveTournamentSolver(),
-        "Team_Rival_Greedy": BaselineSolver(),
-    }
-
+    match_id = f"match_{int(time.time() * 1000)}"
+    
+    solvers = {}
     teams_agents = {}
-    for team_name in solvers.keys():
+
+    for idx, t in enumerate(req.teams, start=1):
+        team_name = t.get("name", f"Team_{idx}")
+        solver_key = t.get("solver_key", "adaptive_champion")
+        solver_cls = AVAILABLE_SOLVERS.get(solver_key, AVAILABLE_SOLVERS["adaptive_champion"])[1]
+        solvers[team_name] = solver_cls()
+
         t_agents = {}
         for i, pos in enumerate(agent_positions):
             atype = AgentType.REFUEL if i == 0 else AgentType.PATROL
@@ -105,10 +124,56 @@ def api_simulate_match(req: SimulateMatchRequest):
         steps_per_day=[req.steps_per_day] * req.num_days,
     )
 
+    active_matches[match_id] = {
+        "engine": engine,
+        "solvers": solvers,
+        "current_day": 0,
+        "total_days": req.num_days,
+        "match_history": [],
+        "initial_map": {
+            "width": game_map.width,
+            "height": game_map.height,
+            "terrain_grid": [int(t) for t in game_map.terrain_grid],
+            "spots": [
+                {
+                    "spot_id": s.spot_id,
+                    "cell_id": s.cell_id,
+                    "chain_id": s.chain_id,
+                    "max_stock": s.max_stock,
+                    "current_stock": s.current_stock,
+                }
+                for s in game_map.spots.values()
+            ],
+            "agent_positions": agent_positions,
+        },
+    }
+
+    return {
+        "match_id": match_id,
+        "initial_map": active_matches[match_id]["initial_map"],
+        "total_days": req.num_days,
+        "teams": list(solvers.keys()),
+    }
+
+@app.post("/api/match/{match_id}/run_all")
+def api_run_all_match(match_id: str):
+    if match_id not in active_matches:
+        raise HTTPException(status_code=404, detail="Match not found")
+
+    m_data = active_matches[match_id]
+    engine: MultiTeamSimulationEngine = m_data["engine"]
+    solvers = m_data["solvers"]
+
     leaderboard = engine.run_match(solvers)
 
-    # Return leaderboard and final states
+    road_states = {
+        str(k): int(v)
+        for k, v in engine.team_engines[list(solvers.keys())[0]].game_map.road_states.items()
+    }
+
     return {
+        "status": "COMPLETED",
+        "match_id": match_id,
         "leaderboard": [
             {
                 "rank": r["rank"],
@@ -120,13 +185,16 @@ def api_simulate_match(req: SimulateMatchRequest):
             }
             for r in leaderboard
         ],
-        "road_states": {
-            str(k): int(v)
-            for k, v in engine.team_engines["Team_Champion (OURS)"].game_map.road_states.items()
-        },
+        "road_states": road_states,
     }
 
-# Mount static files
+@app.get("/matches/{match_id}")
+def get_official_match_config(match_id: str):
+    if match_id not in active_matches:
+        return {"error": "Match not found", "status": 404}
+    return active_matches[match_id]["initial_map"]
+
+# Mount static web assets
 static_dir = os.path.join(os.path.dirname(__file__), "static")
 if os.path.exists(static_dir):
     app.mount("/static", StaticFiles(directory=static_dir), name="static")
@@ -136,4 +204,4 @@ def get_index():
     index_file = os.path.join(os.path.dirname(__file__), "static", "index.html")
     if os.path.exists(index_file):
         return FileResponse(index_file)
-    return {"message": "HEXUDON Visualizer ready. Place index.html in static/"}
+    return {"message": "HEXUDON Tournament Server Ready."}
