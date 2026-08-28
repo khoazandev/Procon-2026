@@ -2,72 +2,107 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>HEXUDON - Procon 2026 Visualizer</title>
+  <title>🍜 HEXUDON Procon-2026 Interactive Canvas Visualizer</title>
   <link rel="stylesheet" href="/static/style.css">
+  <style>
+    .live-match-btn {
+      background: linear-gradient(135deg, #f59e0b, #ef4444);
+      color: white;
+      font-weight: bold;
+      border: none;
+      padding: 10px 16px;
+      border-radius: 6px;
+      cursor: pointer;
+      margin-top: 10px;
+      width: 100%;
+      transition: transform 0.15s ease;
+    }
+    .live-match-btn:hover {
+      transform: scale(1.02);
+    }
+    .leaderboard-card {
+      background: #1e293b;
+      border-left: 4px solid #10b981;
+      padding: 8px 12px;
+      margin-bottom: 8px;
+      border-radius: 4px;
+    }
+    .traffic-legend {
+      display: flex;
+      gap: 8px;
+      margin-top: 8px;
+      font-size: 11px;
+    }
+    .traffic-badge {
+      padding: 2px 6px;
+      border-radius: 3px;
+      font-weight: bold;
+    }
+  </style>
 </head>
 <body>
-  <div class="app-container">
+  <div class="layout">
     <header class="header">
-      <div class="title-section">
-        <h1>🍜 HEXUDON Visualizer</h1>
-        <span class="badge">NAPROCK 18th Procon</span>
-      </div>
-      <div class="controls-bar">
-        <button id="btnGenerate" class="btn btn-primary">Generate New Map</button>
-        <label>Map Size:
-          <select id="selectSize">
-            <option value="8">8x8</option>
-            <option value="12" selected>12x12</option>
-            <option value="16">16x16</option>
-            <option value="20">20x20</option>
-          </select>
-        </label>
-        <label>Agents:
-          <select id="selectAgents">
-            <option value="3">3 Agents</option>
-            <option value="4" selected>4 Agents</option>
-            <option value="6">6 Agents</option>
-            <option value="8">8 Agents</option>
-          </select>
-        </label>
-      </div>
+      <h1>🍜 HEXUDON Procon 2026 - AI Competition Arena</h1>
+      <p>Odd-r Hexagonal Grid, Dynamic Multi-Day Congestion & Autonomous Fleet Simulator</p>
     </header>
 
-    <main class="main-content">
+    <div class="main-content">
       <div class="canvas-container">
         <canvas id="hexCanvas"></canvas>
       </div>
 
-      <aside class="sidebar">
+      <div class="sidebar">
         <div class="panel">
-          <h3>🗺️ Map Legend</h3>
-          <div class="legend-grid">
-            <div class="legend-item"><span class="color-box plain"></span> Plain (2 steps, 1 fuel)</div>
-            <div class="legend-item"><span class="color-box mountain"></span> Mountain (3 steps, 2 fuel)</div>
-            <div class="legend-item"><span class="color-box pond"></span> Pond (Impassable)</div>
-            <div class="legend-item"><span class="color-box road-smooth"></span> Road: Smooth (1 step)</div>
-            <div class="legend-item"><span class="color-box road-congested"></span> Road: Congested (2 steps)</div>
-            <div class="legend-item"><span class="color-box road-jam"></span> Road: Jam (4 steps)</div>
+          <h3>⚙️ Cấu Hình Bản Đồ</h3>
+          <div class="form-group">
+            <label>Kích thước (Size):</label>
+            <select id="selectSize">
+              <option value="12">12 x 12 (Mini)</option>
+              <option value="16" selected>16 x 16 (Standard)</option>
+              <option value="24">24 x 24 (Large)</option>
+              <option value="32">32 x 32 (Tournament Max)</option>
+            </select>
+          </div>
+          <div class="form-group">
+            <label>Số lượng Xe (Fleet Size):</label>
+            <select id="selectAgents">
+              <option value="2">2 Xe (1 Tiếp Tế + 1 Tuần Tra)</option>
+              <option value="4" selected>4 Xe</option>
+              <option value="6">6 Xe</option>
+              <option value="8">8 Xe (Tối đa)</option>
+            </select>
+          </div>
+          <button id="btnGenerate" class="btn-primary">🎲 Tạo Bản Đồ Mới</button>
+          <button id="btnLiveMatch" class="live-match-btn">⚔️ Mô Phỏng Đấu Trực Tiếp</button>
+
+          <div class="traffic-legend">
+            <span class="traffic-badge" style="background:#475569; color:#38bdf8;">Đường Mượt</span>
+            <span class="traffic-badge" style="background:#d97706; color:#ffffff;">Đông Đúc</span>
+            <span class="traffic-badge" style="background:#dc2626; color:#ffffff;">Ùn Tắc (JAM)</span>
           </div>
         </div>
 
         <div class="panel">
-          <h3>🍜 Franchise Chains & Spots</h3>
-          <div id="spotsList" class="spots-list">
-            <em>No map loaded.</em>
+          <h3>🏆 Bảng Điểm Đấu Trực Tiếp</h3>
+          <div id="matchLeaderboard">
+            <em style="color:#94a3b8; font-size:12px;">Nhấn "Mô Phỏng Đấu Trực Tiếp" để xem kết quả thi đấu...</em>
           </div>
         </div>
 
         <div class="panel">
-          <h3>🚗 Fleet Status</h3>
-          <div id="fleetList" class="fleet-list">
-            <em>No agents active.</em>
-          </div>
+          <h3>📍 Danh Sách Điểm Udon (Spots)</h3>
+          <div id="spotsList" class="scroll-list"></div>
         </div>
-      </aside>
-    </main>
+
+        <div class="panel">
+          <h3>🚗 Trạng Thái Đội Xe</h3>
+          <div id="fleetList" class="scroll-list"></div>
+        </div>
+      </div>
+    </div>
   </div>
+
   <script src="/static/visualizer.js"></script>
 </body>
 </html>
