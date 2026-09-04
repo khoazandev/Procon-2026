@@ -17,12 +17,12 @@ from core.agent import AgentType, AgentState
 from solver.state_encoder import encode_game_state_to_tensor
 from solver.neural_net import HexudonDualHeadNet
 from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
-from solver.baseline_solver import BaselineSolver
+from solver.evolutionary_optimizer import StrategyGenome, ParameterizedEvolutionarySolver
 
 def simulate_single_match(seed: int, num_teams: int = 8) -> list[tuple[torch.Tensor, float]]:
     """
     Top-level worker function executed across parallel CPU cores.
-    Simulates a full 8-TEAM SIMULTANEOUS BATTLE with realistic traffic accumulation across all 8 rivals!
+    Simulates an EPIC BATTLE AMONG 8 APEX GRANDMASTERS (100% Elite Solvers, ZERO weak baselines)!
     """
     w, h = 16, 16
     num_agents = 4
@@ -30,29 +30,29 @@ def simulate_single_match(seed: int, num_teams: int = 8) -> list[tuple[torch.Ten
         width=w, height=h, num_agents=num_agents, num_chains=6, num_spots=12, seed=seed
     )
 
-    # 8 Distinct Team Archetypes competing simultaneously
+    # 8 APEX GRANDMASTERS with distinct tactical philosophies
     team_names = [
-        "AlphaZero_Champion",  # Our learning AI
-        "AlphaZero_Clone",     # Mirror Clone
-        "Saboteur_Bravo",      # Intentional Day 1 Chokepoint Jammer
-        "Defender_Charlie",    # Long-range Plain traveler
-        "Rival_Greedy_1",      # Aggressive road rusher
-        "Rival_Greedy_2",      # Aggressive road rusher
-        "Rival_Random_1",      # Stochastic patrol
-        "Rival_Random_2",      # Conservative patrol
+        "Apex_Alpha_Leader",      # 👑 Master Champion (Alpha Blitz)
+        "Apex_Alpha_Shadow",      # 👥 Mirror Clone (Alpha Blitz)
+        "Apex_Bravo_Saboteur",    # 💣 Master Saboteur (Forces Day 2 JAM)
+        "Apex_Charlie_Defender",  # 🛡️ Plain-First Long Range Master
+        "Apex_Genome_Monopoly",   # 🧬 Max Chain Priority (10,000 pts)
+        "Apex_Genome_Harvest",    # 🍜 Max Stock Harvester
+        "Apex_Genome_Jitter",     # 🌪️ High Stochastic Dispersion (Anti-Predictable)
+        "Apex_Genome_Conserver",  # ⚡ Extreme Fuel Conservation
     ][:num_teams]
 
+    # Initialize all 8 as elite Apex solvers or optimized genome variations
     solvers = {
         team_names[0]: ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ),
         team_names[1]: ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ),
         team_names[2]: ApexChampionSolver(TacticalPlanMode.PLAN_BRAVO_SABOTAGE),
         team_names[3]: ApexChampionSolver(TacticalPlanMode.PLAN_CHARLIE_RANGE),
-        team_names[4]: BaselineSolver(),
-        team_names[5]: BaselineSolver(),
-        team_names[6]: BaselineSolver(),
-        team_names[7]: BaselineSolver(),
+        team_names[4]: ParameterizedEvolutionarySolver(StrategyGenome(name="Monopoly", chain_priority_weight=12000.0, stock_harvest_weight=40.0)),
+        team_names[5]: ParameterizedEvolutionarySolver(StrategyGenome(name="Harvest", chain_priority_weight=6000.0, stock_harvest_weight=120.0)),
+        team_names[6]: ParameterizedEvolutionarySolver(StrategyGenome(name="Jitter", jitter_dispersion_rate=0.45)),
+        team_names[7]: ParameterizedEvolutionarySolver(StrategyGenome(name="Conserver", fuel_penalty_weight=3.5, fuel_safety_margin=3)),
     }
-    # Trim to num_teams
     solvers = {k: v for k, v in solvers.items() if k in team_names}
 
     teams_agents = {}
@@ -77,17 +77,17 @@ def simulate_single_match(seed: int, num_teams: int = 8) -> list[tuple[torch.Ten
     tensor = encode_game_state_to_tensor(team1_engine)
     recorded_states.append(tensor)
 
-    # Run the 8-team simultaneous match with traffic formulas
+    # Run the 8-Grandmaster simultaneous match with full multi-team traffic
     leaderboard = engine.run_match(solvers)
 
-    # Calculate outcome reward z based on 8-team rank
+    # Calculate outcome reward z based on rank among 8 Grandmasters
     team1_rank = 8
     for r in leaderboard:
         if r["team_id"] == team_names[0]:
             team1_rank = r["rank"]
             break
 
-    # Rank 1: +1.0, Rank 2: +0.6, Rank 3: +0.2, Rank 4-8: -0.2 to -1.0
+    # Winning Rank 1 among 7 other Grandmasters gives massive reward
     rank_rewards = {1: 1.0, 2: 0.6, 3: 0.2, 4: -0.2, 5: -0.4, 6: -0.6, 7: -0.8, 8: -1.0}
     outcome_z = rank_rewards.get(team1_rank, -0.5)
 
@@ -95,8 +95,8 @@ def simulate_single_match(seed: int, num_teams: int = 8) -> list[tuple[torch.Ten
 
 class AlphaZeroMultiWorkerTrainer:
     """
-    High-Performance 8-Team Multi-Worker AlphaZero Trainer tailored for AMD Ryzen 7 (16 Threads) + 24GB RAM.
-    Simulates full 8-team battles with multi-team traffic dynamics in parallel.
+    High-Performance 8-Apex-Grandmaster Multi-Worker AlphaZero Trainer tailored for AMD Ryzen 7 (16 Threads) + 24GB RAM.
+    Trains exclusively against 7 other top-tier Grandmaster solvers.
     """
     def __init__(
         self,
@@ -144,10 +144,10 @@ class AlphaZeroMultiWorkerTrainer:
         return float(loss.item())
 
     def run_training_loop(self, total_games: int = 100, batch_size: int = 64, checkpoint_interval: int = 50):
-        print("=" * 80)
-        print(f"🏆 KHỞI ĐỘNG HUẤN LUYỆN ALPHAZERO ĐẠI CHIẾN {self.num_teams} ĐỘI ĐỒNG THỜI ({self.num_workers} WORKERS)")
-        print(f"🎯 Mục tiêu: {total_games} trận 8-Đội | Replay Buffer: {self.replay_buffer.maxlen} | Batch Size: {batch_size}")
-        print("=" * 80)
+        print("=" * 85)
+        print(f"👑 KHỞI ĐỘNG ĐẤU TRƯỜNG 8 ĐẠI KIỆN TƯỚNG APEX GRANDMASTER (12 WORKERS RYZEN 7)")
+        print(f"🎯 Mục tiêu: {total_games} trận đấu đỉnh cao 8-Apex | Replay Buffer: {self.replay_buffer.maxlen}")
+        print("=" * 85)
 
         t_start = time.time()
         completed_games = 0
@@ -187,13 +187,13 @@ class AlphaZeroMultiWorkerTrainer:
                     print(f"   💾 [Checkpoint] Đã lưu trọng số tại mốc {completed_games} trận.")
 
         total_time = time.time() - t_start
-        print(f"\n🎉 HOÀN THÀNH {total_games} TRẬN 8 ĐỘI TRONG {total_time:.2f} GIÂY (Trung bình: {total_games/total_time:.1f} trận/giây)!")
-        print(f"✅ Trọng số cuối cùng được lưu tại: {self.weights_path}")
+        print(f"\n🎉 HOÀN THÀNH {total_games} TRẬN 8 ĐẠI KIỆN TƯỚNG TRONG {total_time:.2f} GIÂY (Trung bình: {total_games/total_time:.1f} trận/giây)!")
+        print(f"✅ Trọng số vô địch cuối cùng được lưu tại: {self.weights_path}")
 
 if __name__ == "__main__":
     import argparse
-    parser = argparse.ArgumentParser(description="Multi-Worker 8-Team AlphaZero Trainer for HEXUDON")
-    parser.add_argument("--games", type=int, default=50, help="Số lượng trận đấu 8-đội cần mô phỏng")
+    parser = argparse.ArgumentParser(description="Multi-Worker 8-Apex-Grandmaster AlphaZero Trainer")
+    parser.add_argument("--games", type=int, default=50, help="Số lượng trận đấu 8-Apex cần mô phỏng")
     parser.add_argument("--workers", type=int, default=12, help="Số worker CPU song song (mặc định 12)")
     parser.add_argument("--teams", type=int, default=8, help="Số đội tham gia trong mỗi trận (mặc định 8)")
     parser.add_argument("--batch_size", type=int, default=64, help="Kích thước batch huấn luyện")
