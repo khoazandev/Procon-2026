@@ -1,36 +1,41 @@
 # Design Specification: Time Budgeting & Two-Phase Fail-Safe Architecture
 
 **Project:** Procon-2026 HEXUDON AI Grandmaster System  
-**Date:** 2026-09-04  
-**Status:** Approved  
+**Date:** 2026-09-04 (Revised & Hardened)  
+**Status:** Approved with Expert Auditor Refinements  
 **Author:** Solution Architect & Lead Technical Auditor  
 
 ---
 
 ## 1. Executive Summary & Problem Context
 
-In the NAPROCK 18th International Programming Contest (HEXUDON section), match servers impose strict per-day response deadlines ($T_{\text{limit}}$, typically between 1.0s and 3.0s). Failing to submit a valid set of actions within the deadline results in a disqualified/empty turn (zero score for the day). Furthermore, the official scoring hierarchy defines **Criterion 4 as the cumulative response time in milliseconds**: if teams tie on unique franchise chains and total udons, the team with the lowest cumulative response time wins.
+In the NAPROCK 18th International Programming Contest (HEXUDON section), match servers impose strict per-day response deadlines ($T_{\text{limit}}$, typically between 1.0s and 3.0s). Failing to submit a valid set of actions within the deadline results in a disqualified/empty turn (zero score for the day).
 
-This design introduces a **Smart Two-Phase Submission & Adaptive Time Budgeting Architecture** that guarantees:
-1. **Zero TLE Risk (100% Submission Safety):** Phase 1 produces and submits an initial valid, highly competitive plan within $< 1.0\text{ ms}$, creating an immediate safety lock.
-2. **Criterion 4 Domination:** On days where Phase 1 satisfies 100% of daily target chains, execution terminates immediately, locking in sub-millisecond response latency.
-3. **Deep Optimization on Hard Scenarios:** If target chains are unmet and sufficient time remains ($> 500\text{ ms}$), Phase 2 launches a background worker (MCTS/ALNS) with a cooperative Watchdog Timer that aborts cleanly before the deadline to submit an improved plan.
+Furthermore, the official competition statement explicitly dictates two critical rules:
+1. **Rule on Re-submissions (Page 7, Note 5 & 6):**  
+   *"Việc gửi lại được phép trong thời hạn... Câu trả lời hợp lệ cuối cùng được chấp nhận sẽ được áp dụng."* (Re-submissions within the deadline are permitted. The last accepted valid answer applies).  
+   *However, Note 5 warns against flooding the server with excessive requests.* Therefore, our architecture restricts network submissions to **strictly at most 2 requests per day**: exactly 1 initial Safety Lock submission, and at most 1 optional Overwrite submission.
+2. **Scoring Hierarchy (Page 7, Criterion 4):**  
+   If teams tie on unique franchise chains and total udons, the team with the lowest cumulative response time wins.
+
+This design introduces a hardened **Smart Two-Phase Submission & Adaptive Time Budgeting Architecture** that guarantees:
+- **Zero TLE Risk (100% Turn Safety):** Phase 1 produces and submits an initial valid plan immediately ($\le 2.0\text{ ms}$ on $32\times 32$, $\le 0.8\text{ ms}$ on standard maps), locking in an accepted turn.
+- **Criterion 4 Domination:** On days where Phase 1 satisfies 100% of daily target chains, execution terminates immediately, locking in sub-millisecond response latency.
+- **Deep Optimization on Hard Scenarios:** If target chains are unmet and sufficient time remains ($> 500\text{ ms}$), Phase 2 launches a daemon background worker with cooperative watchdog checks at every iteration.
 
 ---
 
-## 2. Architecture & Component Decomposition
-
-The system is decomposed into three isolated, decoupled components:
+## 2. Hardened Architecture & Component Specifications
 
 ```
 ┌────────────────────────────────────────────────────────────────────────┐
 │                        PROCON OFFICIAL MATCH SERVER                    │
 └──────────────────┬─────────────────────────────────▲───────────────────┘
                    │ 1. GET /matches/{id}            │ 2. POST /action
-                   ▼                                 │    (Phase 1 / Phase 2)
+                   ▼                                 │    (Max 2 submissions)
 ┌────────────────────────────────────────────────────┴───────────────────┐
 │              ProconHTTPClient (http_client.py / client.py)             │
-│  - TimeBudgetManager: Tracks RTT latency, deadline, remaining budget   │
+│  - TimeBudgetManager: RTT tracking, half-RTT offset, SafeDeadline      │
 │  - MatchStateCache: Local snapshot backup for network recovery         │
 │  - Pre-Flight Sanity Validator: Guarantees 0% 400 Bad Request          │
 └──────────────────┬─────────────────────────────────▲───────────────────┘
@@ -38,56 +43,68 @@ The system is decomposed into three isolated, decoupled components:
                    ▼                                 │
 ┌────────────────────────────────────────────────────┴───────────────────┐
 │           TwoPhaseOrchestrator (solver/two_phase_orchestrator.py)      │
-│  - Phase 1: Hungarian MCMF + Flying Rendezvous (< 1 ms execution)      │
-│  - DailyGoalEvaluator: Evaluates chain collection percentage           │
+│  - Phase 1: Hungarian MCMF + Flying Rendezvous (≤ 2.0 ms execution)    │
+│  - DailyGoalEvaluator: High-precision rule-compliant chain tracking    │
 │  - WatchdogTimer: Cooperative cancellation event token                 │
-│  - Phase 2 Worker: Deep Search / Lookahead Optimizer                   │
+│  - Phase 2 Worker: Daemon thread with mandatory per-iteration checks   │
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
-### Component Details
+---
 
-### 2.1 `TimeBudgetManager`
-- **Location:** `core/time_budget.py` (integrated into `client.py` and `http_client.py`).
-- **Inputs:**
-  - `server_timeout_sec`: Configured via server response payload (`response_time_sec`) or CLI `--timeout` (default: 2.0s).
-  - `measured_rtt_ms`: Exponential moving average (EMA) of HTTP Round-Trip Time from previous requests ($\alpha = 0.3$).
-  - `safety_buffer_ms`: Hardcoded safety buffer (default: 300 ms).
-- **Calculations:**
-  $$\text{SafeDeadline} = t_0 + T_{\text{server}} - \frac{\text{safety\_buffer\_ms} + \text{measured\_rtt\_ms}}{1000.0}$$
-  $$\text{BudgetForPhase2} = \text{SafeDeadline} - \text{time.perf\_counter}()$$
-- **Decision Rule:** Phase 2 is only triggered if $\text{BudgetForPhase2} \ge 0.50\text{ seconds}$.
+## 3. Detailed Architectural Refinements (Addressing Auditor Findings)
 
-### 2.2 `TwoPhaseOrchestrator`
-- **Location:** `solver/two_phase_orchestrator.py`.
-- **Phase 1 Execution (`compute_phase_1`):**
-  - Executes `ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ)`.
-  - Runs Hungarian $O(N^2 M)$ MCMF + Multi-Fleet Flying Rendezvous.
-  - Runtime: $\le 1.0\text{ ms}$ pure compute time.
-  - Returns `Plan_1`.
-- **Daily Goal Evaluator (`evaluate_daily_goal`):**
-  - Identifies target franchise chains for the day.
-  - Simulates `Plan_1` locally to measure predicted collected chains.
-  - If `predicted_chains >= target_chains`: flags `early_exit = True`.
-- **Phase 2 Execution (`compute_phase_2_with_watchdog`):**
-  - Spawns background worker thread with `threading.Event(stop_signal)`.
-  - Runs MCTS lookahead or local search.
-  - Checks `stop_signal.is_set()` in the inner search loop.
-  - Watchdog timer triggers `stop_signal.set()` when `SafeDeadline` is reached.
-  - Compares `score(Plan_2)` vs `score(Plan_1)`. If `Plan_2` scores strictly higher, returns `Plan_2`; otherwise returns `None`.
+### 3.1 Unification of Phase 1 Timing & Benchmarks
+- **Pure Compute Budget:**
+  * Small/Medium Maps ($8\times 8$ to $16\times 16$): $\le 1.0\text{ ms}$ (typically $0.4 - 0.7\text{ ms}$).
+  * Maximum Map Size ($32\times 32$ with 8 agents, 30 spots): $\le 2.0\text{ ms}$.
+- **Network Egress:** Initial submission HTTP call occurs within $2.0\text{ ms}$ of receiving map state.
+- **Criterion 4 Impact:** Because response times are summed across days, an average day latency of $\approx 1 - 3\text{ ms}$ provides a massive 1,000x advantage over opponents submitting in $1.5 - 2.0\text{ seconds}$.
 
-### 2.3 `MatchStateCache` & Network Fault Tolerance
-- **Location:** `core/match_cache.py`.
-- **Snapshots:** Serializes received state to `.cache/match_{match_id}_day_{day}.json`.
-- **Recovery:** On reconnection after network drop, resumes from the latest cached state.
-- **Pre-flight Validator:** Validates:
-  1. $0 \le \text{used\_steps} \le \text{steps\_per\_day}[d-1]$.
-  2. Patrol remaining fuel $\ge 0$ at every step.
-  3. No transitions into `TerrainType.POND`.
+### 3.2 Cold-Start RTT Initialization & Conservative Prior
+- At startup, before any match requests are executed:
+  * `measured_rtt_ms` is initialized with a **conservative prior: `initial_rtt_prior_ms = 100.0 ms`**.
+  * During the pre-match handshake (`GET /matches/{id}` and `POST /matches/{id}/agents`), the actual HTTP Round-Trip Time is measured and primes the Exponential Moving Average (EMA).
+- **EMA Formula:**
+  $$\text{RTT}_{k} = \alpha \cdot \text{RTT}_{\text{sample}} + (1 - \alpha) \cdot \text{RTT}_{k-1} \quad (\alpha = 0.3)$$
+- This guarantees Day 1 calculations never underestimate network latency or eat into the safety margin.
+
+### 3.3 Server $t_0$ Clock Synchronization & Half-RTT Latency Offset
+- Match servers start counting the turn deadline when the server state is generated or when the server dispatches the payload.
+- To account for the incoming transmission lag of `GET /matches/{id}`:
+  * The client estimates the one-way transit delay as:
+    $$\Delta t_{\text{transit}} \approx \frac{\text{RTT}}{2}$$
+  * The effective start timestamp relative to server clock is calibrated as:
+    $$t_{0, \text{calibrated}} = t_{\text{client\_receive}} - \Delta t_{\text{transit}}$$
+  * If the server payload provides a `server_timestamp` or `turn_start_timestamp`, the client calculates clock skew $\delta = t_{\text{client}} - t_{\text{server}}$ and uses server-referenced timestamps directly.
+- **Safe Deadline Formula:**
+  $$\text{SafeDeadline} = t_{0, \text{calibrated}} + T_{\text{server\_timeout}} - \frac{\text{SafetyMargin (300 ms)} + \text{RTT}}{1000.0}$$
+
+### 3.4 Worker Loop Cooperative Interruption & Granularity Control
+- To guarantee worker threads never hang inside long C/NumPy calls:
+  1. **Thread Configuration:** The Phase 2 worker thread is strictly instantiated with `daemon=True`.
+  2. **Mandatory Check Granularity:** The search loop (MCTS rollout / local search swap) must check `stop_event.is_set()` **at least once every single iteration**. No single atomic iteration is permitted to run longer than **`5.0 ms`**.
+  3. **Non-blocking Timeout:** When the watchdog triggers `stop_event.set()`, caller allows a maximum join grace period of `timeout=0.08s`. If worker has not exited, caller proceeds immediately with `Plan_1` submission. Because `daemon=True`, the thread will not block process exit or next day execution.
+
+### 3.5 High-Fidelity `DailyGoalEvaluator`
+- Early-exit must never trigger on flawed assumptions.
+- `DailyGoalEvaluator` uses the exact domain logic from `core/simulator.py` (which has 100% test coverage against official competition invariants):
+  * Verifies origin-cell step and fuel costs.
+  * Verifies Udon stock independence and daily reset rules.
+  * Simulates fleet collision-free movements.
+- **Conservative Threshold:** Early exit ONLY triggers if:
+  $$\text{ChainsCollected}(\text{Plan}_1) == \text{TotalAvailableUnvisitedChains}(\text{Map})$$
+  If even a single reachable chain is uncollected, Phase 2 is flagged as necessary (if time budget permits).
+
+### 3.6 Strict Two-Submission Limit (Anti-Flooding Compliance)
+- To comply with Note 5 (prohibiting excessive submissions), the client implements a strict state machine:
+  * `State.UNSUBMITTED` $\to$ `State.PHASE_1_LOCKED` (1st HTTP POST).
+  * `State.PHASE_1_LOCKED` $\to$ `State.PHASE_2_OVERWRITTEN` (Optional 2nd HTTP POST, only if score strictly improves).
+  * No further submissions are possible for that day.
 
 ---
 
-## 3. Data Flow & Protocol Execution Sequence
+## 4. End-to-End Data Flow Sequence
 
 ```mermaid
 sequenceDiagram
@@ -96,73 +113,63 @@ sequenceDiagram
     participant Client as ProconHTTPClient
     participant Orch as TwoPhaseOrchestrator
     participant Watchdog as WatchdogTimer
-    participant Worker as Phase 2 Worker Thread
+    participant Worker as Phase 2 Worker Thread (daemon=True)
 
     Server->>Client: GET /matches/{id} -> State (Day d, Map, Spots, RoadStates, Agents)
-    Note over Client: Start High-Res Clock t0 = time.perf_counter()
+    Note over Client: Calibrate t0 with Half-RTT offset<br/>Start High-Res Clock
     
     %% Phase 1 Safety Lock
     Client->>Orch: compute_phase_1(engine)
-    Note over Orch: Hungarian MCMF + Flying Rendezvous (< 1 ms)
+    Note over Orch: Hungarian MCMF + Flying Rendezvous (<= 2.0 ms)
     Orch-->>Client: Plan_1
-    Client->>Server: POST /action (Plan_1)
+    Client->>Server: 1st POST /action (Plan_1)
     Server-->>Client: 200 OK (Safety Lock Confirmed!)
 
     %% Goal Evaluation
     Client->>Orch: evaluate_daily_goal(Plan_1, engine)
-    alt 100% Target Chains Collected in Plan_1
-        Note over Client: Early Exit: Terminate Day d immediately.<br/>Lock in ~1ms response latency (Criterion 4 Win).
+    alt 100% Available Target Chains Collected in Plan_1
+        Note over Client: Early Exit: Day d complete.<br/>Lock in ~1ms response latency (Criterion 4 Win).
     else Chains Missing AND Remaining Budget >= 500 ms
-        Client->>Watchdog: Start Watchdog Timer (expires at SafeDeadline)
-        Client->>Worker: Launch Phase 2 Search(stop_event)
+        Client->>Watchdog: Start Watchdog Timer (SafeDeadline)
+        Client->>Worker: Launch Phase 2 Worker(stop_event, daemon=True)
+        Note over Worker: Iterations check stop_event every <= 5ms
         
         alt Worker finds Plan_2 > Plan_1 before deadline
-            Worker-->>Client: Plan_2 (Higher Score)
-            Client->>Server: POST /action (Plan_2) [Overwrite]
+            Worker-->>Client: Plan_2 (Strictly Higher Score)
+            Client->>Server: 2nd POST /action (Plan_2) [Final Overwrite]
             Server-->>Client: 200 OK (Final Plan Adopted)
         else Watchdog expires before improvement
-            Watchdog-->>Worker: stop_event.set() (Cooperative Abort)
-            Worker-->>Client: Aborted cleanly
-            Note over Client: No overwrite sent.<br/>Plan_1 remains the official accepted submission.
+            Watchdog-->>Worker: stop_event.set() (Immediate Abort)
+            Worker-->>Client: Aborted cleanly within <= 5 ms
+            Note over Client: Zero additional POST sent.<br/>Plan_1 remains the official accepted submission.
         end
     end
 ```
 
 ---
 
-## 4. Error Handling & Edge Cases
-
-| Scenario | Behavior | Mitigation |
-| :--- | :--- | :--- |
-| **Server Timeout is very short ($\le 500\text{ ms}$)** | Phase 2 is automatically bypassed. | Phase 1 runs in 0.72 ms and submits immediately. Zero risk of TLE. |
-| **High Network Jitter ($\text{RTT} > 200\text{ ms}$)** | EMA adjusts `SafeDeadline` backward. | Buffer increases dynamically, leaving enough time for submission. |
-| **Network Disconnection on POST Plan_2** | Catch exception, log warning. | `Plan_1` was already confirmed by server; match remains 100% valid. |
-| **Worker Thread Stalls in Phase 2** | Watchdog fires, `stop_event` stops loop. | Timeout on `thread.join(timeout=0.05)` ensures caller never blocks. |
-| **Invalid Action Generated** | Pre-flight validator catches before HTTP call. | Fallbacks to safe `WAIT` action, preventing HTTP 400 Bad Request. |
-
----
-
 ## 5. Testing & Verification Strategy
 
 ### 5.1 Unit Tests (`tests/test_two_phase_fail_safe.py`)
-1. `test_time_budget_calculation`: Verifies deadline calculation with varying RTTs and safety buffers.
-2. `test_phase_1_latency`: Enforces that Phase 1 takes $< 2.0\text{ ms}$ across $8\times 8$ to $32\times 32$ maps.
-3. `test_daily_goal_evaluator`: Confirms early termination when all target chains are satisfied.
-4. `test_watchdog_cooperative_abort`: Tests that a simulated long-running task terminates cleanly on watchdog expiry.
-5. `test_preflight_validator`: Verifies validation against pond cells and negative fuel states.
-6. `test_match_cache_serialization`: Verifies JSON caching and recovery under simulated client restart.
+1. `test_time_budget_calculation_with_half_rtt`: Validates `SafeDeadline` with cold-start 100ms prior and half-RTT server time adjustment.
+2. `test_phase_1_latency_bounds`: Benchmarks Phase 1 on $8\times 8$, $16\times 16$, and $32\times 32$ maps, asserting compute time $\le 2.0\text{ ms}$.
+3. `test_daily_goal_evaluator_fidelity`: Cross-verifies evaluator output against `SimulationEngine` ground-truth scores.
+4. `test_watchdog_thread_cooperative_abort`: Verifies daemon worker exits in $\le 5.0\text{ ms}$ upon `stop_event.set()` without zombie processes.
+5. `test_strict_two_submission_limit`: Verifies that at most 2 submissions are ever dispatched per day.
+6. `test_preflight_validator_bounds`: Tests rejecting out-of-bounds steps, pond entries, and negative fuel.
+7. `test_match_cache_serialization`: Verifies JSON caching and recovery under simulated network disconnect.
 
 ### 5.2 Integration Tests
 - Run 8-team simulation with `mock_server/multi_team_engine.py` with injected artificial 50 ms network lag and strict 1.0s timeout.
-- Assert: **0% TLE**, **100% valid turns**, average latency $< 5\text{ ms}$ for easy days.
+- Assert: **0% TLE**, **100% valid turns**, average latency $< 5\text{ ms}$ for early-exit days.
 
 ---
 
-## 6. Implementation Checklist
+## 6. Implementation Plan Checklist
 
-1. [ ] Create `core/time_budget.py` (`TimeBudgetManager`).
-2. [ ] Create `core/match_cache.py` (`MatchStateCache`).
-3. [ ] Create `solver/two_phase_orchestrator.py` (`TwoPhaseOrchestrator`, `DailyGoalEvaluator`, `WatchdogTimer`).
+1. [ ] Create `core/time_budget.py` (`TimeBudgetManager` with EMA RTT, half-RTT offset, safe deadline).
+2. [ ] Create `core/match_cache.py` (`MatchStateCache` with pre-flight validator).
+3. [ ] Create `solver/two_phase_orchestrator.py` (`TwoPhaseOrchestrator`, `DailyGoalEvaluator`, `WatchdogTimer`, daemon worker).
 4. [ ] Integrate into `client.py` and `http_client.py`.
 5. [ ] Write unit test suite in `tests/test_two_phase_fail_safe.py`.
 6. [ ] Execute automated benchmark verification via `tools/execute_benchmark.py`.
