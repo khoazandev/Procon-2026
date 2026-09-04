@@ -1,11 +1,11 @@
 import pytest
 from mock_server.tournament import run_head_to_head_match
-from solver.lns_solver import LNSSolver
+from solver.apex_champion_solver import ApexChampionSolver
 from solver.baseline_solver import BaselineSolver
 
 def test_tournament_match_execution():
-    # Run a fast 2-day match between LNSSolver and BaselineSolver on a 10x10 map
-    solver_a = LNSSolver(time_budget_sec=0.1)
+    # Run a fast 2-day match between ApexChampionSolver and BaselineSolver on a 10x10 map
+    solver_a = ApexChampionSolver()
     solver_b = BaselineSolver()
 
     result = run_head_to_head_match(

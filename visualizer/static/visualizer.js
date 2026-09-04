@@ -67,10 +67,8 @@ function renderTeamsUI() {
         <option value="apex_alpha_blitz" ${team.solver_key === 'apex_alpha_blitz' ? 'selected' : ''}>⚡ APEX Plan Alpha (Tấn Công Tiếp Tế Lướt)</option>
         <option value="apex_bravo_sabotage" ${team.solver_key === 'apex_bravo_sabotage' ? 'selected' : ''}>💣 APEX Plan Bravo (Gài Bẫy Kẹt Xe Đối Thủ)</option>
         <option value="apex_charlie_range" ${team.solver_key === 'apex_charlie_range' ? 'selected' : ''}>🛡️ APEX Plan Charlie (Phòng Thủ Tầm Xa)</option>
-        <option value="adaptive_champion" ${team.solver_key === 'adaptive_champion' ? 'selected' : ''}>👑 Adaptive Champion</option>
-        <option value="invincible_fast" ${team.solver_key === 'invincible_fast' ? 'selected' : ''}>🔥 Invincible Fast</option>
-        <option value="supreme_range" ${team.solver_key === 'supreme_range' ? 'selected' : ''}>🛡️ Supreme Range</option>
-        <option value="greedy_baseline" ${team.solver_key === 'greedy_baseline' ? 'selected' : ''}>⚡ Greedy Baseline</option>
+        <option value="neural_guided" ${team.solver_key === 'neural_guided' ? 'selected' : ''}>🧠 AI Deep ResNet (PyTorch)</option>
+        <option value="greedy_baseline" ${team.solver_key === 'greedy_baseline' ? 'selected' : ''}>⚡ Đối Thủ Tham Lam (Greedy Baseline)</option>
       </select>
       ${teamsList.length > 2 ? `<button class="btn-remove-team" onclick="removeTeam(${idx})">✕</button>` : ''}
     </div>

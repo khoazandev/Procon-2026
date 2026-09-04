@@ -9,16 +9,11 @@ from core.terrain import TerrainType, RoadState
 from core.map import GameMap, UdonSpot
 from core.agent import AgentType, AgentState, AgentAction, AgentActionType
 from core.simulator import SimulationEngine
-from solver.evolutionary_optimizer import StrategyGenome, ParameterizedEvolutionarySolver
+from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
 
 class ProconClient:
     def __init__(self, genome_path: str = "models/invincible_champion_genome.json"):
-        if os.path.exists(genome_path):
-            self.genome = StrategyGenome.from_json(genome_path)
-        else:
-            self.genome = StrategyGenome(name="Default_Champion")
-        
-        self.solver = ParameterizedEvolutionarySolver(self.genome)
+        self.solver = ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ, genome_path=genome_path)
         self.engine: SimulationEngine | None = None
 
     def setup_match(

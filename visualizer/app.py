@@ -12,11 +12,7 @@ from core.terrain import TerrainType, RoadState
 from mock_server.map_generator import generate_benchmark_map
 from mock_server.multi_team_engine import MultiTeamSimulationEngine
 from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
-from solver.adaptive_live_solver import AdaptiveLiveTournamentSolver
-from solver.invincible_solver import InvincibleStochasticFastSolver
-from solver.supreme_solver import SupremeAdaptiveSolver
-from solver.champion_solver import UltimateChampionSolver
-from solver.lns_solver import LNSSolver
+from solver.neural_solver import NeuralGuidedSolver
 from solver.baseline_solver import BaselineSolver
 
 app = FastAPI(title="HEXUDON Procon Tournament Arena Server")
@@ -25,9 +21,7 @@ AVAILABLE_SOLVERS = {
     "apex_alpha_blitz": ("⚡ APEX Plan Alpha (Tấn Công Tiếp Tế Lướt)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ)),
     "apex_bravo_sabotage": ("💣 APEX Plan Bravo (Gài Bẫy Kẹt Xe Đối Thủ)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_BRAVO_SABOTAGE)),
     "apex_charlie_range": ("🛡️ APEX Plan Charlie (Phòng Thủ Siêu Tầm Xa)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_CHARLIE_RANGE)),
-    "adaptive_champion": ("👑 AI Quán Quân Thích Ứng (Adaptive)", AdaptiveLiveTournamentSolver),
-    "invincible_fast": ("🔥 AI Bất Khả Chiến Bại (Invincible)", InvincibleStochasticFastSolver),
-    "supreme_range": ("🛡️ AI Siêu Tầm Xa Đồng Bằng (Supreme)", SupremeAdaptiveSolver),
+    "neural_guided": ("🧠 AI Mạng Nơ-ron Deep ResNet (PyTorch)", lambda: NeuralGuidedSolver()),
     "greedy_baseline": ("⚡ Đối Thủ Tham Lam (Greedy Baseline)", BaselineSolver),
 }
 

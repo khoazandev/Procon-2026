@@ -8,7 +8,7 @@ from core.map import GameMap, UdonSpot
 from core.terrain import TerrainType
 from solver.pathfinding import find_shortest_path_a_star
 from solver.clustering import partition_chains_across_days, assign_daily_chains_to_patrols
-from solver.rendezvous import plan_refueling_car_route
+from solver.flying_rendezvous import plan_flying_rendezvous
 
 @dataclass
 class StrategyGenome:
@@ -101,14 +101,8 @@ class ParameterizedEvolutionarySolver:
 
         # 3. Plan Refueling Cars
         for refuel in refuels:
-            refuel_route = plan_refueling_car_route(game_map, refuel, patrols)
-            actions = []
-            if len(refuel_route) > 1:
-                for next_cell in refuel_route[1:]:
-                    actions.append(AgentAction(action_type=AgentActionType.MOVE, target_cell_id=next_cell))
-            if not actions:
-                actions.append(AgentAction(action_type=AgentActionType.WAIT, wait_steps=1))
-            agent_plans[refuel.agent_id] = actions
+            refuel_actions, _ = plan_flying_rendezvous(game_map, refuel, patrols, max_steps)
+            agent_plans[refuel.agent_id] = refuel_actions
 
         return agent_plans
 

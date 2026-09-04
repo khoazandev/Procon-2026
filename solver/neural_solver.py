@@ -4,12 +4,12 @@ from core.simulator import SimulationEngine
 from core.agent import AgentType, AgentAction, AgentActionType
 from solver.state_encoder import encode_game_state_to_tensor
 from solver.neural_net import HexudonDualHeadNet
-from solver.lns_solver import LNSSolver
+from solver.apex_champion_solver import ApexChampionSolver
 
 class NeuralGuidedSolver:
     """
-    Hybrid Deep Learning + LNS Solver for Procon-2026 HEXUDON.
-    Uses Dual-Head Neural Network to evaluate board states and guide search heuristics offline.
+    Hybrid Deep Learning + Apex Champion Solver for Procon-2026 HEXUDON.
+    Uses Dual-Head Neural Network to evaluate board states and guide search heuristics.
     """
     def __init__(self, weights_path: str | None = None, time_budget_sec: float = 1.0):
         self.time_budget_sec = time_budget_sec
@@ -24,7 +24,7 @@ class NeuralGuidedSolver:
             except Exception:
                 pass
 
-        self.lns_solver = LNSSolver(time_budget_sec=time_budget_sec)
+        self.apex_solver = ApexChampionSolver()
 
     def evaluate_state(self, engine: SimulationEngine) -> float:
         with torch.no_grad():
@@ -36,6 +36,5 @@ class NeuralGuidedSolver:
         # Evaluate current state quality via Neural Net
         state_val = self.evaluate_state(engine)
 
-        # Generate guided multi-agent plan using LNS
-        plan = self.lns_solver.plan_day(engine)
-        return plan
+        # Generate guided multi-agent plan
+        return self.apex_solver.plan_day(engine)

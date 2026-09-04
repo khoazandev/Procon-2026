@@ -11,7 +11,7 @@ from core.terrain import TerrainType, RoadState
 from core.map import GameMap, UdonSpot
 from core.agent import AgentType, AgentState, AgentActionType
 from core.simulator import SimulationEngine
-from solver.adaptive_live_solver import AdaptiveLiveTournamentSolver
+from solver.apex_champion_solver import ApexChampionSolver
 
 @dataclass
 class MatchConnectionConfig:
@@ -29,7 +29,7 @@ class ProconHTTPClient:
             "Content-Type": "application/json",
             "User-Agent": "Procon2026-Hexudon-ChampionClient/1.0",
         }
-        self.solver = AdaptiveLiveTournamentSolver()
+        self.solver = ApexChampionSolver()
 
     def fetch_match_info(self) -> dict:
         """Fetches initial match configuration from server."""
