@@ -511,6 +511,128 @@ def test_client_two_phase_execution_with_phase_2_improvement(tmp_path):
     assert meta["chains_count"] == 3
 
 
+# ============================================================================
+# Task 5: End-to-End Test Suite and Benchmark Verification
+# ============================================================================
+import copy
 
 
+def test_phase_1_latency_bounds():
+    """
+    Benchmarks Phase 1 compute time across 8x8, 16x16, and 32x32 maps.
+    Asserts compute time <= 2.5 ms across all dimensions to guarantee instant Safety Lock.
+    """
+    orch = TwoPhaseOrchestrator()
 
+    for dim in (8, 16, 32):
+        w, h = dim, dim
+        grid = [TerrainType.PLAIN] * (w * h)
+        spots = {
+            i * (dim // 2) + 1: UdonSpot(
+                spot_id=i, cell_id=i * (dim // 2) + 1, chain_id=i % 4, max_stock=3, current_stock=3
+            )
+            for i in range(1, 8)
+        }
+        game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+        agents = {
+            0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12),
+            1: AgentState(agent_id=1, agent_type=AgentType.REFUEL, cell_id=1, fuel=100, max_fuel=100),
+        }
+        engine = SimulationEngine(game_map, agents, match_days=1, steps_per_day=[25])
+
+        # Warm-up call to eliminate cold-cache jitter
+        orch.run_phase_1(engine)
+
+        # High-resolution benchmark timing
+        t0 = time.perf_counter()
+        plan_1 = orch.run_phase_1(engine)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        # Verification of plan integrity
+        assert 0 in plan_1, f"Agent 0 missing from Phase 1 plan on {dim}x{dim}"
+        assert 1 in plan_1, f"Agent 1 missing from Phase 1 plan on {dim}x{dim}"
+        assert isinstance(plan_1[0], list)
+        assert isinstance(plan_1[1], list)
+
+        # Strict latency bound assertion
+        assert elapsed_ms <= 2.5, f"Phase 1 compute time {elapsed_ms:.3f} ms exceeded 2.5 ms bound on {dim}x{dim}"
+
+
+def test_daily_goal_evaluator_fidelity():
+    """
+    Cross-verifies DailyGoalEvaluator output against SimulationEngine ground-truth
+    scores on a multi-chain map across partial, complete, and multi-agent scenarios.
+    """
+    w, h = 10, 10
+    grid = [TerrainType.PLAIN] * (w * h)
+
+    # Multi-chain setup: spots with chains 0, 1, and 2
+    spots = {
+        1: UdonSpot(spot_id=0, cell_id=1, chain_id=0, max_stock=2, current_stock=2),
+        2: UdonSpot(spot_id=1, cell_id=2, chain_id=1, max_stock=2, current_stock=2),
+        11: UdonSpot(spot_id=2, cell_id=11, chain_id=2, max_stock=2, current_stock=2),
+    }
+    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+
+    # Scenario 1: Partial chain completion (2 of 3 chains collected)
+    agents_partial = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12),
+    }
+    engine_partial = SimulationEngine(game_map, agents_partial, match_days=1, steps_per_day=[20])
+    partial_plan = {
+        0: [
+            AgentAction(AgentActionType.MOVE, target_cell_id=1),
+            AgentAction(AgentActionType.MOVE, target_cell_id=2),
+        ]
+    }
+
+    eval_complete, eval_chains, eval_udons = DailyGoalEvaluator.evaluate(engine_partial, partial_plan)
+
+    # Ground-truth execution on SimulationEngine
+    gt_engine_partial = copy.deepcopy(engine_partial)
+    for act in partial_plan[0]:
+        gt_engine_partial.current_step = gt_engine_partial.agents[0].busy_until_step
+        gt_engine_partial.execute_agent_action(0, act)
+    gt_score_partial = gt_engine_partial.calculate_scores()
+
+    assert eval_complete is False, "Partial plan should not report all chains met"
+    assert eval_chains == gt_score_partial.unique_chains_total == 2
+    assert eval_udons == gt_score_partial.total_udons == 2
+
+    # Scenario 2: Complete multi-agent multi-chain plan
+    agents_full = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12),
+        1: AgentState(agent_id=1, agent_type=AgentType.REFUEL, cell_id=0, fuel=100, max_fuel=100),
+        2: AgentState(agent_id=2, agent_type=AgentType.PATROL, cell_id=10, fuel=12, max_fuel=12),
+    }
+    engine_full = SimulationEngine(game_map, agents_full, match_days=1, steps_per_day=[20])
+    full_plan = {
+        0: [
+            AgentAction(AgentActionType.MOVE, target_cell_id=1),
+            AgentAction(AgentActionType.MOVE, target_cell_id=2),
+        ],
+        1: [
+            AgentAction(AgentActionType.WAIT, wait_steps=4),
+        ],
+        2: [
+            AgentAction(AgentActionType.MOVE, target_cell_id=11),
+        ],
+    }
+
+    eval_complete_f, eval_chains_f, eval_udons_f = DailyGoalEvaluator.evaluate(engine_full, full_plan)
+
+    # Ground-truth execution on SimulationEngine with Refuel prioritisation
+    gt_engine_full = copy.deepcopy(engine_full)
+    sorted_aids = sorted(
+        full_plan.keys(),
+        key=lambda aid: 0 if gt_engine_full.agents[aid].agent_type == AgentType.REFUEL else 1,
+    )
+    for aid in sorted_aids:
+        for act in full_plan[aid]:
+            gt_engine_full.current_step = gt_engine_full.agents[aid].busy_until_step
+            gt_engine_full.execute_agent_action(aid, act)
+    gt_score_full = gt_engine_full.calculate_scores()
+
+    assert eval_complete_f is True, "Full plan should report all available chains met"
+    assert eval_chains_f == gt_score_full.unique_chains_total == 3
+    assert eval_udons_f == gt_score_full.total_udons == 3
