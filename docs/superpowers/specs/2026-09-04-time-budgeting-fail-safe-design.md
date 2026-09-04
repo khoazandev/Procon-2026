@@ -1,7 +1,7 @@
 # Design Specification: Time Budgeting & Two-Phase Fail-Safe Architecture
 
 **Project:** Procon-2026 HEXUDON AI Grandmaster System  
-**Date:** 2026-09-04 (Revised & Hardened)  
+**Date:** 2026-09-04 (Hardened v2.1)  
 **Status:** Approved with Expert Auditor Refinements  
 **Author:** Solution Architect & Lead Technical Auditor  
 
@@ -14,7 +14,7 @@ In the NAPROCK 18th International Programming Contest (HEXUDON section), match s
 Furthermore, the official competition statement explicitly dictates two critical rules:
 1. **Rule on Re-submissions (Page 7, Note 5 & 6):**  
    *"Việc gửi lại được phép trong thời hạn... Câu trả lời hợp lệ cuối cùng được chấp nhận sẽ được áp dụng."* (Re-submissions within the deadline are permitted. The last accepted valid answer applies).  
-   *However, Note 5 warns against flooding the server with excessive requests.* Therefore, our architecture restricts network submissions to **strictly at most 2 requests per day**: exactly 1 initial Safety Lock submission, and at most 1 optional Overwrite submission.
+   *Note 5 warns against flooding the server with excessive requests.* Therefore, our architecture restricts the system to **strictly at most 2 successful plan submissions accepted per day** (1 initial Safety Lock + at most 1 optional Overwrite). Transport-level network retries for a dropped packet do not consume this logical quota.
 2. **Scoring Hierarchy (Page 7, Criterion 4):**  
    If teams tie on unique franchise chains and total udons, the team with the lowest cumulative response time wins.
 
@@ -32,7 +32,7 @@ This design introduces a hardened **Smart Two-Phase Submission & Adaptive Time B
 │                        PROCON OFFICIAL MATCH SERVER                    │
 └──────────────────┬─────────────────────────────────▲───────────────────┘
                    │ 1. GET /matches/{id}            │ 2. POST /action
-                   ▼                                 │    (Max 2 submissions)
+                   ▼                                 │    (Max 2 Accepted Plans)
 ┌────────────────────────────────────────────────────┴───────────────────┐
 │              ProconHTTPClient (http_client.py / client.py)             │
 │  - TimeBudgetManager: RTT tracking, half-RTT offset, SafeDeadline      │
@@ -52,7 +52,7 @@ This design introduces a hardened **Smart Two-Phase Submission & Adaptive Time B
 
 ---
 
-## 3. Detailed Architectural Refinements (Addressing Auditor Findings)
+## 3. Detailed Architectural Refinements
 
 ### 3.1 Unification of Phase 1 Timing & Benchmarks
 - **Pure Compute Budget:**
@@ -96,11 +96,12 @@ This design introduces a hardened **Smart Two-Phase Submission & Adaptive Time B
   $$\text{ChainsCollected}(\text{Plan}_1) == \text{TotalAvailableUnvisitedChains}(\text{Map})$$
   If even a single reachable chain is uncollected, Phase 2 is flagged as necessary (if time budget permits).
 
-### 3.6 Strict Two-Submission Limit (Anti-Flooding Compliance)
-- To comply with Note 5 (prohibiting excessive submissions), the client implements a strict state machine:
-  * `State.UNSUBMITTED` $\to$ `State.PHASE_1_LOCKED` (1st HTTP POST).
-  * `State.PHASE_1_LOCKED` $\to$ `State.PHASE_2_OVERWRITTEN` (Optional 2nd HTTP POST, only if score strictly improves).
-  * No further submissions are possible for that day.
+### 3.6 Strict Definition of Two-Submission Limit vs Network Retries
+- **Semantic/Application-Level Definition:**  
+  The limit of 2 applies strictly to **logical action plans successfully accepted by the server (`HTTP 200 OK`)**, NOT to physical HTTP attempt counts caused by network drops:
+  1. **Phase 1 (Safety Lock):** The client attempts to deliver `Plan_1`. If a transient network glitch or timeout occurs, the transport layer retries up to 3 times with exponential backoff ($50\text{ ms} \to 150\text{ ms} \to 300\text{ ms}$). All retries count towards completing the **1st accepted submission**.
+  2. **Phase 2 (Optional Overwrite):** Only if Phase 1 was confirmed (`HTTP 200 OK`) AND a strictly superior plan was discovered, the client initiates the **2nd accepted submission**. It also possesses its own transport retry budget (up to 2 retries).
+  3. **State Machine Invariant:** At most **two `HTTP 200 OK` action responses** are ever solicited per day, ensuring 100% compliance with Note 5's anti-flooding rule while completely shielding the system from packet-loss disqualification.
 
 ---
 
@@ -122,7 +123,7 @@ sequenceDiagram
     Client->>Orch: compute_phase_1(engine)
     Note over Orch: Hungarian MCMF + Flying Rendezvous (<= 2.0 ms)
     Orch-->>Client: Plan_1
-    Client->>Server: 1st POST /action (Plan_1)
+    Client->>Server: 1st Logical POST /action (Plan_1) [With Transport Retries if lag]
     Server-->>Client: 200 OK (Safety Lock Confirmed!)
 
     %% Goal Evaluation
@@ -136,7 +137,7 @@ sequenceDiagram
         
         alt Worker finds Plan_2 > Plan_1 before deadline
             Worker-->>Client: Plan_2 (Strictly Higher Score)
-            Client->>Server: 2nd POST /action (Plan_2) [Final Overwrite]
+            Client->>Server: 2nd Logical POST /action (Plan_2) [Final Overwrite]
             Server-->>Client: 200 OK (Final Plan Adopted)
         else Watchdog expires before improvement
             Watchdog-->>Worker: stop_event.set() (Immediate Abort)
@@ -148,28 +149,42 @@ sequenceDiagram
 
 ---
 
-## 5. Testing & Verification Strategy
+## 5. Error Handling & Edge Cases
 
-### 5.1 Unit Tests (`tests/test_two_phase_fail_safe.py`)
+| Scenario | System Behavior | Mitigation & Invariant |
+| :--- | :--- | :--- |
+| **Phase 1 POST drops packet / timeouts** | Transport layer retries up to 3 times ($50 \to 150 \to 300\text{ ms}$). | Retries belong to Logical Submission #1. Once 200 OK is received, Phase 2 remains eligible if time permits. |
+| **Server Timeout is very short ($\le 500\text{ ms}$)** | Phase 2 is automatically bypassed. | Phase 1 runs in $\le 2.0\text{ ms}$ and submits immediately. Zero risk of TLE. |
+| **High Network Jitter ($\text{RTT} > 200\text{ ms}$)** | EMA adjusts `SafeDeadline` backward dynamically. | Buffer increases dynamically, leaving enough headroom for submission. |
+| **Network Disconnection during Phase 2 Overwrite** | Catch exception, log warning, abort overwrite. | `Plan_1` was already confirmed by server; team avoids disqualification and keeps valid score. |
+| **Worker Thread Stalls in Phase 2** | Watchdog fires, `stop_event.set()` called. Search checks event every $\le 5\text{ ms}$. | Non-blocking join (`timeout=0.08s`). Thread has `daemon=True`, preventing process hang. |
+| **Client or Server Restarts Mid-Match** | `MatchStateCache` reads latest local state snapshot. | Resumes state instantly from `.cache/match_{id}_day_{d}.json` without re-requesting history. |
+| **Invalid Action Generated** | Pre-flight validator catches violation before HTTP call. | Fallbacks to safe `WAIT` action, preventing HTTP 400 Bad Request. |
+
+---
+
+## 6. Testing & Verification Strategy
+
+### 6.1 Unit Tests (`tests/test_two_phase_fail_safe.py`)
 1. `test_time_budget_calculation_with_half_rtt`: Validates `SafeDeadline` with cold-start 100ms prior and half-RTT server time adjustment.
 2. `test_phase_1_latency_bounds`: Benchmarks Phase 1 on $8\times 8$, $16\times 16$, and $32\times 32$ maps, asserting compute time $\le 2.0\text{ ms}$.
 3. `test_daily_goal_evaluator_fidelity`: Cross-verifies evaluator output against `SimulationEngine` ground-truth scores.
 4. `test_watchdog_thread_cooperative_abort`: Verifies daemon worker exits in $\le 5.0\text{ ms}$ upon `stop_event.set()` without zombie processes.
-5. `test_strict_two_submission_limit`: Verifies that at most 2 submissions are ever dispatched per day.
+5. `test_strict_two_logical_submission_limit`: Verifies that at most 2 successful plan submissions are dispatched per day, and retries do not decrement the Phase 2 quota.
 6. `test_preflight_validator_bounds`: Tests rejecting out-of-bounds steps, pond entries, and negative fuel.
 7. `test_match_cache_serialization`: Verifies JSON caching and recovery under simulated network disconnect.
 
-### 5.2 Integration Tests
+### 6.2 Integration Tests
 - Run 8-team simulation with `mock_server/multi_team_engine.py` with injected artificial 50 ms network lag and strict 1.0s timeout.
 - Assert: **0% TLE**, **100% valid turns**, average latency $< 5\text{ ms}$ for early-exit days.
 
 ---
 
-## 6. Implementation Plan Checklist
+## 7. Implementation Plan Checklist
 
 1. [ ] Create `core/time_budget.py` (`TimeBudgetManager` with EMA RTT, half-RTT offset, safe deadline).
 2. [ ] Create `core/match_cache.py` (`MatchStateCache` with pre-flight validator).
 3. [ ] Create `solver/two_phase_orchestrator.py` (`TwoPhaseOrchestrator`, `DailyGoalEvaluator`, `WatchdogTimer`, daemon worker).
-4. [ ] Integrate into `client.py` and `http_client.py`.
+4. [ ] Integrate into `client.py` and `http_client.py` with logical submission state machine.
 5. [ ] Write unit test suite in `tests/test_two_phase_fail_safe.py`.
 6. [ ] Execute automated benchmark verification via `tools/execute_benchmark.py`.
