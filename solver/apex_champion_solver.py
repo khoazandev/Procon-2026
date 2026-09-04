@@ -1,17 +1,19 @@
 from enum import Enum
+from typing import Optional, Dict, List
 from core.simulator import SimulationEngine
 from core.agent import AgentType, AgentAction, AgentActionType, AgentState
 from solver.flying_rendezvous import plan_multi_flying_rendezvous
 from solver.traffic_sabotage import detect_chokepoints_and_plan_sabotage, plan_sabotage_route
 from solver.mcmf_vrp_optimizer import solve_mcmf_vrp_daily_plan
 from solver.evolutionary_optimizer import StrategyGenome, ParameterizedEvolutionarySolver
-from solver.mcts_engine import HexudonMCTSEngine
+
 
 class TacticalPlanMode(str, Enum):
     PLAN_ALPHA_BLITZ = "PLAN_ALPHA_BLITZ"       # Tấn công thần tốc gom Udon (MCMF + Flying Rendezvous)
     PLAN_BRAVO_SABOTAGE = "PLAN_BRAVO_SABOTAGE" # Gài bẫy kẹt xe đối thủ ở Ngày 1
     PLAN_CHARLIE_RANGE = "PLAN_CHARLIE_RANGE"   # Phòng thủ siêu tầm xa né tắc đường
     PLAN_OMEGA_MCTS = "PLAN_OMEGA_MCTS"         # 🧠 Chế độ Tư Duy Sâu AlphaZero MCTS
+
 
 class ApexChampionSolver:
     """
@@ -20,7 +22,7 @@ class ApexChampionSolver:
     1. Multi-Fleet Flying Rendezvous (Hỗ trợ tùy ý 1, 2, 3... xe tiếp tế và bất kỳ số lượng xe tuần tra)
     2. Traffic Sabotage (Gài bẫy kẹt xe đối thủ)
     3. MCMF VRP (Quy hoạch toàn cục tối ưu toán học)
-    4. AlphaZero MCTS Deep Lookahead (Tư duy sâu 5-10 bước)
+    4. AlphaZero MCTS Deep Lookahead (Tư duy sâu 5-10 bước - Lazy Loaded)
     5. Tactical Mode Switching (Chuyển đổi chiến thuật tác chiến tức thì)
     """
     def __init__(
@@ -34,12 +36,24 @@ class ApexChampionSolver:
         except Exception:
             genome = StrategyGenome(name="Apex_Default")
         self.base_solver = ParameterizedEvolutionarySolver(genome)
-        self.mcts_engine = HexudonMCTSEngine(num_simulations=20)
+        self._mcts_engine = None
+
+    @property
+    def mcts_engine(self):
+        """Lazy loads PyTorch neural net and MCTS only when PLAN_OMEGA_MCTS is requested."""
+        if self._mcts_engine is None:
+            from solver.mcts_engine import HexudonMCTSEngine
+            self._mcts_engine = HexudonMCTSEngine(num_simulations=20)
+        return self._mcts_engine
+
+    @mcts_engine.setter
+    def mcts_engine(self, engine):
+        self._mcts_engine = engine
 
     def set_tactical_mode(self, new_mode: TacticalPlanMode):
         self.mode = new_mode
 
-    def plan_day(self, engine: SimulationEngine) -> dict[int, list[AgentAction]]:
+    def plan_day(self, engine: SimulationEngine) -> Dict[int, List[AgentAction]]:
         game_map = engine.game_map
         max_steps = engine.steps_per_day[engine.current_day - 1]
         patrols = [a for a in engine.agents.values() if a.agent_type == AgentType.PATROL]
