@@ -156,6 +156,7 @@ class TwoPhaseOrchestrator:
                     if (c_chains, c_udons) > best_c_score:
                         best_c_score = (c_chains, c_udons)
                         best_cand = cand
+                        improved_plan_container[0] = cand
                 except Exception:
                     break
                 time.sleep(0.005)  # 5ms granularity
@@ -173,5 +174,6 @@ class TwoPhaseOrchestrator:
         finally:
             stop_event.set()
             watchdog.cancel()
+            worker_thread.join(timeout=0.05)
 
         return improved_plan_container[0]

@@ -6,11 +6,14 @@ and posts validated action plans with auto-retry and latency monitoring.
 import time
 import json
 from dataclasses import dataclass
+from typing import Optional, Dict, Any, Union, List
 import httpx
+from client import ProconClient
 from core.terrain import TerrainType, RoadState
 from core.map import GameMap, UdonSpot
 from core.agent import AgentType, AgentState, AgentActionType
 from core.simulator import SimulationEngine
+from core.match_cache import MatchStateCache
 from solver.apex_champion_solver import ApexChampionSolver
 
 @dataclass
@@ -22,14 +25,26 @@ class MatchConnectionConfig:
     retry_attempts: int = 3
 
 class ProconHTTPClient:
-    def __init__(self, config: MatchConnectionConfig | None = None):
+    def __init__(
+        self,
+        config: MatchConnectionConfig | None = None,
+        procon_client: Optional[ProconClient] = None,
+        cache_dir: str = ".cache",
+    ):
         self.config = config or MatchConnectionConfig()
         self.headers = {
             "Authorization": f"Bearer {self.config.token}",
             "Content-Type": "application/json",
             "User-Agent": "Procon2026-Hexudon-ChampionClient/1.0",
         }
-        self.solver = ApexChampionSolver()
+        self.procon_client = procon_client or ProconClient(
+            server_timeout_sec=self.config.timeout_sec,
+            cache_dir=cache_dir,
+        )
+        self.solver = self.procon_client.solver
+        self.cache = self.procon_client.cache
+        self.logical_submissions_count = 0
+        self.daily_logical_submissions: Dict[int, int] = {}
 
     def fetch_match_info(self) -> dict:
         """Fetches initial match configuration from server."""
@@ -39,35 +54,148 @@ class ProconHTTPClient:
             resp.raise_for_status()
             return resp.json()
 
-    def submit_day_action(self, day: int, actions_payload: dict) -> dict:
-        """Submits today's action plan to official server."""
+    def declare_agents(self, roles_payload: list) -> dict:
+        """Submits pre-match agent role declaration to official server."""
+        url = f"{self.config.server_url}/matches/{self.config.match_id}/agents"
+        payload = {"agents": roles_payload}
+        with httpx.Client(timeout=self.config.timeout_sec) as client:
+            resp = client.post(url, headers=self.headers, json=payload)
+            resp.raise_for_status()
+            return resp.json()
+
+    def submit_day_action(
+        self,
+        day: int,
+        actions_payload: Union[dict, str],
+        max_retries: Optional[int] = None,
+    ) -> dict:
+        """
+        Submits today's action plan to official server with transport retries.
+        Strictly enforces the rule of at most 2 successful logical submissions per day.
+        Transport-level network retries do NOT consume the logical overwrite quota.
+        """
+        if self.daily_logical_submissions.get(day, 0) >= 2:
+            return {
+                "status": "BLOCKED",
+                "error": f"Daily logical submission quota (2) reached for day {day}",
+            }
+
         url = f"{self.config.server_url}/matches/{self.config.match_id}/action"
+
+        if isinstance(actions_payload, str):
+            try:
+                parsed = json.loads(actions_payload)
+                actions = parsed.get("actions", parsed)
+            except Exception:
+                actions = actions_payload
+        elif isinstance(actions_payload, dict) and "actions" in actions_payload:
+            actions = actions_payload["actions"]
+        else:
+            actions = actions_payload
+
         payload = {
             "day": day,
-            "actions": actions_payload,
+            "actions": actions,
         }
-        for attempt in range(1, self.config.retry_attempts + 1):
+
+        retries = max_retries if max_retries is not None else self.config.retry_attempts
+        last_error = None
+
+        for attempt in range(1, retries + 1):
             try:
                 t0 = time.time()
                 with httpx.Client(timeout=self.config.timeout_sec) as client:
                     resp = client.post(url, headers=self.headers, json=payload)
                     resp.raise_for_status()
-                    latency_ms = (time.time() - t0) * 1000
-                    return {"status": "SUCCESS", "latency_ms": latency_ms, "data": resp.json()}
+                    latency_ms = (time.time() - t0) * 1000.0
+                    try:
+                        resp_data = resp.json()
+                    except Exception:
+                        resp_data = {"status": "ok"}
+
+                    # Successful 200 OK logical submission
+                    self.daily_logical_submissions[day] = (
+                        self.daily_logical_submissions.get(day, 0) + 1
+                    )
+                    self.logical_submissions_count = self.daily_logical_submissions[day]
+
+                    # Record RTT sample into TimeBudgetManager
+                    self.procon_client.time_budget.record_rtt_sample(latency_ms)
+
+                    return {
+                        "status": "SUCCESS",
+                        "latency_ms": latency_ms,
+                        "data": resp_data,
+                        "attempt": attempt,
+                    }
             except Exception as e:
-                if attempt == self.config.retry_attempts:
-                    return {"status": "ERROR", "error": str(e)}
-                time.sleep(0.05)
+                last_error = str(e)
+                if attempt == retries:
+                    return {"status": "ERROR", "error": last_error, "attempt": attempt}
+                time.sleep(0.05 * (attempt ** 1.2))
+
+        return {"status": "ERROR", "error": last_error, "attempt": retries}
+
+    def play_turn_two_phase(self, day: int, match_state: Optional[dict] = None) -> dict:
+        """
+        Executes a turn using the Two-Phase fail-safe workflow:
+        1. Snapshot state to MatchStateCache.
+        2. Compute Plan 1 (Safety Lock) and Plan 2 (Deep Lookahead).
+        3. Submit Plan 1 with transport retry (up to 3 times).
+        4. If not early_exit and Plan 2 exists, submit Plan 2 (Overwrite) with transport retry.
+        5. Strictly guarantee at most 2 successful logical submissions per day.
+        """
+        # 1. Snapshot state to MatchStateCache
+        state_payload = match_state or self.procon_client.latest_payload
+        if state_payload is None and self.procon_client.engine is None:
+            try:
+                state_payload = self.fetch_match_info()
+            except Exception:
+                state_payload = None
+
+        if state_payload is not None:
+            self.cache.save_state(self.config.match_id, day, state_payload)
+            if self.procon_client.engine is None and "terrain_grid" in state_payload:
+                self.procon_client.load_from_server_json(state_payload)
+        else:
+            # Fallback snapshot
+            self.cache.save_state(self.config.match_id, day, {"day": day, "match_id": self.config.match_id})
+
+        # 2. Compute Two-Phase plans
+        plan1_json, plan2_json, meta = self.procon_client.compute_day_two_phase()
+
+        # 3. Submit Plan 1 (Safety Lock)
+        plan1_res = self.submit_day_action(day, plan1_json, max_retries=3)
+
+        # 4. If early_exit is False and Plan 2 exists, submit Plan 2 (Overwrite)
+        plan2_res = None
+        if (
+            not meta.get("early_exit", False)
+            and plan2_json is not None
+            and self.daily_logical_submissions.get(day, 0) < 2
+        ):
+            plan2_res = self.submit_day_action(day, plan2_json, max_retries=self.config.retry_attempts)
+
+        overall_status = "SUCCESS" if (
+            plan1_res.get("status") == "SUCCESS" or (plan2_res and plan2_res.get("status") == "SUCCESS")
+        ) else "ERROR"
+
+        return {
+            "status": overall_status,
+            "day": day,
+            "logical_submissions": self.daily_logical_submissions.get(day, 0),
+            "plan1_result": plan1_res,
+            "plan2_result": plan2_res,
+            "meta": meta,
+        }
 
     def play_live_match(self):
         """Full automated match loop."""
         print(f"📡 Connecting to Procon Server at {self.config.server_url} (Match ID: {self.config.match_id})...")
         match_info = self.fetch_match_info()
         print("✅ Match configuration received successfully!")
-        
-        # Parse map & run days
-        # ... Ready for official contest server connection
         return match_info
 
 if __name__ == "__main__":
     print("🚀 Procon-2026 Production HTTP REST Client initialized.")
+

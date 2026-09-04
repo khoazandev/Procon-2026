@@ -373,3 +373,144 @@ def test_two_phase_orchestrator_run_phase_2_finds_improvement():
     assert improved[0][0].target_cell_id == 1
 
 
+# ============================================================================
+# Task 4: Client Bridges Integration Tests
+# ============================================================================
+from unittest.mock import patch, MagicMock
+import httpx
+from client import ProconClient
+from http_client import ProconHTTPClient, MatchConnectionConfig
+
+
+def test_client_two_phase_execution_flow():
+    client = ProconClient()
+    payload = {
+        "width": 10,
+        "height": 10,
+        "terrain_grid": [0] * 100,
+        "spots": [{"spot_id": 0, "cell_id": 11, "chain_id": 0, "max_stock": 2, "current_stock": 2}],
+        "agents": [
+            {"agent_id": 0, "agent_type": 0, "cell_id": 0, "fuel": 12, "max_fuel": 12},
+            {"agent_id": 1, "agent_type": 1, "cell_id": 1, "fuel": 100, "max_fuel": 100},
+        ],
+        "match_days": 1,
+        "steps_per_day": [20],
+        "response_time_sec": 2.0,
+    }
+    client.load_from_server_json(payload)
+
+    plan1_json, plan2_json, meta = client.compute_day_two_phase()
+    assert plan1_json is not None
+    assert meta["phase_1_latency_ms"] < 3.0
+    assert meta["early_exit"] is True  # Single chain collected in phase 1 -> early exit
+    assert plan2_json is None
+    assert meta["chains_count"] >= 1
+
+
+def test_strict_two_logical_submission_limit(tmp_path):
+    config = MatchConnectionConfig(
+        server_url="http://127.0.0.1:8080",
+        token="test_token",
+        match_id=42,
+        timeout_sec=1.0,
+        retry_attempts=3,
+    )
+    procon_client = ProconClient(cache_dir=str(tmp_path))
+    http_client = ProconHTTPClient(config=config, procon_client=procon_client, cache_dir=str(tmp_path))
+
+    # Mock compute_day_two_phase to return plan1 and plan2 (not early exit)
+    meta = {
+        "phase_1_latency_ms": 0.5,
+        "early_exit": False,
+        "chains_count": 1,
+        "udons_count": 1,
+        "phase_2_latency_ms": 10.0,
+        "phase_2_improved": True,
+        "day": 1,
+    }
+    plan1_json = '{"actions": {"0": [{"type": "WAIT", "steps": 1}]}}'
+    plan2_json = '{"actions": {"0": [{"type": "MOVE", "target": 1}]}}'
+    procon_client.compute_day_two_phase = MagicMock(return_value=(plan1_json, plan2_json, meta))
+    procon_client.latest_payload = {"match_id": 42, "day": 1, "width": 10, "height": 10}
+
+    # Simulate network:
+    # Plan 1: attempt 1 raises network error, attempt 2 returns 200 OK -> logical #1
+    # Plan 2: attempt 1 raises network error, attempt 2 returns 200 OK -> logical #2
+    mock_resp_success = MagicMock(spec=httpx.Response)
+    mock_resp_success.status_code = 200
+    mock_resp_success.json.return_value = {"status": "ok"}
+    mock_resp_success.raise_for_status.return_value = None
+
+    side_effects = [
+        httpx.ConnectError("Packet drop on attempt 1"),
+        mock_resp_success,
+        httpx.ConnectError("Jitter on attempt 1"),
+        mock_resp_success,
+    ]
+
+    with patch("httpx.Client.post", side_effect=side_effects) as mock_post:
+        turn_result = http_client.play_turn_two_phase(day=1)
+
+        # Total HTTP calls = 4 (2 retried calls + 2 successes)
+        assert mock_post.call_count == 4
+        # Logical submissions strictly capped at 2
+        assert turn_result["logical_submissions"] == 2
+        assert turn_result["status"] == "SUCCESS"
+        assert turn_result["plan1_result"]["status"] == "SUCCESS"
+        assert turn_result["plan1_result"]["attempt"] == 2
+        assert turn_result["plan2_result"]["status"] == "SUCCESS"
+        assert turn_result["plan2_result"]["attempt"] == 2
+
+        # A 3rd logical submission attempt in the same day must be strictly BLOCKED
+        blocked_attempt = http_client.submit_day_action(day=1, actions_payload={"actions": {}})
+        assert blocked_attempt["status"] == "BLOCKED"
+        # call_count remains 4, no extra HTTP call dispatched
+        assert mock_post.call_count == 4
+
+
+def test_client_two_phase_execution_with_phase_2_improvement(tmp_path):
+    client = ProconClient(cache_dir=str(tmp_path))
+    payload = {
+        "width": 10,
+        "height": 10,
+        "terrain_grid": [0] * 100,
+        "spots": [
+            {"spot_id": 0, "cell_id": 11, "chain_id": 0, "max_stock": 2, "current_stock": 2},
+            {"spot_id": 1, "cell_id": 2, "chain_id": 1, "max_stock": 2, "current_stock": 2},
+            {"spot_id": 2, "cell_id": 3, "chain_id": 2, "max_stock": 2, "current_stock": 2},
+        ],
+        "agents": [
+            {"agent_id": 0, "agent_type": 0, "cell_id": 0, "fuel": 12, "max_fuel": 12},
+            {"agent_id": 1, "agent_type": 0, "cell_id": 1, "fuel": 12, "max_fuel": 12},
+        ],
+        "match_days": 1,
+        "steps_per_day": [20],
+        "response_time_sec": 1.0,
+    }
+    client.load_from_server_json(payload)
+
+    class MockBetterDeepSolver:
+        def plan_day(self, eng):
+            # Agent 0 reaches 11 (chain 0), Agent 1 reaches 2 (chain 1) and 3 (chain 2)
+            return {
+                0: [
+                    AgentAction(action_type=AgentActionType.MOVE, target_cell_id=1),
+                    AgentAction(action_type=AgentActionType.MOVE, target_cell_id=11),
+                ],
+                1: [
+                    AgentAction(action_type=AgentActionType.MOVE, target_cell_id=2),
+                    AgentAction(action_type=AgentActionType.MOVE, target_cell_id=3),
+                ],
+            }
+
+    plan1_json, plan2_json, meta = client.compute_day_two_phase(deep_solver=MockBetterDeepSolver())
+    assert plan1_json is not None
+    assert plan2_json is not None
+    assert meta["early_exit"] is False
+    assert meta["phase_2_improved"] is True
+    assert meta["chains_count"] == 3
+
+
+
+
+
