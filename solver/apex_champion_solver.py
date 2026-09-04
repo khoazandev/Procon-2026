@@ -5,20 +5,23 @@ from solver.flying_rendezvous import plan_multi_flying_rendezvous
 from solver.traffic_sabotage import detect_chokepoints_and_plan_sabotage, plan_sabotage_route
 from solver.mcmf_vrp_optimizer import solve_mcmf_vrp_daily_plan
 from solver.evolutionary_optimizer import StrategyGenome, ParameterizedEvolutionarySolver
+from solver.mcts_engine import HexudonMCTSEngine
 
 class TacticalPlanMode(str, Enum):
     PLAN_ALPHA_BLITZ = "PLAN_ALPHA_BLITZ"       # Tấn công thần tốc gom Udon (MCMF + Flying Rendezvous)
     PLAN_BRAVO_SABOTAGE = "PLAN_BRAVO_SABOTAGE" # Gài bẫy kẹt xe đối thủ ở Ngày 1
     PLAN_CHARLIE_RANGE = "PLAN_CHARLIE_RANGE"   # Phòng thủ siêu tầm xa né tắc đường
+    PLAN_OMEGA_MCTS = "PLAN_OMEGA_MCTS"         # 🧠 Chế độ Tư Duy Sâu AlphaZero MCTS
 
 class ApexChampionSolver:
     """
     The Apex Grandmaster Championship Solver.
-    Integrates all 4 top-tier weapons:
+    Integrates all top-tier weapons:
     1. Multi-Fleet Flying Rendezvous (Hỗ trợ tùy ý 1, 2, 3... xe tiếp tế và bất kỳ số lượng xe tuần tra)
     2. Traffic Sabotage (Gài bẫy kẹt xe đối thủ)
     3. MCMF VRP (Quy hoạch toàn cục tối ưu toán học)
-    4. Tactical Mode Switching (Chuyển đổi chiến thuật tác chiến tức thì)
+    4. AlphaZero MCTS Deep Lookahead (Tư duy sâu 5-10 bước)
+    5. Tactical Mode Switching (Chuyển đổi chiến thuật tác chiến tức thì)
     """
     def __init__(
         self,
@@ -31,6 +34,7 @@ class ApexChampionSolver:
         except Exception:
             genome = StrategyGenome(name="Apex_Default")
         self.base_solver = ParameterizedEvolutionarySolver(genome)
+        self.mcts_engine = HexudonMCTSEngine(num_simulations=20)
 
     def set_tactical_mode(self, new_mode: TacticalPlanMode):
         self.mode = new_mode
@@ -46,7 +50,6 @@ class ApexChampionSolver:
             chokepoints = detect_chokepoints_and_plan_sabotage(game_map, num_teams=8)
             if chokepoints:
                 base_plan = self.base_solver.plan_day(engine)
-                # First refuel executes sabotage, others assist
                 for r in refuels:
                     base_plan[r.agent_id] = plan_sabotage_route(game_map, r, chokepoints, max_steps)
                 return base_plan
@@ -55,5 +58,11 @@ class ApexChampionSolver:
         if self.mode == TacticalPlanMode.PLAN_ALPHA_BLITZ:
             return plan_multi_flying_rendezvous(game_map, refuels, patrols, max_steps)
 
-        # Tactical Branch 3: Plan Charlie / Standard Evolved Baseline
+        # Tactical Branch 3: Plan Omega (AlphaZero MCTS Deep Lookahead)
+        if self.mode == TacticalPlanMode.PLAN_OMEGA_MCTS:
+            step_actions = self.mcts_engine.run_mcts_search(engine)
+            # Expand into daily trajectories
+            return {aid: [act] for aid, act in step_actions.items()}
+
+        # Tactical Branch 4: Plan Charlie / Standard Evolved Baseline
         return self.base_solver.plan_day(engine)

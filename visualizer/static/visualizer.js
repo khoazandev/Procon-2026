@@ -67,7 +67,8 @@ function renderTeamsUI() {
         <option value="apex_alpha_blitz" ${team.solver_key === 'apex_alpha_blitz' ? 'selected' : ''}>⚡ APEX Plan Alpha (Tấn Công Tiếp Tế Lướt)</option>
         <option value="apex_bravo_sabotage" ${team.solver_key === 'apex_bravo_sabotage' ? 'selected' : ''}>💣 APEX Plan Bravo (Gài Bẫy Kẹt Xe Đối Thủ)</option>
         <option value="apex_charlie_range" ${team.solver_key === 'apex_charlie_range' ? 'selected' : ''}>🛡️ APEX Plan Charlie (Phòng Thủ Tầm Xa)</option>
-        <option value="neural_guided" ${team.solver_key === 'neural_guided' ? 'selected' : ''}>🧠 AI Deep ResNet (PyTorch)</option>
+        <option value="apex_omega_mcts" ${team.solver_key === 'apex_omega_mcts' ? 'selected' : ''}>🧠 APEX Plan Omega (Tư Duy Sâu AlphaZero MCTS)</option>
+        <option value="neural_guided" ${team.solver_key === 'neural_guided' ? 'selected' : ''}>🔬 AI Deep ResNet (PyTorch)</option>
         <option value="greedy_baseline" ${team.solver_key === 'greedy_baseline' ? 'selected' : ''}>⚡ Đối Thủ Tham Lam (Greedy Baseline)</option>
       </select>
       ${teamsList.length > 2 ? `<button class="btn-remove-team" onclick="removeTeam(${idx})">✕</button>` : ''}

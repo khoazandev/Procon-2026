@@ -21,7 +21,8 @@ AVAILABLE_SOLVERS = {
     "apex_alpha_blitz": ("⚡ APEX Plan Alpha (Tấn Công Tiếp Tế Lướt)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ)),
     "apex_bravo_sabotage": ("💣 APEX Plan Bravo (Gài Bẫy Kẹt Xe Đối Thủ)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_BRAVO_SABOTAGE)),
     "apex_charlie_range": ("🛡️ APEX Plan Charlie (Phòng Thủ Siêu Tầm Xa)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_CHARLIE_RANGE)),
-    "neural_guided": ("🧠 AI Mạng Nơ-ron Deep ResNet (PyTorch)", lambda: NeuralGuidedSolver()),
+    "apex_omega_mcts": ("🧠 APEX Plan Omega (Tư Duy Sâu AlphaZero MCTS)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_OMEGA_MCTS)),
+    "neural_guided": ("🔬 AI Deep ResNet Heuristic (PyTorch)", lambda: NeuralGuidedSolver()),
     "greedy_baseline": ("⚡ Đối Thủ Tham Lam (Greedy Baseline)", BaselineSolver),
 }
 
