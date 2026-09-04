@@ -54,3 +54,154 @@ def test_time_budget_custom_timestamp_and_exhaustion():
     mgr.start_day(server_start_timestamp=time.perf_counter() - 10.0)
     assert mgr.get_remaining_budget() == 0.0
     assert mgr.can_run_phase_2(min_budget_sec=0.50) is False
+
+
+# ============================================================================
+# Task 2: MatchStateCache and PreFlightValidator Tests
+# ============================================================================
+import os
+import shutil
+from core.match_cache import MatchStateCache, PreFlightValidator
+from core.terrain import TerrainType
+from core.map import GameMap
+from core.agent import AgentState, AgentType, AgentAction, AgentActionType
+
+
+def test_match_state_cache_roundtrip(tmp_path):
+    cache = MatchStateCache(cache_dir=str(tmp_path))
+    sample_payload = {"match_id": 1, "day": 2, "width": 10, "height": 10}
+    filepath = cache.save_state(match_id=1, day=2, state_payload=sample_payload)
+    assert os.path.exists(filepath)
+
+    recovered = cache.load_latest_state(match_id=1)
+    assert recovered is not None
+    assert recovered["day"] == 2
+    assert recovered["width"] == 10
+
+
+def test_match_state_cache_empty_and_ordering(tmp_path):
+    cache = MatchStateCache(cache_dir=str(tmp_path))
+    assert cache.load_latest_state(match_id=99) is None
+
+    cache.save_state(match_id=99, day=1, state_payload={"day": 1})
+    cache.save_state(match_id=99, day=5, state_payload={"day": 5})
+    cache.save_state(match_id=99, day=3, state_payload={"day": 3})
+
+    latest = cache.load_latest_state(match_id=99)
+    assert latest is not None
+    assert latest["day"] == 5
+
+
+def test_preflight_validator_rejects_pond_and_fuel():
+    w, h = 4, 4
+    grid = [TerrainType.PLAIN] * (w * h)
+    grid[1] = TerrainType.POND  # Cell 1 is Pond
+    game_map = GameMap(width=w, height=h, terrain_grid=grid)
+
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=1, max_fuel=12)
+    }
+
+    # 1. Invalid move into Pond
+    invalid_pond_actions = {0: [AgentAction(action_type=AgentActionType.MOVE, target_cell_id=1)]}
+    valid, msg = PreFlightValidator.validate_actions(game_map, agents, invalid_pond_actions, max_steps=10)
+    assert valid is False
+    assert "POND" in msg.upper()
+
+    # 2. Invalid fuel exhaustion (needs 1 fuel to leave plain, second move needs another fuel)
+    invalid_fuel_actions = {
+        0: [
+            AgentAction(action_type=AgentActionType.MOVE, target_cell_id=4),
+            AgentAction(action_type=AgentActionType.MOVE, target_cell_id=5),
+        ]
+    }
+    valid, msg = PreFlightValidator.validate_actions(game_map, agents, invalid_fuel_actions, max_steps=10)
+    assert valid is False
+    assert "FUEL" in msg.upper()
+
+
+def test_preflight_validator_rejects_non_adjacent_and_unknown_agent():
+    w, h = 4, 4
+    grid = [TerrainType.PLAIN] * (w * h)
+    game_map = GameMap(width=w, height=h, terrain_grid=grid)
+
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=10, max_fuel=12)
+    }
+
+    # Unknown agent
+    valid, msg = PreFlightValidator.validate_actions(
+        game_map, agents, {99: [AgentAction(action_type=AgentActionType.WAIT, wait_steps=1)]}, max_steps=10
+    )
+    assert valid is False
+    assert "99" in msg
+
+    # Non-adjacent jump (from cell 0 to cell 15)
+    invalid_jump = {0: [AgentAction(action_type=AgentActionType.MOVE, target_cell_id=15)]}
+    valid, msg = PreFlightValidator.validate_actions(game_map, agents, invalid_jump, max_steps=10)
+    assert valid is False
+    assert "ADJACENT" in msg.upper()
+
+
+def test_preflight_validator_steps_and_wait_validation():
+    w, h = 4, 4
+    grid = [TerrainType.PLAIN] * (w * h)
+    game_map = GameMap(width=w, height=h, terrain_grid=grid)
+
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=10, max_fuel=12)
+    }
+
+    # Wait with <= 0 steps
+    invalid_wait = {0: [AgentAction(action_type=AgentActionType.WAIT, wait_steps=0)]}
+    valid, msg = PreFlightValidator.validate_actions(game_map, agents, invalid_wait, max_steps=10)
+    assert valid is False
+    assert "WAIT" in msg.upper()
+
+    # Exceeding max steps with wait
+    exceed_wait = {0: [AgentAction(action_type=AgentActionType.WAIT, wait_steps=11)]}
+    valid, msg = PreFlightValidator.validate_actions(game_map, agents, exceed_wait, max_steps=10)
+    assert valid is False
+    assert "MAX_STEPS" in msg.upper() or "STEPS" in msg.upper()
+
+    # Exceeding max steps with moves (Plain costs 2 steps per move)
+    # max_steps = 3, 2 moves = 4 steps > 3
+    # cell 0 -> cell 4 (odd-r: (0,0)->(0,1), neighbor in hex)
+    # wait, cell 0 to cell 4 is neighbor. From cell 4, neighbor is cell 5 or 8.
+    exceed_moves = {
+        0: [
+            AgentAction(action_type=AgentActionType.MOVE, target_cell_id=4),
+            AgentAction(action_type=AgentActionType.MOVE, target_cell_id=0),
+        ]
+    }
+    valid, msg = PreFlightValidator.validate_actions(game_map, agents, exceed_moves, max_steps=3)
+    assert valid is False
+    assert "STEPS" in msg.upper()
+
+
+def test_preflight_validator_valid_trajectory():
+    w, h = 4, 4
+    grid = [TerrainType.PLAIN] * (w * h)
+    game_map = GameMap(width=w, height=h, terrain_grid=grid)
+
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=10, max_fuel=12),
+        1: AgentState(agent_id=1, agent_type=AgentType.REFUEL, cell_id=1, fuel=100, max_fuel=100),
+    }
+
+    valid_actions = {
+        0: [
+            AgentAction(action_type=AgentActionType.MOVE, target_cell_id=4),
+            AgentAction(action_type=AgentActionType.WAIT, wait_steps=2),
+        ],
+        1: [
+            AgentAction(action_type=AgentActionType.WAIT, wait_steps=4),
+        ],
+    }
+    # agent 0: move from 0 costs 2 steps (plain), wait costs 2 steps -> total 4 steps <= 10
+    # fuel consumed: 1 fuel (patrol) <= 10
+    # agent 1: refuel agent, wait costs 4 steps <= 10
+    valid, msg = PreFlightValidator.validate_actions(game_map, agents, valid_actions, max_steps=10)
+    assert valid is True
+    assert msg == "Valid"
+
