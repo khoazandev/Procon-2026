@@ -205,3 +205,171 @@ def test_preflight_validator_valid_trajectory():
     assert valid is True
     assert msg == "Valid"
 
+
+# ============================================================================
+# Task 3: TwoPhaseOrchestrator, DailyGoalEvaluator, and WatchdogTimer Tests
+# ============================================================================
+import threading
+from core.map import UdonSpot
+from core.simulator import SimulationEngine
+from solver.two_phase_orchestrator import (
+    TwoPhaseOrchestrator,
+    DailyGoalEvaluator,
+    WatchdogTimer,
+)
+
+
+def test_daily_goal_evaluator_all_chains_met():
+    w, h = 8, 8
+    grid = [TerrainType.PLAIN] * (w * h)
+    spots = {
+        1: UdonSpot(spot_id=0, cell_id=1, chain_id=0, max_stock=2, current_stock=2)
+    }
+    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12)
+    }
+    engine = SimulationEngine(game_map, agents, match_days=1, steps_per_day=[10])
+
+    plan = {0: [AgentAction(AgentActionType.MOVE, target_cell_id=1)]}
+    is_complete, chains, udons = DailyGoalEvaluator.evaluate(engine, plan)
+    assert is_complete is True
+    assert chains == 1
+    assert udons == 1
+
+
+def test_daily_goal_evaluator_partial_chains_not_met():
+    w, h = 8, 8
+    grid = [TerrainType.PLAIN] * (w * h)
+    # 2 spots with different chains: 0 and 1
+    spots = {
+        1: UdonSpot(spot_id=0, cell_id=1, chain_id=0, max_stock=2, current_stock=2),
+        2: UdonSpot(spot_id=1, cell_id=2, chain_id=1, max_stock=2, current_stock=2),
+    }
+    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12)
+    }
+    engine = SimulationEngine(game_map, agents, match_days=1, steps_per_day=[10])
+
+    # Plan only visits cell 1 (chain 0), leaving chain 1 unvisited
+    plan = {0: [AgentAction(AgentActionType.MOVE, target_cell_id=1)]}
+    is_complete, chains, udons = DailyGoalEvaluator.evaluate(engine, plan)
+    assert is_complete is False
+    assert chains == 1
+    assert udons == 1
+
+
+def test_two_phase_orchestrator_phase_1_latency():
+    w, h = 16, 16
+    grid = [TerrainType.PLAIN] * (w * h)
+    spots = {
+        i * 10: UdonSpot(spot_id=i, cell_id=i * 10, chain_id=i % 5, max_stock=3, current_stock=3)
+        for i in range(1, 8)
+    }
+    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12),
+        1: AgentState(agent_id=1, agent_type=AgentType.REFUEL, cell_id=1, fuel=100, max_fuel=100),
+    }
+    engine = SimulationEngine(game_map, agents, match_days=1, steps_per_day=[25])
+
+    orch = TwoPhaseOrchestrator()
+    t0 = time.perf_counter()
+    plan_1 = orch.run_phase_1(engine)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert 0 in plan_1
+    assert 1 in plan_1
+    # Strict latency upper bound of 2.5 ms
+    assert elapsed_ms < 2.5
+
+
+def test_watchdog_thread_cooperative_abort():
+    stop_event = threading.Event()
+    worker_finished = threading.Event()
+
+    def daemon_worker():
+        while not stop_event.is_set():
+            time.sleep(0.001)  # Atomic slice <= 5ms
+        worker_finished.set()
+
+    worker_thread = threading.Thread(target=daemon_worker, daemon=True)
+    worker_thread.start()
+
+    time.sleep(0.005)
+    assert worker_thread.is_alive()
+
+    t0 = time.perf_counter()
+    stop_event.set()
+    worker_thread.join(timeout=0.05)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert not worker_thread.is_alive()
+    assert worker_finished.is_set()
+    assert elapsed_ms <= 10.0
+
+
+def test_watchdog_timer_fires_event():
+    stop_event = threading.Event()
+    # Watchdog fires after 20ms
+    watchdog = WatchdogTimer(deadline=0.02, stop_event=stop_event)
+    watchdog.start()
+
+    assert not stop_event.is_set()
+    time.sleep(0.035)
+    assert stop_event.is_set()
+
+
+def test_two_phase_orchestrator_run_phase_2_timeout_returns_none():
+    w, h = 8, 8
+    grid = [TerrainType.PLAIN] * (w * h)
+    spots = {
+        1: UdonSpot(spot_id=0, cell_id=1, chain_id=0, max_stock=2, current_stock=2)
+    }
+    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12)
+    }
+    engine = SimulationEngine(game_map, agents, match_days=1, steps_per_day=[10])
+
+    orch = TwoPhaseOrchestrator()
+    base_plan = {0: [AgentAction(AgentActionType.MOVE, target_cell_id=1)]}
+
+    # Very small budget (5ms), no improvement can be found -> should safely return None
+    t0 = time.perf_counter()
+    improved = orch.run_phase_2(engine, time_budget_sec=0.005, base_plan=base_plan)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+    assert improved is None
+    # Verify it returned within budget + small margin
+    assert elapsed_ms < 100.0
+
+
+def test_two_phase_orchestrator_run_phase_2_finds_improvement():
+    w, h = 8, 8
+    grid = [TerrainType.PLAIN] * (w * h)
+    spots = {
+        1: UdonSpot(spot_id=0, cell_id=1, chain_id=0, max_stock=2, current_stock=2),
+        2: UdonSpot(spot_id=1, cell_id=2, chain_id=1, max_stock=2, current_stock=2),
+    }
+    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12)
+    }
+    engine = SimulationEngine(game_map, agents, match_days=1, steps_per_day=[10])
+
+    orch = TwoPhaseOrchestrator()
+    # base_plan only waits (0 chains, 0 udons)
+    base_plan = {0: [AgentAction(AgentActionType.WAIT, wait_steps=1)]}
+
+    # Mock deep solver that quickly returns an improved plan collecting spot 1
+    class MockDeepSolver:
+        def plan_day(self, eng):
+            return {0: [AgentAction(AgentActionType.MOVE, target_cell_id=1)]}
+
+    improved = orch.run_phase_2(engine, time_budget_sec=0.1, base_plan=base_plan, deep_solver=MockDeepSolver())
+    assert improved is not None
+    assert improved[0][0].target_cell_id == 1
+
+

@@ -1,0 +1,177 @@
+import copy
+import time
+import threading
+from typing import Dict, List, Tuple, Optional, Any
+from core.simulator import SimulationEngine
+from core.map import GameMap
+from core.agent import AgentAction, AgentActionType, AgentType, AgentState
+from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
+
+
+class WatchdogTimer:
+    """
+    Cooperative Watchdog Timer.
+    Takes either an absolute deadline timestamp or relative timeout in seconds,
+    and sets stop_event when deadline/timeout expires.
+    """
+    def __init__(self, deadline: float, stop_event: threading.Event, is_timeout: bool = False):
+        self.stop_event = stop_event
+        self.deadline = deadline
+        self.is_timeout = is_timeout
+        if is_timeout:
+            delay = max(0.0, float(deadline))
+        else:
+            now = time.perf_counter()
+            if deadline > now:
+                delay = max(0.0, deadline - now)
+            else:
+                if deadline > 0 and (now - deadline > 10.0):
+                    delay = float(deadline)
+                else:
+                    delay = max(0.0, deadline - now)
+        self.timer = threading.Timer(delay, self._trigger)
+        self.timer.daemon = True
+
+    def start(self) -> None:
+        self.timer.start()
+
+    def cancel(self) -> None:
+        self.timer.cancel()
+
+    def _trigger(self) -> None:
+        self.stop_event.set()
+
+    def __enter__(self) -> "WatchdogTimer":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.cancel()
+
+    @property
+    def is_alive(self) -> bool:
+        return self.timer.is_alive()
+
+
+class DailyGoalEvaluator:
+    """Evaluates whether a planned trajectory achieves 100% of available daily unique chains."""
+
+    @staticmethod
+    def evaluate(
+        engine: SimulationEngine,
+        plan: Dict[int, List[AgentAction]],
+    ) -> Tuple[bool, int, int]:
+        # Local simulation clone
+        sim_map = copy.deepcopy(engine.game_map)
+        sim_agents = copy.deepcopy(engine.agents)
+        sim_engine = SimulationEngine(
+            game_map=sim_map,
+            agents=sim_agents,
+            match_days=1,
+            steps_per_day=[engine.steps_per_day[engine.current_day - 1]],
+        )
+        sim_engine.all_collected_chains = copy.copy(engine.all_collected_chains)
+
+        # Execute actions: simulate Refuel units first so they reach positions before Patrol moves
+        sorted_aids = sorted(
+            plan.keys(),
+            key=lambda aid: (
+                0 if aid in sim_agents and sim_agents[aid].agent_type == AgentType.REFUEL else 1
+            ),
+        )
+        for aid in sorted_aids:
+            if aid not in sim_agents:
+                continue
+            for act in plan[aid]:
+                sim_engine.current_step = sim_agents[aid].busy_until_step
+                sim_engine.execute_agent_action(aid, act)
+
+        # Count collected chains
+        collected_chains = set()
+        total_udons = sim_engine.total_udons_collected
+        for a in sim_agents.values():
+            collected_chains.update(a.daily_collected_chains)
+
+        # Target: all distinct chains currently present and unvisited on map with stock > 0
+        available_chains = {
+            s.chain_id for s in engine.game_map.spots.values()
+            if s.current_stock > 0 and s.chain_id not in engine.all_collected_chains
+        }
+        if not available_chains:
+            available_chains = {s.chain_id for s in engine.game_map.spots.values() if s.current_stock > 0}
+
+        all_met = available_chains.issubset(collected_chains) if available_chains else True
+        return all_met, len(collected_chains), total_udons
+
+
+class TwoPhaseOrchestrator:
+    """
+    Coordinates Two-Phase turn execution:
+    - Phase 1: Hungarian MCMF + Flying Rendezvous (< 2.0 ms execution, Safety Lock).
+    - Phase 2: Cooperative Daemon Worker Thread bounded by WatchdogTimer.
+    """
+    def __init__(self, fast_solver: Optional[ApexChampionSolver] = None):
+        self.fast_solver = fast_solver or ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ)
+
+    def run_phase_1(self, engine: SimulationEngine) -> Dict[int, List[AgentAction]]:
+        """Instant sub-millisecond execution for Safety Lock."""
+        return self.fast_solver.plan_day(engine)
+
+    def run_phase_2(
+        self,
+        engine: SimulationEngine,
+        time_budget_sec: float,
+        base_plan: Dict[int, List[AgentAction]],
+        deep_solver: Optional[Any] = None,
+    ) -> Optional[Dict[int, List[AgentAction]]]:
+        """
+        Runs deep optimization in a daemon thread.
+        Aborts cleanly if Watchdog fires before finding an improvement.
+        Only returns an improved plan if it strictly improves over base_plan.
+        """
+        if time_budget_sec <= 0:
+            return None
+
+        stop_event = threading.Event()
+        improved_plan_container: List[Optional[Dict[int, List[AgentAction]]]] = [None]
+
+        _, base_chains, base_udons = DailyGoalEvaluator.evaluate(engine, base_plan)
+
+        def worker_target():
+            # Clone engine for independent search
+            local_engine = copy.deepcopy(engine)
+            solver = deep_solver if deep_solver is not None else ApexChampionSolver(TacticalPlanMode.PLAN_OMEGA_MCTS)
+
+            # Cooperative iteration with check <= 5ms
+            start_t = time.perf_counter()
+            best_cand = None
+            best_c_score = (base_chains, base_udons)
+
+            while not stop_event.is_set():
+                if time.perf_counter() - start_t > time_budget_sec:
+                    break
+                try:
+                    cand = solver.plan_day(local_engine)
+                    _, c_chains, c_udons = DailyGoalEvaluator.evaluate(engine, cand)
+                    if (c_chains, c_udons) > best_c_score:
+                        best_c_score = (c_chains, c_udons)
+                        best_cand = cand
+                except Exception:
+                    break
+                time.sleep(0.005)  # 5ms granularity
+
+            if best_cand is not None and best_c_score > (base_chains, base_udons):
+                improved_plan_container[0] = best_cand
+
+        worker_thread = threading.Thread(target=worker_target, daemon=True)
+        watchdog = WatchdogTimer(time_budget_sec, stop_event, is_timeout=True)
+        watchdog.start()
+
+        try:
+            worker_thread.start()
+            worker_thread.join(timeout=time_budget_sec)
+        finally:
+            stop_event.set()
+            watchdog.cancel()
+
+        return improved_plan_container[0]
