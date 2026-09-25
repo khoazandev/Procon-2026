@@ -147,39 +147,71 @@ class TwoPhaseOrchestrator:
         _, base_chains, base_udons = DailyGoalEvaluator.evaluate(engine, base_plan)
 
         def worker_target():
-            # Clone engine for independent search
-            local_engine = copy.deepcopy(engine)
-            solver = deep_solver if deep_solver is not None else ApexChampionSolver(TacticalPlanMode.PLAN_OMEGA_MCTS)
+            if deep_solver is not None:
+                local_engine = copy.deepcopy(engine)
+                start_t = time.perf_counter()
+                best_cand = None
+                best_c_score = (base_chains, base_udons)
 
-            # Cooperative iteration with check <= 5ms
-            start_t = time.perf_counter()
-            best_cand = None
-            best_c_score = (base_chains, base_udons)
+                while not stop_event.is_set():
+                    if time.perf_counter() - start_t > time_budget_sec:
+                        break
+                    try:
+                        cand = deep_solver.plan_day(local_engine)
+                        cand = CrossDayPositioner.extend_daily_plans(
+                            game_map=engine.game_map,
+                            agents=engine.agents,
+                            current_day=engine.current_day,
+                            match_days=engine.match_days,
+                            steps_per_day=engine.steps_per_day,
+                            base_plans=cand,
+                        )
+                        _, c_chains, c_udons = DailyGoalEvaluator.evaluate(engine, cand)
+                        if (c_chains, c_udons) > best_c_score:
+                            best_c_score = (c_chains, c_udons)
+                            best_cand = cand
+                            improved_plan_container[0] = cand
+                    except Exception:
+                        break
+                    time.sleep(0.005)
 
-            while not stop_event.is_set():
-                if time.perf_counter() - start_t > time_budget_sec:
-                    break
-                try:
-                    cand = solver.plan_day(local_engine)
-                    cand = CrossDayPositioner.extend_daily_plans(
+                if best_cand is not None and best_c_score > (base_chains, base_udons):
+                    improved_plan_container[0] = best_cand
+            else:
+                from solver.anytime_local_search import (
+                    AnytimeLocalSearchOptimizer,
+                    precompute_distance_matrix,
+                )
+                patrols = [a for a in engine.agents.values() if a.agent_type == AgentType.PATROL]
+                nodes = [p.cell_id for p in patrols] + list(engine.game_map.spots.keys())
+                dist_matrix = precompute_distance_matrix(engine.game_map, nodes)
+                optimizer = AnytimeLocalSearchOptimizer(
+                    game_map=engine.game_map,
+                    all_collected_chains=engine.all_collected_chains,
+                    dist_matrix=dist_matrix,
+                )
+                max_steps = engine.steps_per_day[engine.current_day - 1]
+                deadline = time.perf_counter() + time_budget_sec
+
+                improved = optimizer.optimize(
+                    patrols=patrols,
+                    base_plans=base_plan,
+                    max_steps=max_steps,
+                    deadline=deadline,
+                    stop_event=stop_event,
+                )
+                if improved is not None:
+                    full_cand = dict(base_plan)
+                    full_cand.update(improved)
+                    extended = CrossDayPositioner.extend_daily_plans(
                         game_map=engine.game_map,
                         agents=engine.agents,
                         current_day=engine.current_day,
                         match_days=engine.match_days,
                         steps_per_day=engine.steps_per_day,
-                        base_plans=cand,
+                        base_plans=full_cand,
                     )
-                    _, c_chains, c_udons = DailyGoalEvaluator.evaluate(engine, cand)
-                    if (c_chains, c_udons) > best_c_score:
-                        best_c_score = (c_chains, c_udons)
-                        best_cand = cand
-                        improved_plan_container[0] = cand
-                except Exception:
-                    break
-                time.sleep(0.005)  # 5ms granularity
-
-            if best_cand is not None and best_c_score > (base_chains, base_udons):
-                improved_plan_container[0] = best_cand
+                    improved_plan_container[0] = extended
 
         worker_thread = threading.Thread(target=worker_target, daemon=True)
         watchdog = WatchdogTimer(time_budget_sec, stop_event, is_timeout=True)

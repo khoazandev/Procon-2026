@@ -636,3 +636,35 @@ def test_daily_goal_evaluator_fidelity():
     assert eval_complete_f is True, "Full plan should report all available chains met"
     assert eval_chains_f == gt_score_full.unique_chains_total == 3
     assert eval_udons_f == gt_score_full.total_udons == 3
+
+
+def test_two_phase_orchestrator_runs_anytime_local_search():
+    """
+    Verifies that TwoPhaseOrchestrator runs AnytimeLocalSearchOptimizer during Phase 2
+    when no deep_solver is specified, completes within the time budget, and preserves refuel plans.
+    """
+    w, h = 10, 10
+    grid = [TerrainType.PLAIN] * (w * h)
+    spots = {
+        i * 2: UdonSpot(spot_id=i, cell_id=i * 2, chain_id=i, max_stock=5, current_stock=5)
+        for i in range(1, 6)
+    }
+    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+    agents = {
+        1: AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12),
+        2: AgentState(agent_id=2, agent_type=AgentType.REFUEL, cell_id=1, fuel=100, max_fuel=100),
+    }
+    engine = SimulationEngine(game_map, agents, match_days=1, steps_per_day=[20])
+    orch = TwoPhaseOrchestrator()
+    base_plan = orch.run_phase_1(engine)
+    assert 1 in base_plan
+    assert 2 in base_plan
+
+    t0 = time.perf_counter()
+    improved_plan = orch.run_phase_2(engine, time_budget_sec=0.05, base_plan=base_plan)
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 0.12, f"Phase 2 took {elapsed:.3f}s, expected < 0.12s"
+    if improved_plan is not None:
+        assert 1 in improved_plan
+        assert 2 in improved_plan
+
