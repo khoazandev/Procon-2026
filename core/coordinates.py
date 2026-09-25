@@ -32,9 +32,13 @@ def cube_to_offset(coord: HexCoord) -> tuple[int, int]:
     return (col, row)
 
 def hex_distance(x1: int, y1: int, x2: int, y2: int) -> int:
-    c1 = offset_to_cube(x1, y1)
-    c2 = offset_to_cube(x2, y2)
-    return c1.distance_to(c2)
+    q1 = x1 - (y1 - (y1 & 1)) // 2
+    r1 = y1
+    s1 = -q1 - r1
+    q2 = x2 - (y2 - (y2 & 1)) // 2
+    r2 = y2
+    s2 = -q2 - r2
+    return (abs(q1 - q2) + abs(r1 - r2) + abs(s1 - s2)) // 2
 
 def get_neighbors(x: int, y: int, width: int, height: int) -> list[tuple[int, int]]:
     is_odd = (y & 1) == 1

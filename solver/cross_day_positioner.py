@@ -102,7 +102,9 @@ class CrossDayPositioner:
         if p_term.end_cell == r_term.end_cell:
             return ([], [])
 
-        path = find_shortest_path_a_star(game_map, r_term.end_cell, p_term.end_cell)
+        path = find_shortest_path_a_star(
+            game_map, r_term.end_cell, p_term.end_cell, max_steps=r_term.rem_steps + p_term.rem_steps
+        )
         if not path or len(path) <= 1:
             return ([], [])
 
@@ -194,7 +196,7 @@ class CrossDayPositioner:
 
         best_path = None
         for d, spot in reachable_spots[:3]:
-            path = find_shortest_path_a_star(game_map, p_term.end_cell, spot.cell_id)
+            path = find_shortest_path_a_star(game_map, p_term.end_cell, spot.cell_id, max_steps=p_term.rem_steps)
             if path and len(path) > 1:
                 best_path = path
                 break
@@ -286,7 +288,7 @@ class CrossDayPositioner:
         if best_cell is None or best_cell == r_term.end_cell:
             return []
 
-        path = find_shortest_path_a_star(game_map, r_term.end_cell, best_cell)
+        path = find_shortest_path_a_star(game_map, r_term.end_cell, best_cell, max_steps=r_term.rem_steps)
         if not path or len(path) <= 1:
             return []
 
@@ -350,7 +352,7 @@ class CrossDayPositioner:
 
             found_target = False
             for d, target_spot in reachable_candidates[:3]:
-                path = find_shortest_path_a_star(game_map, curr_cell, target_spot.cell_id)
+                path = find_shortest_path_a_star(game_map, curr_cell, target_spot.cell_id, max_steps=rem_s)
                 if not path or len(path) <= 1:
                     continue
 

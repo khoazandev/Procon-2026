@@ -34,7 +34,7 @@ def test_engine_determinism_same_seed():
     game_map = GameMap(width=8, height=8, terrain_grid=terrain, spots=spots)
     teams_agents = {
         "TeamA": {1: AgentState(1, AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12)},
-        "TeamB": {1: AgentState(1, AgentType.REFUEL, cell_id=7, fuel=12, max_fuel=12)},
+        "TeamB": {1: AgentState(1, AgentType.PATROL, cell_id=7, fuel=12, max_fuel=12)},
     }
     # Run 1
     engine1 = MultiTeamSimulationEngine(game_map, teams_agents, match_days=2, steps_per_day=[5, 5])

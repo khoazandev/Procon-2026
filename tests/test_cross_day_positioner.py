@@ -191,4 +191,93 @@ def test_two_phase_orchestrator_integrates_cross_day_positioning():
     assert valid, f"Validation failed: {err}"
 
 
+def test_cross_day_positioner_latency_bounds_32x32():
+    import time
+    # Benchmark on maximum 32x32 map with 8 agents and 30 spots
+    terrain = [TerrainType.PLAIN] * 1024
+    spots = {
+        i * 30: UdonSpot(spot_id=i, cell_id=i * 30, chain_id=100 + (i % 10), max_stock=5, current_stock=5)
+        for i in range(1, 31)
+    }
+    game_map = GameMap(width=32, height=32, terrain_grid=terrain, spots=spots)
+    agents = {
+        i: AgentState(
+            agent_id=i,
+            agent_type=AgentType.REFUEL if i <= 2 else AgentType.PATROL,
+            cell_id=i * 50,
+            fuel=999 if i <= 2 else 12,
+            max_fuel=999 if i <= 2 else 12,
+        )
+        for i in range(1, 9)
+    }
+    base_plans = {i: [AgentAction(AgentActionType.MOVE, target_cell_id=i * 50 + 1)] for i in range(1, 9)}
+
+    t0 = time.perf_counter()
+    extended = CrossDayPositioner.extend_daily_plans(
+        game_map=game_map,
+        agents=agents,
+        current_day=1,
+        match_days=3,
+        steps_per_day=[30, 30, 30],
+        base_plans=base_plans,
+    )
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    assert elapsed_ms < 2.0, f"Latency {elapsed_ms:.2f}ms exceeds 2.0ms threshold on 32x32 map"
+    assert len(extended) == 8
+
+
+def test_cross_day_multi_day_full_cycle():
+    from core.simulator import SimulationEngine
+    terrain = [TerrainType.PLAIN] * 64
+    spots = {
+        2: UdonSpot(spot_id=1, cell_id=2, chain_id=101, max_stock=5, current_stock=5),
+        25: UdonSpot(spot_id=2, cell_id=25, chain_id=102, max_stock=5, current_stock=5),
+    }
+    game_map = GameMap(width=8, height=8, terrain_grid=terrain, spots=spots)
+    agents = {
+        1: AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12),
+        2: AgentState(agent_id=2, agent_type=AgentType.REFUEL, cell_id=7, fuel=999, max_fuel=999),
+    }
+    engine = SimulationEngine(game_map, agents, match_days=2, steps_per_day=[20, 20])
+
+    # Day 1: Patrol visits cell 2 (chain 101)
+    base_p1 = {
+        1: [
+            AgentAction(AgentActionType.MOVE, target_cell_id=1),
+            AgentAction(AgentActionType.MOVE, target_cell_id=2),
+        ],
+        2: [],
+    }
+    ext_day1 = CrossDayPositioner.extend_daily_plans(
+        game_map=engine.game_map,
+        agents=engine.agents,
+        current_day=1,
+        match_days=2,
+        steps_per_day=engine.steps_per_day,
+        base_plans=base_p1,
+    )
+    # Execute Day 1 actions
+    for act in ext_day1[2]:
+        engine.execute_agent_action(2, act)
+    for act in ext_day1[1]:
+        engine.execute_agent_action(1, act)
+
+    assert 101 in engine.all_collected_chains
+    engine.advance_day()
+    assert engine.current_day == 2
+
+    # Day 2 (final day): Greedy scavenger activates
+    base_p2 = {1: [], 2: []}
+    ext_day2 = CrossDayPositioner.extend_daily_plans(
+        game_map=engine.game_map,
+        agents=engine.agents,
+        current_day=2,
+        match_days=2,
+        steps_per_day=engine.steps_per_day,
+        base_plans=base_p2,
+    )
+    assert len(ext_day2[1]) > 0  # Scavenger generated moves for Patrol
+
+
+
 
