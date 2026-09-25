@@ -195,7 +195,7 @@ class CrossDayPositioner:
         reachable_spots.sort(key=lambda item: item[0])
 
         best_path = None
-        for d, spot in reachable_spots[:3]:
+        for d, spot in reachable_spots[:1]:
             path = find_shortest_path_a_star(game_map, p_term.end_cell, spot.cell_id, max_steps=p_term.rem_steps)
             if path and len(path) > 1:
                 best_path = path
