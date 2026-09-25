@@ -11,20 +11,35 @@ from core.agent import AgentType, AgentState, AgentActionType
 from core.terrain import TerrainType, RoadState
 from mock_server.map_generator import generate_benchmark_map
 from mock_server.multi_team_engine import MultiTeamSimulationEngine
+from mock_server.replay_manager import MatchReplay, ReplayManager
+from mock_server.bots import (
+    BaseArenaBot,
+    RandomWalkBot,
+    GreedyCollectorBot,
+    AStarHeuristicBot,
+    SaboteurBot,
+    ApexCloneBot,
+)
 from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
 from solver.neural_solver import NeuralGuidedSolver
 from solver.baseline_solver import BaselineSolver
 
-app = FastAPI(title="HEXUDON Procon Tournament Arena Server")
+app = FastAPI(title="HEXUDON Grandmaster Tournament Arena Studio Server")
 
-AVAILABLE_SOLVERS = {
+AVAILABLE_BOTS = {
     "apex_alpha_blitz": ("⚡ APEX Plan Alpha (Tấn Công Tiếp Tế Lướt)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ)),
     "apex_bravo_sabotage": ("💣 APEX Plan Bravo (Gài Bẫy Kẹt Xe Đối Thủ)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_BRAVO_SABOTAGE)),
     "apex_charlie_range": ("🛡️ APEX Plan Charlie (Phòng Thủ Siêu Tầm Xa)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_CHARLIE_RANGE)),
     "apex_omega_mcts": ("🧠 APEX Plan Omega (Tư Duy Sâu AlphaZero MCTS)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_OMEGA_MCTS)),
+    "greedy_collector": ("⚡ Đối Thủ Tham Lam Udon (Greedy Bot)", lambda: GreedyCollectorBot("GreedyBot")),
+    "saboteur": ("💣 Đối Thủ Gài Bẫy Tắc Đường (Saboteur Bot)", lambda: SaboteurBot("SaboteurBot")),
+    "astar_heuristic": ("📐 Đối Thủ Heuristic A* (AStar Bot)", lambda: AStarHeuristicBot("AStarBot")),
+    "random_walk": ("🎲 Đối Thủ Nhiễu Loạn (Random Walk Bot)", lambda: RandomWalkBot("RandomBot")),
     "neural_guided": ("🔬 AI Deep ResNet Heuristic (PyTorch)", lambda: NeuralGuidedSolver()),
-    "greedy_baseline": ("⚡ Đối Thủ Tham Lam (Greedy Baseline)", BaselineSolver),
+    "greedy_baseline": ("⚡ Đối Thủ Tham Lam Cơ Bản", BaselineSolver),
 }
+
+AVAILABLE_SOLVERS = AVAILABLE_BOTS
 
 class GenerateMapRequest(BaseModel):
     width: int = 16
@@ -43,18 +58,20 @@ class CreateMatchRequest(BaseModel):
     num_days: int = 4
     steps_per_day: int = 25
     seed: int = 42
-    agent_types: list[str] | None = None  # e.g. ["REFUEL", "PATROL", "PATROL", "PATROL"]
+    agent_types: list[str] | None = None
     teams: list[dict]
 
 active_matches = {}
+cached_replays: dict[str, MatchReplay] = {}
 
 @app.get("/api/status")
 def get_status():
     return {
         "status": "ok",
         "version": "5.0.0",
-        "arena_mode": "Arbitrary Multi-Fleet Composition Tournament Arena",
-        "available_solvers": {k: v[0] for k, v in AVAILABLE_SOLVERS.items()},
+        "arena_mode": "Grandmaster Tournament Arena Studio",
+        "available_solvers": {k: v[0] for k, v in AVAILABLE_BOTS.items()},
+        "available_bots": {k: v[0] for k, v in AVAILABLE_BOTS.items()},
     }
 
 @app.post("/api/generate_map")
@@ -98,17 +115,14 @@ def api_create_match(req: CreateMatchRequest):
     )
 
     match_id = f"match_{int(time.time() * 1000)}"
-    
     solvers = {}
     teams_agents = {}
-
-    # Parse custom agent types if provided
     specified_types = req.agent_types or []
 
     for idx, t in enumerate(req.teams, start=1):
         team_name = t.get("name", f"Team_{idx}")
-        solver_key = t.get("solver_key", "apex_alpha_blitz")
-        solver_factory = AVAILABLE_SOLVERS.get(solver_key, AVAILABLE_SOLVERS["apex_alpha_blitz"])[1]
+        bot_key = t.get("bot_key") or t.get("solver_key", "apex_alpha_blitz")
+        solver_factory = AVAILABLE_BOTS.get(bot_key, AVAILABLE_BOTS["apex_alpha_blitz"])[1]
         solvers[team_name] = solver_factory()
 
         t_agents = {}
@@ -127,12 +141,17 @@ def api_create_match(req: CreateMatchRequest):
         teams_agents=teams_agents,
         match_days=req.num_days,
         steps_per_day=[req.steps_per_day] * req.num_days,
+        match_seed=req.seed,
+        match_id=match_id,
     )
+
+    results, replay = engine.run_match_with_replay(solvers)
+    cached_replays[match_id] = replay
 
     active_matches[match_id] = {
         "engine": engine,
         "solvers": solvers,
-        "current_day": 0,
+        "current_day": req.num_days,
         "total_days": req.num_days,
         "initial_map": {
             "width": game_map.width,
@@ -161,7 +180,24 @@ def api_create_match(req: CreateMatchRequest):
         "initial_map": active_matches[match_id]["initial_map"],
         "total_days": req.num_days,
         "teams": list(solvers.keys()),
+        "replay": ReplayManager.to_dict(replay),
+        "results": results,
     }
+
+@app.get("/api/match/replay/{match_id}")
+def api_get_replay(match_id: str):
+    if match_id in cached_replays:
+        return ReplayManager.to_dict(cached_replays[match_id])
+    raise HTTPException(status_code=404, detail="Replay not found")
+
+@app.post("/api/replay/import")
+def api_import_replay(payload: dict):
+    try:
+        replay = ReplayManager.from_dict(payload)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    cached_replays[replay.match_id] = replay
+    return {"status": "ok", "match_id": replay.match_id, "replay": ReplayManager.to_dict(replay)}
 
 @app.post("/api/match/{match_id}/run_all")
 def api_run_all_match(match_id: str):
@@ -212,4 +248,4 @@ def get_index():
     index_file = os.path.join(os.path.dirname(__file__), "static", "index.html")
     if os.path.exists(index_file):
         return FileResponse(index_file)
-    return {"message": "HEXUDON Tournament Server Ready."}
+    return {"message": "HEXUDON Grandmaster Tournament Studio Ready."}

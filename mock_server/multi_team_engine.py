@@ -35,6 +35,7 @@ class MultiTeamSimulationEngine:
         congestion_threshold: float = 3.0,
         jam_threshold: float = 6.0,
         match_seed: int = 42,
+        match_id: str | None = None,
     ):
         self.base_map = base_map
         self.team_ids = list(teams_agents.keys())
@@ -44,6 +45,7 @@ class MultiTeamSimulationEngine:
         self.congestion_threshold = congestion_threshold
         self.jam_threshold = jam_threshold
         self.match_seed = match_seed
+        self.match_id = match_id or f"match_{int(time.time() * 1000)}"
 
         self.traffic_tracker = TrafficTracker(congestion_threshold, jam_threshold)
         self.road_cell_ids = {
@@ -243,7 +245,7 @@ class MultiTeamSimulationEngine:
 
         match_replay = MatchReplay(
             schema_version="1.0.0",
-            match_id=f"match_{int(time.time() * 1000)}",
+            match_id=self.match_id,
             match_seed=self.match_seed,
             meta={
                 "width": self.base_map.width,
