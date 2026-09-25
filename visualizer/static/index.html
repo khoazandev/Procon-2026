@@ -3,53 +3,76 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>🏆 HEXUDON Procon 2026 - Đấu Trường Thi Đấu & Điều Hành Trận Đấu</title>
+  <title>🍜 HEXUDON Grandmaster Arena Studio - NAPROCK Procon 2026</title>
   <link rel="stylesheet" href="/static/style.css">
-  <style>
-    .agent-roles-grid {
-      display: grid;
-      grid-template-columns: repeat(auto-fill, minmax(130px, 1fr));
-      gap: 6px;
-      margin-top: 6px;
-    }
-    .agent-role-card {
-      background: #1e293b;
-      padding: 6px;
-      border-radius: 6px;
-      font-size: 11px;
-      border: 1px solid #334155;
-    }
-    .agent-role-card select {
-      margin-top: 3px;
-      font-size: 11px;
-      padding: 3px;
-    }
-  </style>
 </head>
 <body>
   <div class="layout">
     <header class="header">
       <div class="header-content">
-        <h1>🍜 HEXUDON Procon 2026 - Tournament Arena Dashboard</h1>
-        <p>Tùy Biến Chỉ Định Loại Tác Nhân (2 – 8 Xe: Tuần Tra / Tiếp Tế) & Đấu Trường Đa Đội</p>
+        <h1>🍜 HEXUDON GRANDMASTER ARENA STUDIO</h1>
+        <p>Đấu Trường Thi Đấu Đa Đội & Studio Phân Tích Chiến Thuật Lục Giác</p>
       </div>
-      <div class="server-badge">
-        <span class="status-dot"></span> Server: <strong>SẴN SÀNG (Port 8000)</strong>
+      <div class="header-right">
+        <div class="server-badge">
+          <span class="status-dot"></span> Server: <strong>Port 8000</strong>
+        </div>
       </div>
     </header>
 
     <div class="main-content">
-      <!-- Left Column: Hex Canvas Viewport -->
-      <div class="canvas-container">
+      <!-- Left Column: Hex Canvas Viewport & Playback Bar -->
+      <div class="canvas-panel">
         <div class="canvas-toolbar">
-          <span id="mapStatusText">🗺️ Bản đồ: Chưa khởi tạo</span>
+          <span id="mapStatusText">🗺️ Bản đồ: Sẵn sàng khởi tạo</span>
           <div class="traffic-legend">
-            <span class="traffic-badge" style="background:#475569; color:#38bdf8;">Đường Mượt</span>
-            <span class="traffic-badge" style="background:#d97706; color:#ffffff;">Đông Đúc</span>
-            <span class="traffic-badge" style="background:#dc2626; color:#ffffff;">Ùn Tắc (`JAM`)</span>
+            <span class="traffic-badge badge-smooth">Đường Mượt</span>
+            <span class="traffic-badge badge-cong">Đông Đúc</span>
+            <span class="traffic-badge badge-jam">Ùn Tắc (`JAM`)</span>
           </div>
         </div>
-        <canvas id="hexCanvas"></canvas>
+
+        <div class="canvas-viewport" id="viewport">
+          <canvas id="bgCanvas"></canvas>
+          <canvas id="trafficCanvas"></canvas>
+          <canvas id="hudCanvas"></canvas>
+          <div id="inspectorTooltip" class="inspector-tooltip" style="display: none;"></div>
+        </div>
+
+        <!-- Playback Controls Bar -->
+        <div class="playback-bar" id="playbackBar">
+          <div class="playback-controls">
+            <button id="btnFirst" class="ctrl-btn" title="Về bước đầu tiên">⏮</button>
+            <button id="btnPrev" class="ctrl-btn" title="Lùi 1 bước (ArrowLeft)">◀</button>
+            <button id="btnPlayPause" class="ctrl-btn btn-play" title="Phát / Tạm dừng (Space)">▶ Phát</button>
+            <button id="btnNext" class="ctrl-btn" title="Tiến 1 bước (ArrowRight)">▶</button>
+            <button id="btnLast" class="ctrl-btn" title="Đến bước cuối cùng">⏭</button>
+
+            <div class="timeline-container">
+              <input type="range" id="timelineSlider" min="0" max="0" value="0" step="1">
+              <span id="timelineLabel" class="timeline-label">Ngày 1 / Bước 0</span>
+            </div>
+
+            <div class="speed-selector">
+              <label>Tốc độ:</label>
+              <select id="selectSpeed">
+                <option value="0.5">0.5x</option>
+                <option value="1" selected>1x</option>
+                <option value="2">2x</option>
+                <option value="5">5x</option>
+                <option value="10">10x Turbo</option>
+              </select>
+            </div>
+
+            <div class="replay-actions">
+              <button id="btnExportReplay" class="btn-action" title="Tải file Replay JSON">💾 Xuất Replay</button>
+              <label class="btn-action btn-upload-label" title="Nạp file Replay JSON">
+                📂 Nạp Replay
+                <input type="file" id="inputReplayFile" accept=".json" style="display:none">
+              </label>
+            </div>
+          </div>
+        </div>
       </div>
 
       <!-- Right Column: Tournament Setup & Live Leaderboard -->
@@ -69,17 +92,17 @@
             <div class="form-group">
               <label>Số ngày thi:</label>
               <select id="selectDays">
+                <option value="2">2 Ngày</option>
                 <option value="3">3 Ngày</option>
                 <option value="4" selected>4 Ngày</option>
                 <option value="5">5 Ngày</option>
-                <option value="7">7 Ngày (Chung Kết)</option>
               </select>
             </div>
           </div>
           <div class="grid-2">
             <div class="form-group">
               <label>Bước/Ngày (Steps):</label>
-              <input type="number" id="inputSteps" value="25" min="15" max="50">
+              <input type="number" id="inputSteps" value="25" min="10" max="50">
             </div>
             <div class="form-group">
               <label>Số lượng Xe:</label>
@@ -94,24 +117,22 @@
         </div>
 
         <div class="panel">
-          <h3>🚗 2. Chỉ Định Loại Tác Nhân Cho Từng Vị Trí</h3>
-          <div id="agentRolesContainer" class="agent-roles-grid">
-            <!-- Dynamically populated per agent -->
-          </div>
+          <h3>🚗 2. Phân Bổ Vai Trò Hạm Đội Xe</h3>
+          <div id="agentRolesContainer" class="agent-roles-grid"></div>
         </div>
 
         <div class="panel">
-          <h3>👥 3. Danh Sách Đội Thi Đấu (2 – 8 Đội)</h3>
+          <h3>👥 3. Danh Sách Đội & Bot Đối Thủ (2 – 8 Đội)</h3>
           <div id="teamsContainer" class="teams-list"></div>
           <button id="btnAddTeam" class="btn-secondary">+ Thêm Đội Đối Thủ</button>
         </div>
 
         <div class="panel action-panel">
-          <button id="btnStartTournament" class="btn-start">🚀 BẮT ĐẦU GIẢI ĐẤU (RUN MATCH)</button>
+          <button id="btnStartTournament" class="btn-start">🚀 BẮT ĐẦU GIẢI ĐẤU (START ARENA)</button>
         </div>
 
         <div class="panel">
-          <h3>🏆 4. Bảng Xếp Hạng Trực Tiếp</h3>
+          <h3>🏆 4. Bảng Xếp Hạng & Chỉ Số</h3>
           <div id="leaderboardContainer">
             <em style="color:#94a3b8; font-size:12px;">Nhấn "BẮT ĐẦU GIẢI ĐẤU" để thi đấu...</em>
           </div>
@@ -120,6 +141,9 @@
     </div>
   </div>
 
+  <div id="toastContainer" class="toast-container"></div>
+
+  <script src="/static/canvas_renderer.js"></script>
   <script src="/static/visualizer.js"></script>
 </body>
 </html>
