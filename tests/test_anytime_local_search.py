@@ -10,6 +10,9 @@ from solver.anytime_local_search import (
     reconstruct_plan_from_tour,
     evaluate_team_score,
     is_strictly_better_score,
+    try_insert_spot,
+    try_two_opt_swap,
+    try_cross_patrol_rebalance,
 )
 
 
@@ -119,3 +122,88 @@ def test_strict_monotonicity():
     assert score[0] >= 1  # at least chain 1 was collected
     assert score[2] >= 1  # at least 1 udon
     assert score[3] < 0   # steps consumed is negative
+
+
+def test_spot_insertion_captures_unvisited_chain():
+    """
+    Operator 1: Tests inserting an unvisited spot into an existing patrol tour.
+    """
+    w, h = 10, 10
+    grid = [TerrainType.PLAIN] * (w * h)
+    spots = {
+        1: UdonSpot(spot_id=0, cell_id=1, chain_id=1, max_stock=5, current_stock=5),
+        2: UdonSpot(spot_id=1, cell_id=2, chain_id=2, max_stock=5, current_stock=5),
+        3: UdonSpot(spot_id=2, cell_id=3, chain_id=3, max_stock=5, current_stock=5),
+    }
+    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+    nodes = [0, 1, 2, 3]
+    dist_matrix = precompute_distance_matrix(game_map, nodes)
+
+    # Tour visits 0 -> 3 directly
+    base_tour = [0, 3]
+    # Try inserting unvisited spot 1 with plenty of steps
+    new_tour = try_insert_spot(base_tour, 1, dist_matrix, max_steps=20, max_fuel=12)
+    assert new_tour is not None
+    assert 1 in new_tour
+    assert len(new_tour) == 3
+
+    # Try inserting with impossible step limit (e.g. max_steps = 2 when min steps to 1 and 3 is > 2)
+    impossible_tour = try_insert_spot(base_tour, 1, dist_matrix, max_steps=1, max_fuel=12)
+    assert impossible_tour is None
+
+
+def test_two_opt_swap_untangles_zigzag():
+    """
+    Operator 2: Tests that 2-Opt reverses crossing sub-tours to reduce total step cost.
+    """
+    w, h = 10, 10
+    grid = [TerrainType.PLAIN] * (w * h)
+    spots = {
+        1: UdonSpot(spot_id=0, cell_id=1, chain_id=1, max_stock=5, current_stock=5),
+        3: UdonSpot(spot_id=1, cell_id=3, chain_id=2, max_stock=5, current_stock=5),
+        4: UdonSpot(spot_id=2, cell_id=4, chain_id=3, max_stock=5, current_stock=5),
+    }
+    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+    nodes = [0, 1, 3, 4]
+    dist_matrix = precompute_distance_matrix(game_map, nodes)
+
+    # Zig-zag tour: 0 -> 3 -> 1 -> 4
+    zigzag_tour = [0, 3, 1, 4]
+    old_steps, _ = evaluate_tour_cost(zigzag_tour, dist_matrix)
+
+    untangled = try_two_opt_swap(zigzag_tour, dist_matrix, max_fuel=12)
+    assert untangled is not None
+    new_steps, _ = evaluate_tour_cost(untangled, dist_matrix)
+    assert new_steps < old_steps
+    assert untangled == [0, 1, 3, 4]
+
+
+def test_cross_patrol_rebalance_validity():
+    """
+    Operator 3: Tests transferring a spot from a congested patrol to an idle patrol.
+    """
+    w, h = 10, 10
+    grid = [TerrainType.PLAIN] * (w * h)
+    spots = {
+        1: UdonSpot(spot_id=0, cell_id=1, chain_id=1, max_stock=5, current_stock=5),
+        2: UdonSpot(spot_id=1, cell_id=2, chain_id=2, max_stock=5, current_stock=5),
+        9: UdonSpot(spot_id=2, cell_id=9, chain_id=3, max_stock=5, current_stock=5),
+    }
+    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+    # Patrol 1 starts at 0, has tour [0, 1, 9] (far trip to 9)
+    # Patrol 2 starts at 8, has tour [8] (near 9, but idle)
+    nodes = [0, 8, 1, 2, 9]
+    dist_matrix = precompute_distance_matrix(game_map, nodes)
+
+    tours = {
+        1: [0, 1, 9],
+        2: [8],
+    }
+
+    rebalanced = try_cross_patrol_rebalance(tours, dist_matrix, max_steps=20, max_fuel=12)
+    assert rebalanced is not None
+    donor_id, receiver_id, new_tour_donor, new_tour_receiver = rebalanced
+    assert donor_id == 1
+    assert receiver_id == 2
+    assert 9 not in new_tour_donor
+    assert 9 in new_tour_receiver

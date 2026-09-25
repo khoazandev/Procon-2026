@@ -177,3 +177,108 @@ def evaluate_team_score(
     all_time_chains = len(all_collected_chains.union(daily_collected_chains))
     daily_sum = len(daily_collected_chains)
     return (all_time_chains, daily_sum, total_udons, -total_steps)
+
+
+def try_insert_spot(
+    tour: List[int],
+    spot_cell: int,
+    dist_matrix: Dict[Tuple[int, int], PathEntry],
+    max_steps: int,
+    max_fuel: int = 12,
+) -> Optional[List[int]]:
+    """
+    Operator 1: Tests inserting an unvisited spot into a tour at all possible positions k.
+    Selects the insertion position that yields minimal total step cost <= max_steps and <= max_fuel.
+    """
+    if spot_cell in tour:
+        return None
+
+    best_tour: Optional[List[int]] = None
+    best_steps = 999999
+
+    for k in range(1, len(tour) + 1):
+        cand_tour = tour[:k] + [spot_cell] + tour[k:]
+        steps, fuel = evaluate_tour_cost(cand_tour, dist_matrix)
+        if steps <= max_steps and fuel <= max_fuel:
+            if steps < best_steps:
+                best_steps = steps
+                best_tour = cand_tour
+
+    return best_tour
+
+
+def try_two_opt_swap(
+    tour: List[int],
+    dist_matrix: Dict[Tuple[int, int], PathEntry],
+    max_fuel: int = 12,
+) -> Optional[List[int]]:
+    """
+    Operator 2: 2-Opt Edge Swap on tour [S_0, S_1, ..., S_m].
+    Tries reversing sub-tour tour[i:j+1] for 1 <= i < j < len(tour).
+    Returns the untangled tour if total steps are strictly reduced and fuel <= max_fuel.
+    """
+    if len(tour) < 4:
+        return None
+
+    current_steps, current_fuel = evaluate_tour_cost(tour, dist_matrix)
+    best_tour: Optional[List[int]] = None
+    best_steps = current_steps
+
+    n = len(tour)
+    for i in range(1, n - 1):
+        for j in range(i + 1, n):
+            cand_tour = tour[:i] + tour[i:j+1][::-1] + tour[j+1:]
+            steps, fuel = evaluate_tour_cost(cand_tour, dist_matrix)
+            if steps < best_steps and fuel <= max_fuel:
+                best_steps = steps
+                best_tour = cand_tour
+
+    return best_tour
+
+
+def try_cross_patrol_rebalance(
+    tours: Dict[int, List[int]],
+    dist_matrix: Dict[Tuple[int, int], PathEntry],
+    max_steps: int,
+    max_fuel: int = 12,
+) -> Optional[Tuple[int, int, List[int], List[int]]]:
+    """
+    Operator 3: Cross-Patrol Load Rebalancing.
+    Transfers a spot from a busy patrol A to an idle/underloaded patrol B
+    such that both patrols remain within step and fuel limits, and total steps
+    across the two patrols are reduced.
+    Returns (donor_id, receiver_id, new_donor_tour, new_receiver_tour) or None.
+    """
+    pids = list(tours.keys())
+    if len(pids) < 2:
+        return None
+
+    for donor_id in pids:
+        donor_tour = tours[donor_id]
+        if len(donor_tour) < 3:
+            continue
+        donor_steps_old, _ = evaluate_tour_cost(donor_tour, dist_matrix)
+
+        for receiver_id in pids:
+            if receiver_id == donor_id:
+                continue
+            receiver_tour = tours[receiver_id]
+            receiver_steps_old, _ = evaluate_tour_cost(receiver_tour, dist_matrix)
+            old_combined_steps = donor_steps_old + receiver_steps_old
+
+            for idx in range(1, len(donor_tour)):
+                spot_to_move = donor_tour[idx]
+                new_donor_tour = donor_tour[:idx] + donor_tour[idx + 1:]
+                donor_steps, donor_fuel = evaluate_tour_cost(new_donor_tour, dist_matrix)
+                if donor_fuel > max_fuel or donor_steps > max_steps:
+                    continue
+
+                new_receiver_tour = try_insert_spot(
+                    receiver_tour, spot_to_move, dist_matrix, max_steps, max_fuel
+                )
+                if new_receiver_tour is not None:
+                    receiver_steps, receiver_fuel = evaluate_tour_cost(new_receiver_tour, dist_matrix)
+                    if receiver_steps + donor_steps < old_combined_steps:
+                        return (donor_id, receiver_id, new_donor_tour, new_receiver_tour)
+
+    return None
