@@ -5,7 +5,7 @@
 **Target File:** `solver/anytime_local_search.py`  
 **Integration Target:** `solver/two_phase_orchestrator.py` & `client.py`  
 **Test Suite:** `tests/test_anytime_local_search.py`  
-**Verified Repository Baseline:** 109 passing tests (Milestone 1, 2, 3.1, 3.2) $\to$ Target: 114 passing tests
+**Verified Repository Baseline:** 109 passing tests (Milestone 1, 2, 3.1, 3.2) $\to$ Target: 115 passing tests
 
 ---
 
@@ -85,7 +85,7 @@ Where:
 ### 3.3. Strict Server Rate-Limiting & Anti-Flood Protocol
 - **Strictly At Most 2 Server Submissions Per Day:**
   - **Submission 1 (Safety Lock):** Dispatched immediately after Phase 1 finishes ($t \approx 0.05\text{s}$).
-  - **Submission 2 (Optional Overwrite):** Dispatched **exactly once** at the end of the Phase 2 search window ($t \approx \text{deadline} - \text{SafetyBuffer}$).
+  - **Submission 2 (Optional Overwrite):** Dispatched **exactly once** at the end of the Phase 2 search window ($t \approx \text{deadline}$). Note that $\text{SafetyBufferMs}$ is already deducted when computing $\text{TimeBudgetSec}$ and setting the search deadline, so dispatch triggers directly when the search window reaches `deadline`. This ensures the remaining safety buffer is purely reserved for network transmission and OS scheduling without being double-deducted.
 - **Zero In-Loop Submissions:** The anytime worker loop operates **purely in-memory**. It updates an internal `best_so_far` plan without firing any network requests. Only when the search terminates does the client send at most one final overwrite.
 
 ---
@@ -95,12 +95,13 @@ Where:
 ### 4.1. GIL-Immune Cooperative Search Loop
 To eliminate Python GIL contention and guarantee instantaneous responsiveness:
 1. **Direct Timestamp Guard:** The inner search loop checks `time.perf_counter() >= deadline` directly on **every single iteration**. It does not rely on cross-thread timer interrupts to break the loop.
-2. **Explicit Thread Yielding:** Every 100 iterations, the worker invokes `time.sleep(0)` to voluntarily yield the GIL, ensuring the main thread and I/O handlers are never starved.
+2. **Time-Paced GIL Yielding:** In addition to iteration counters, the worker tracks elapsed time and calls `time.sleep(0)` every $\approx 1.0\text{ ms}$ (`perf_counter() - last_yield >= 0.001` or every 100 iterations), ensuring the main thread and socket I/O handlers are never starved regardless of tour complexity.
 3. **Sub-millisecond Exit:** Because each iteration executes $O(1)$ table lookups (see 4.2), an iteration takes $< 0.01\text{ ms}$, ensuring the loop breaks within $\le 0.1\text{ ms}$ of reaching the deadline.
 
 ### 4.2. Precomputed All-Pairs Distance & Path Matrix ($O(1)$ Evaluation)
 Calling `find_shortest_path_a_star` repeatedly during 2,000 iterations would cost tens of thousands of A* calls. Instead, the engine precomputes all pairwise shortest paths once before launching the loop:
-- **Location Set:** All Patrol starting cells $\cup$ all Udon spot cells ($K \le 8 + 25 = 33$ nodes).
+- **Intra-Day Static Road State Invariant:** Per NAPROCK official rules, cell road states (`SMOOTH`, `CONGESTED`, `JAM`) are reported in the daily match turn payload and **remain strictly static and immutable throughout all steps of that single match day** (road states only update overnight between match days based on cumulative traffic volume). Therefore, precomputing the distance matrix once at the start of Day $D$ provides 100% exact ground-truth step and fuel costs for all intra-day route mutations.
+- **Node Set:** All active fleet patrol starting cells $\cup$ all active Udon spot cells ($K \le N_{\text{own\_patrols}} + N_{\text{udon\_spots}} \le 8 + 25 = 33$ nodes, where $N_{\text{own\_patrols}}$ is our team's active fleet size).
 - **Matrix Dimensions:** $33 \times 33 = 1089$ entries.
 - **Precomputation Cost:** $\le 8\text{ ms}$ on $32\times 32$ maps.
 - **Data Stored per Entry $(u, v)$:**
@@ -182,6 +183,24 @@ Total fuel: $\sum_{k=0}^{m-1} \text{dist\_matrix}[S_k, S_{k+1}].fuel$
   1. $P_B$ has capacity: $P_B.\text{steps} + \text{insert\_cost}(P_B, S_{target}) \le max\_steps$.
   2. $P_B$ fuel: $P_B.\text{fuel} + \text{insert\_fuel}(P_B, S_{target}) \le 12$.
   3. Net team score $(\text{Chains}, \text{DailySum}, \text{Udons}, -\text{TotalSteps})$ strictly increases.
+
+### 5.4. Global Plan Acceptance Criterion & Strict Monotonicity Gate (`_publish_if_strictly_better`)
+Even if individual operators accept candidate route mutations locally, the engine enforces a **global monotonic egress gate** before publishing the candidate plan to `improved_plan_holder`:
+
+$$\text{TeamScore}(\text{Plan}) = \left(\text{Chains}(\text{Plan}), \text{DailySum}(\text{Plan}), \text{Udons}(\text{Plan}), -\text{TotalSteps}(\text{Plan})\right)$$
+
+The method `_publish_if_strictly_better(candidate_plans: Dict[int, List[AgentAction]], base_plans: Dict[int, List[AgentAction]]) -> bool` executes:
+1. Evaluates team outcome of `candidate_plans` against `base_plans` using the canonical NAPROCK lexicographical tuple.
+2. Compares lexicographically:
+   $$\text{TeamScore}(\text{Plan}_{\text{cand}}) >_{\text{lex}} \text{TeamScore}(\text{Plan}_{\text{base}})$$
+   - Priority 1: More unique all-time chains ($\text{Chains}_{\text{cand}} > \text{Chains}_{\text{base}}$).
+   - Priority 2: Higher daily chain sum ($\text{DailySum}_{\text{cand}} > \text{DailySum}_{\text{base}}$).
+   - Priority 3: Higher total udons harvested ($\text{Udons}_{\text{cand}} > \text{Udons}_{\text{base}}$).
+   - Priority 4: Lower total steps consumed ($-\text{Steps}_{\text{cand}} > -\text{Steps}_{\text{base}}$, i.e., $\text{Steps}_{\text{cand}} < \text{Steps}_{\text{base}}$).
+3. **Publication Guarantee:**
+   - If $\text{TeamScore}(\text{Plan}_{\text{cand}}) >_{\text{lex}} \text{TeamScore}(\text{Plan}_{\text{base}})$, `improved_plan_holder` is atomically updated under `threading.Lock()`.
+   - Otherwise, `improved_plan_holder` remains `None`, and the orchestrator maintains the Phase 1 base plan without dispatching an overwrite.
+   - Any theoretical mutation that saves steps but inadvertently drops an Udon is strictly rejected by the higher precedence of `Udons` over $-\text{Steps}$.
 
 ---
 
