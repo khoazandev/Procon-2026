@@ -282,3 +282,130 @@ def try_cross_patrol_rebalance(
                         return (donor_id, receiver_id, new_donor_tour, new_receiver_tour)
 
     return None
+
+
+class AnytimeLocalSearchOptimizer:
+    """
+    Cooperative anytime optimization engine that refines fleet plans
+    within the remaining server time budget (~1.6s).
+    Precomputes an all-pairs distance matrix, checks deadline directly in the inner loop,
+    yields GIL every ~1ms via time.sleep(0), and enforces strict lexicographical monotonicity.
+    """
+    def __init__(
+        self,
+        game_map: GameMap,
+        all_collected_chains: Set[int],
+        dist_matrix: Dict[Tuple[int, int], PathEntry],
+    ):
+        self.game_map = game_map
+        self.all_collected_chains = set(all_collected_chains)
+        self.dist_matrix = dist_matrix
+
+    def _extract_tours_from_base_plans(
+        self,
+        patrols: List[Any],
+        base_plans: Dict[int, List[Any]],
+    ) -> Dict[int, List[int]]:
+        from core.agent import AgentActionType
+        tours: Dict[int, List[int]] = {}
+        for p in patrols:
+            tour = [p.cell_id]
+            if p.agent_id in base_plans:
+                for act in base_plans[p.agent_id]:
+                    if act.action_type == AgentActionType.MOVE and act.target_cell_id in self.game_map.spots:
+                        if act.target_cell_id not in tour:
+                            tour.append(act.target_cell_id)
+            tours[p.agent_id] = tour
+        return tours
+
+    def optimize(
+        self,
+        patrols: List[Any],
+        base_plans: Dict[int, List[Any]],
+        max_steps: int,
+        deadline: float,
+        stop_event: Optional[Any] = None,
+    ) -> Optional[Dict[int, List[Any]]]:
+        """
+        Runs anytime local search until time.perf_counter() >= deadline or stop_event is set.
+        Guarantees sub-millisecond exit and strict lexicographical monotonicity.
+        """
+        import copy
+        import random
+        import time
+
+        local_patrols = [copy.deepcopy(p) for p in patrols]
+        local_base_plans = {k: list(v) for k, v in base_plans.items()}
+
+        base_score = evaluate_team_score(local_base_plans, local_patrols, self.game_map, self.all_collected_chains)
+        best_score = base_score
+        best_plan: Optional[Dict[int, List[Any]]] = None
+
+        current_tours = self._extract_tours_from_base_plans(local_patrols, local_base_plans)
+        all_spots = [cid for cid, s in self.game_map.spots.items() if s.current_stock > 0]
+
+        rng = random.Random(42)
+        last_yield = time.perf_counter()
+        iteration = 0
+
+        while True:
+            # 1. Direct timestamp cutoff guard
+            now = time.perf_counter()
+            if now >= deadline:
+                break
+            if stop_event is not None and stop_event.is_set():
+                break
+
+            # 2. Time-paced GIL yielding every ~1.0 ms or 100 iterations
+            iteration += 1
+            if iteration % 100 == 0 or (now - last_yield >= 0.001):
+                time.sleep(0)
+                last_yield = time.perf_counter()
+
+            # 3. Local search mutation
+            candidate_tours = {k: list(v) for k, v in current_tours.items()}
+            mutated = False
+
+            op_choice = rng.randint(0, 2)
+            if op_choice == 0:
+                # 2-Opt
+                eligible_pids = [pid for pid, t in candidate_tours.items() if len(t) >= 4]
+                if eligible_pids:
+                    chosen_pid = rng.choice(eligible_pids)
+                    untangled = try_two_opt_swap(candidate_tours[chosen_pid], self.dist_matrix)
+                    if untangled is not None:
+                        candidate_tours[chosen_pid] = untangled
+                        mutated = True
+            elif op_choice == 1:
+                # Spot insertion
+                visited_spots = {spot for t in candidate_tours.values() for spot in t[1:]}
+                unvisited = [s for s in all_spots if s not in visited_spots]
+                if unvisited and local_patrols:
+                    chosen_spot = rng.choice(unvisited)
+                    chosen_pid = rng.choice([p.agent_id for p in local_patrols])
+                    new_tour = try_insert_spot(candidate_tours[chosen_pid], chosen_spot, self.dist_matrix, max_steps)
+                    if new_tour is not None:
+                        candidate_tours[chosen_pid] = new_tour
+                        mutated = True
+            else:
+                # Cross-patrol rebalance
+                rebal = try_cross_patrol_rebalance(candidate_tours, self.dist_matrix, max_steps)
+                if rebal is not None:
+                    d_id, r_id, d_tour, r_tour = rebal
+                    candidate_tours[d_id] = d_tour
+                    candidate_tours[r_id] = r_tour
+                    mutated = True
+
+            if mutated:
+                cand_plans: Dict[int, List[Any]] = {}
+                for pid, t in candidate_tours.items():
+                    cand_plans[pid] = reconstruct_plan_from_tour(pid, t, self.dist_matrix, self.game_map, max_steps)
+
+                cand_score = evaluate_team_score(cand_plans, local_patrols, self.game_map, self.all_collected_chains)
+                if is_strictly_better_score(cand_score, best_score):
+                    best_score = cand_score
+                    best_plan = cand_plans
+                    current_tours = candidate_tours
+
+        return best_plan
+

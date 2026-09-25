@@ -13,6 +13,7 @@ from solver.anytime_local_search import (
     try_insert_spot,
     try_two_opt_swap,
     try_cross_patrol_rebalance,
+    AnytimeLocalSearchOptimizer,
 )
 
 
@@ -207,3 +208,59 @@ def test_cross_patrol_rebalance_validity():
     assert receiver_id == 2
     assert 9 not in new_tour_donor
     assert 9 in new_tour_receiver
+
+
+def test_watchdog_cooperative_cutoff_real_latency():
+    """
+    Verifies that AnytimeLocalSearchOptimizer obeys the deadline guard,
+    yields GIL properly, and exits within <= 5ms of the deadline.
+    """
+    import time
+    w, h = 10, 10
+    grid = [TerrainType.PLAIN] * (w * h)
+    spots = {
+        i: UdonSpot(spot_id=i, cell_id=i * 2, chain_id=i, max_stock=5, current_stock=5)
+        for i in range(1, 6)
+    }
+    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+    patrols = [
+        AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12),
+        AgentState(agent_id=2, agent_type=AgentType.PATROL, cell_id=1, fuel=12, max_fuel=12),
+    ]
+    nodes = [0, 1] + [s.cell_id for s in spots.values()]
+    dist_matrix = precompute_distance_matrix(game_map, nodes)
+
+    optimizer = AnytimeLocalSearchOptimizer(
+        game_map=game_map,
+        all_collected_chains=set(),
+        dist_matrix=dist_matrix,
+    )
+
+    base_plans = {
+        1: [AgentAction(AgentActionType.MOVE, target_cell_id=0)],
+        2: [AgentAction(AgentActionType.MOVE, target_cell_id=1)],
+    }
+
+    # Run for 50ms
+    start_t = time.perf_counter()
+    duration = 0.05
+    deadline = start_t + duration
+
+    improved = optimizer.optimize(
+        patrols=patrols,
+        base_plans=base_plans,
+        max_steps=20,
+        deadline=deadline,
+    )
+    exit_t = time.perf_counter()
+    exit_latency_ms = (exit_t - deadline) * 1000.0
+
+    # Must exit within <= 5ms of deadline
+    assert exit_latency_ms < 5.0, f"Exit latency {exit_latency_ms:.2f}ms exceeds 5ms threshold"
+
+    # If an improved plan was returned, it must be strictly better
+    if improved is not None:
+        cand_score = evaluate_team_score(improved, patrols, game_map, set())
+        base_score = evaluate_team_score(base_plans, patrols, game_map, set())
+        assert is_strictly_better_score(cand_score, base_score)
+
