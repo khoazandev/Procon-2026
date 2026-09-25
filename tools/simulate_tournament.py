@@ -47,9 +47,17 @@ class GrandmasterBot:
     3. Flying Refuel Escort: Dynamic refuel tracking for highest-demand patrols.
     4. CrossDayPositioner: End-of-day rendezvous, forward staging, and final-day greedy scavenger.
     """
-    def __init__(self, name: str = "Grandmaster_Apex", seed: int = 42):
+    def __init__(
+        self,
+        name: str = "Grandmaster_Apex",
+        seed: int = 42,
+        enable_phase_2: bool = True,
+        time_budget_sec: float = 0.05,
+    ):
         self.name = name
         self.seed = seed
+        self.enable_phase_2 = enable_phase_2
+        self.time_budget_sec = time_budget_sec
 
     def plan_day(self, engine) -> Dict[int, List[AgentAction]]:
         game_map = engine.game_map
@@ -87,7 +95,7 @@ class GrandmasterBot:
                 plans[r_id] = acts
 
         # 4. Cross-Day Positioner: End-of-day rendezvous, forward staging to tomorrow's centroid, final-day scavenger
-        return CrossDayPositioner.extend_daily_plans(
+        base_plans = CrossDayPositioner.extend_daily_plans(
             game_map=game_map,
             agents=engine.agents,
             current_day=engine.current_day,
@@ -95,6 +103,41 @@ class GrandmasterBot:
             steps_per_day=engine.steps_per_day,
             base_plans=plans,
         )
+
+        # 5. Phase 2: Anytime Local Search (2-Opt, Insertion, Rebalance)
+        if getattr(self, "enable_phase_2", True) and getattr(self, "time_budget_sec", 0.05) > 0:
+            from solver.anytime_local_search import (
+                AnytimeLocalSearchOptimizer,
+                precompute_distance_matrix,
+            )
+            nodes = [p.cell_id for p in patrols] + list(game_map.spots.keys())
+            dist_matrix = precompute_distance_matrix(game_map, nodes)
+            optimizer = AnytimeLocalSearchOptimizer(
+                game_map=game_map,
+                all_collected_chains=engine.all_collected_chains,
+                dist_matrix=dist_matrix,
+            )
+            deadline = time.perf_counter() + self.time_budget_sec
+            improved = optimizer.optimize(
+                patrols=patrols,
+                base_plans=base_plans,
+                max_steps=max_steps,
+                deadline=deadline,
+            )
+            if improved is not None:
+                for r in refuels:
+                    if r.agent_id in base_plans:
+                        improved[r.agent_id] = base_plans[r.agent_id]
+                return CrossDayPositioner.extend_daily_plans(
+                    game_map=game_map,
+                    agents=engine.agents,
+                    current_day=engine.current_day,
+                    match_days=engine.match_days,
+                    steps_per_day=engine.steps_per_day,
+                    base_plans=improved,
+                )
+
+        return base_plans
 
 
 def run_grandmaster_arena_simulation(
@@ -132,13 +175,19 @@ def run_grandmaster_arena_simulation(
     )
 
     # 2. Competitors Pool
+    gm_anytime = GrandmasterBot("Grandmaster_Anytime (P1+P2)", seed=seed)
+    gm_anytime.enable_phase_2 = True
+    gm_phase1 = GrandmasterBot("Grandmaster_Phase1_Only", seed=seed)
+    gm_phase1.enable_phase_2 = False
+
     solvers = {
-        "1. Grandmaster_Apex (Ours)": GrandmasterBot("Grandmaster_Apex", seed=seed),
-        "2. Apex_Blitz (Old System)": ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ),
-        "3. AStar_Heuristic": AStarHeuristicBot("AStar_Heuristic", seed=seed),
-        "4. Greedy_Collector": GreedyCollectorBot("Greedy_Collector", seed=seed),
-        "5. Saboteur_Blocker": SaboteurBot("Saboteur_Blocker", seed=seed),
-        "6. Random_Walker": RandomWalkBot("Random_Walker", seed=seed),
+        "1. Grandmaster_Anytime (P1+P2)": gm_anytime,
+        "2. Grandmaster_Phase1_Only": gm_phase1,
+        "3. Apex_Blitz (Old System)": ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ),
+        "4. AStar_Heuristic": AStarHeuristicBot("AStar_Heuristic", seed=seed),
+        "5. Greedy_Collector": GreedyCollectorBot("Greedy_Collector", seed=seed),
+        "6. Saboteur_Blocker": SaboteurBot("Saboteur_Blocker", seed=seed),
+        "7. Random_Walker": RandomWalkBot("Random_Walker", seed=seed),
     }
 
     # Setup starting agents for each team (same starting positions for fairness)
