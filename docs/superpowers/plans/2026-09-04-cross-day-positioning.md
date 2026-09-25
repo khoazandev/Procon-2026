@@ -34,7 +34,7 @@
   - Guarantees $\bigcup_{d=1}^D \text{Chains}_d = \text{All Distinct Chains on Map}$.
   - Balances chain counts evenly across all match days.
 
-- [ ] **Step 1: Write the failing test for MultiDayChainPartitioner**
+- [x] **Step 1: Write the failing test for MultiDayChainPartitioner**
 
 ```python
 # In tests/test_cross_day_positioner.py
@@ -77,10 +77,10 @@ def test_multi_day_chain_partitioner_single_day():
     assert partition == {1: {101, 102}}
 ```
 
-- [ ] **Step 2: Run pytest to verify the tests fail**
+- [x] **Step 2: Run pytest to verify the tests fail**
 Run `python -m pytest tests/test_cross_day_positioner.py` and verify it fails with `ModuleNotFoundError: No module named 'solver.multi_day_planner'`.
 
-- [ ] **Step 3: Implement MultiDayChainPartitioner in solver/multi_day_planner.py**
+- [x] **Step 3: Implement MultiDayChainPartitioner in solver/multi_day_planner.py**
 
 ```python
 """
@@ -133,10 +133,10 @@ class MultiDayChainPartitioner:
         return partition
 ```
 
-- [ ] **Step 4: Run pytest to verify tests pass**
+- [x] **Step 4: Run pytest to verify tests pass**
 Run `python -m pytest tests/test_cross_day_positioner.py` and verify all tests pass.
 
-- [ ] **Step 5: Commit git**
+- [x] **Step 5: Commit git**
 `git add solver/multi_day_planner.py tests/test_cross_day_positioner.py`
 `git commit -m "feat: add MultiDayChainPartitioner for spatial chain scheduling"`
 
@@ -155,7 +155,7 @@ Run `python -m pytest tests/test_cross_day_positioner.py` and verify all tests p
   * `CrossDayPositioner._simulate_agent_trajectory(game_map, agent, actions, max_steps) -> AgentTerminalState`
   * `CrossDayPositioner._cluster_patrols_to_refuels(game_map, patrols_terminal, refuels_terminal) -> Dict[int, List[int]]`
 
-- [ ] **Step 1: Write failing tests for Trajectory Simulation & Fleet Clustering**
+- [x] **Step 1: Write failing tests for Trajectory Simulation & Fleet Clustering**
 
 ```python
 # In tests/test_cross_day_positioner.py
@@ -200,10 +200,10 @@ def test_cross_day_positioner_fleet_clustering():
     assert 3 in clustering[11]
 ```
 
-- [ ] **Step 2: Run pytest to verify the tests fail**
+- [x] **Step 2: Run pytest to verify the tests fail**
 Run `python -m pytest tests/test_cross_day_positioner.py` and verify failure with `ModuleNotFoundError: No module named 'solver.cross_day_positioner'`.
 
-- [ ] **Step 3: Implement AgentTerminalState and trajectory simulation & clustering in solver/cross_day_positioner.py**
+- [x] **Step 3: Implement AgentTerminalState and trajectory simulation & clustering in solver/cross_day_positioner.py**
 
 ```python
 """
@@ -294,10 +294,10 @@ class CrossDayPositioner:
         return clustering
 ```
 
-- [ ] **Step 4: Run pytest to verify tests pass**
+- [x] **Step 4: Run pytest to verify tests pass**
 Run `python -m pytest tests/test_cross_day_positioner.py` and verify all tests pass.
 
-- [ ] **Step 5: Commit git**
+- [x] **Step 5: Commit git**
 `git add solver/cross_day_positioner.py tests/test_cross_day_positioner.py`
 `git commit -m "feat: add trajectory simulation and fleet clustering in CrossDayPositioner"`
 
@@ -316,7 +316,7 @@ Run `python -m pytest tests/test_cross_day_positioner.py` and verify all tests p
   * `CrossDayPositioner._plan_forward_staging(...) -> List[AgentAction]`
   * `CrossDayPositioner._plan_refuel_centroid_staging(...) -> List[AgentAction]`
 
-- [ ] **Step 1: Write failing tests for Rendezvous, Forward Staging, and Centroid Staging**
+- [x] **Step 1: Write failing tests for Rendezvous, Forward Staging, and Centroid Staging**
 
 ```python
 # In tests/test_cross_day_positioner.py
@@ -350,10 +350,10 @@ def test_cross_day_forward_staging_high_fuel_patrol():
     assert moves[-1].action_type == AgentActionType.MOVE
 ```
 
-- [ ] **Step 2: Run pytest to verify tests fail**
+- [x] **Step 2: Run pytest to verify tests fail**
 Run `python -m pytest tests/test_cross_day_positioner.py` and verify failure.
 
-- [ ] **Step 3: Implement Rendezvous, Forward Staging, and Centroid Staging in solver/cross_day_positioner.py**
+- [x] **Step 3: Implement Rendezvous, Forward Staging, and Centroid Staging in solver/cross_day_positioner.py**
 
 Implement:
 1. `_plan_end_of_day_rendezvous`:
@@ -369,10 +369,10 @@ Implement:
    - Find nearest valid cell on map to that centroid.
    - Move Refuel towards that cell using remaining steps.
 
-- [ ] **Step 4: Run pytest to verify tests pass**
+- [x] **Step 4: Run pytest to verify tests pass**
 Run `python -m pytest tests/test_cross_day_positioner.py` and verify all tests pass.
 
-- [ ] **Step 5: Commit git**
+- [x] **Step 5: Commit git**
 `git add solver/cross_day_positioner.py tests/test_cross_day_positioner.py`
 `git commit -m "feat: implement rendezvous, forward staging, and centroid positioning"`
 
@@ -390,7 +390,7 @@ Run `python -m pytest tests/test_cross_day_positioner.py` and verify all tests p
   * `CrossDayPositioner._plan_final_day_scavenger(...) -> List[AgentAction]`
   * `CrossDayPositioner.extend_daily_plans(game_map, agents, current_day, match_days, steps_per_day, base_plans, target_chains_by_day) -> Dict[int, List[AgentAction]]`
 
-- [ ] **Step 1: Write failing tests for Final-Day Scavenger and full extend_daily_plans**
+- [x] **Step 1: Write failing tests for Final-Day Scavenger and full extend_daily_plans**
 
 ```python
 # In tests/test_cross_day_positioner.py
@@ -435,10 +435,10 @@ def test_cross_day_positioner_full_extension_pipeline():
     assert len(extended[2]) >= len(base_plans[2])
 ```
 
-- [ ] **Step 2: Run pytest to verify tests fail**
+- [x] **Step 2: Run pytest to verify tests fail**
 Run `python -m pytest tests/test_cross_day_positioner.py` and verify failure.
 
-- [ ] **Step 3: Implement _plan_final_day_scavenger and extend_daily_plans in solver/cross_day_positioner.py**
+- [x] **Step 3: Implement _plan_final_day_scavenger and extend_daily_plans in solver/cross_day_positioner.py**
 
 Implement:
 1. `_plan_final_day_scavenger`:
@@ -458,10 +458,10 @@ Implement:
    - Combine `base_plans` with extension actions.
    - Validate through `PreFlightValidator` before returning; if validation fails, safely fallback to `base_plans`.
 
-- [ ] **Step 4: Run pytest to verify tests pass**
+- [x] **Step 4: Run pytest to verify tests pass**
 Run `python -m pytest tests/test_cross_day_positioner.py` and verify all tests pass.
 
-- [ ] **Step 5: Commit git**
+- [x] **Step 5: Commit git**
 `git add solver/cross_day_positioner.py tests/test_cross_day_positioner.py`
 `git commit -m "feat: add final-day scavenger and extend_daily_plans orchestration"`
 
@@ -478,7 +478,7 @@ Run `python -m pytest tests/test_cross_day_positioner.py` and verify all tests p
 - Consumes: `CrossDayPositioner.extend_daily_plans`, `MultiDayChainPartitioner`
 - Modifies: `TwoPhaseOrchestrator.run_phase_1`, `TwoPhaseOrchestrator.run_phase_2`
 
-- [ ] **Step 1: Write integration tests in tests/test_cross_day_positioner.py**
+- [x] **Step 1: Write integration tests in tests/test_cross_day_positioner.py**
 
 ```python
 # In tests/test_cross_day_positioner.py
@@ -507,10 +507,10 @@ def test_two_phase_orchestrator_integrates_cross_day_positioning():
     assert valid, f"Validation failed: {err}"
 ```
 
-- [ ] **Step 2: Run pytest to verify behavior before modification**
+- [x] **Step 2: Run pytest to verify behavior before modification**
 Run `python -m pytest tests/test_cross_day_positioner.py`.
 
-- [ ] **Step 3: Modify solver/two_phase_orchestrator.py to wire CrossDayPositioner**
+- [x] **Step 3: Modify solver/two_phase_orchestrator.py to wire CrossDayPositioner**
 
 In `TwoPhaseOrchestrator.run_phase_1`:
 ```python
@@ -530,10 +530,10 @@ return extended_plan
 In `TwoPhaseOrchestrator.run_phase_2`:
 Ensure candidate plans found in Phase 2 are also extended via `CrossDayPositioner.extend_daily_plans`.
 
-- [ ] **Step 4: Run full test suite**
+- [x] **Step 4: Run full test suite**
 Run `python -m pytest tests/` to confirm zero regressions across all test modules.
 
-- [ ] **Step 5: Commit git**
+- [x] **Step 5: Commit git**
 `git add solver/two_phase_orchestrator.py tests/test_cross_day_positioner.py`
 `git commit -m "feat: integrate CrossDayPositioner into TwoPhaseOrchestrator Phase 1 & 2"`
 
@@ -548,7 +548,7 @@ Run `python -m pytest tests/` to confirm zero regressions across all test module
 - Consumes: `tools/execute_benchmark.py`, `pytest`
 - Produces: Benchmark report and verified 100% test pass rate
 
-- [ ] **Step 1: Write end-to-end benchmark and multi-day match simulation tests**
+- [x] **Step 1: Write end-to-end benchmark and multi-day match simulation tests**
 
 ```python
 # In tests/test_cross_day_positioner.py
@@ -587,16 +587,16 @@ def test_cross_day_positioner_latency_bounds_32x32():
     assert elapsed_ms < 2.0, f"Latency {elapsed_ms:.2f}ms exceeds 2.0ms threshold on 32x32 map"
 ```
 
-- [ ] **Step 2: Run pytest to verify all tests in tests/test_cross_day_positioner.py pass**
+- [x] **Step 2: Run pytest to verify all tests in tests/test_cross_day_positioner.py pass**
 Run `python -m pytest tests/test_cross_day_positioner.py -v`.
 
-- [ ] **Step 3: Run the full test suite**
+- [x] **Step 3: Run the full test suite**
 Run `python -m pytest tests/ -v` to ensure 100% pass rate with zero regressions.
 
-- [ ] **Step 4: Execute standalone microsecond benchmark**
+- [x] **Step 4: Execute standalone microsecond benchmark**
 Run:
 `python tools/execute_benchmark.py "from solver.cross_day_positioner import CrossDayPositioner" --runs 5`
 
-- [ ] **Step 5: Commit git**
+- [x] **Step 5: Commit git**
 `git add tests/test_cross_day_positioner.py`
 `git commit -m "test: add latency bounds and multi-day match verification for CrossDayPositioner"`
