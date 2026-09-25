@@ -7,6 +7,8 @@ from core.map import GameMap, UdonSpot, cell_id_to_xy, get_distance_cube
 from core.coordinates import offset_to_cube, cube_to_offset, HexCoord
 from core.agent import AgentState, AgentAction, AgentActionType, AgentType
 from solver.pathfinding import find_shortest_path_a_star
+from solver.multi_day_planner import MultiDayChainPartitioner
+from core.match_cache import PreFlightValidator
 
 
 @dataclass
@@ -291,4 +293,196 @@ class CrossDayPositioner:
             curr_cell = next_cell
 
         return actions
+
+    @staticmethod
+    def _plan_final_day_scavenger(
+        game_map: GameMap,
+        p_term: AgentTerminalState,
+    ) -> List[AgentAction]:
+        """
+        Final day greedy scavenger: Uses remaining steps and fuel to harvest any remaining udon stock.
+        """
+        if p_term.rem_steps <= 1 or p_term.rem_fuel < 1:
+            return []
+
+        curr_cell = p_term.end_cell
+        curr_fuel = p_term.rem_fuel
+        used_steps = 0
+        actions: List[AgentAction] = []
+        visited_spots = set(p_term.visited_spots)
+
+        while (p_term.rem_steps - used_steps) >= 2 and curr_fuel >= 1:
+            candidate_spots = [
+                s for s in game_map.spots.values()
+                if s.current_stock > 0 and s.spot_id not in visited_spots
+            ]
+            if not candidate_spots:
+                candidate_spots = [
+                    s for s in game_map.spots.values()
+                    if s.current_stock > 0 and s.cell_id != curr_cell
+                ]
+            if not candidate_spots:
+                break
+
+            px, py = cell_id_to_xy(curr_cell, game_map.width)
+            sorted_candidates = sorted(
+                candidate_spots,
+                key=lambda s: get_distance_cube(px, py, *cell_id_to_xy(s.cell_id, game_map.width)),
+            )
+
+            found_target = False
+            for target_spot in sorted_candidates:
+                path = find_shortest_path_a_star(game_map, curr_cell, target_spot.cell_id)
+                if not path or len(path) <= 1:
+                    continue
+
+                path_steps = 0
+                path_fuel = 0
+                temp_c = curr_cell
+                possible = True
+
+                for step_cell in path[1:]:
+                    cost = game_map.get_movement_cost(temp_c)
+                    if (used_steps + path_steps + cost.steps > p_term.rem_steps) or (curr_fuel < path_fuel + cost.fuel):
+                        possible = False
+                        break
+                    path_steps += cost.steps
+                    path_fuel += cost.fuel
+                    temp_c = step_cell
+
+                if possible:
+                    for step_cell in path[1:]:
+                        cost = game_map.get_movement_cost(curr_cell)
+                        actions.append(AgentAction(AgentActionType.MOVE, target_cell_id=step_cell))
+                        used_steps += cost.steps
+                        curr_fuel -= cost.fuel
+                        curr_cell = step_cell
+
+                    visited_spots.add(target_spot.spot_id)
+                    found_target = True
+                    break
+
+            if not found_target:
+                break
+
+        return actions
+
+    @staticmethod
+    def extend_daily_plans(
+        game_map: GameMap,
+        agents: Dict[int, AgentState],
+        current_day: int,
+        match_days: int,
+        steps_per_day: List[int],
+        base_plans: Dict[int, List[AgentAction]],
+        target_chains_by_day: Optional[Dict[int, Set[int]]] = None,
+    ) -> Dict[int, List[AgentAction]]:
+        """
+        Extends base daily plans with strategic cross-day positioning:
+        - Day d < D:
+            * Low-fuel patrols (rem_fuel <= 4) rendezvous with nearest refuel car.
+            * High-fuel patrols (rem_fuel >= 5) forward stage near tomorrow's chains.
+            * Uncommitted refuel cars stage to the centroid of their assigned patrol cluster.
+        - Day d == D:
+            * Patrols greedily scavenge remaining udon stocks.
+        Safely validates extended plan via PreFlightValidator; falls back to base_plans on failure.
+        """
+        if current_day <= 0 or current_day > len(steps_per_day):
+            return base_plans
+
+        max_steps = steps_per_day[current_day - 1]
+
+        # 1. Simulate base plan trajectories
+        terminal_states: Dict[int, AgentTerminalState] = {}
+        for aid, agent in agents.items():
+            acts = base_plans.get(aid, [])
+            terminal_states[aid] = CrossDayPositioner._simulate_agent_trajectory(
+                game_map, agent, acts, max_steps
+            )
+
+        patrol_terms = {
+            aid: term for aid, term in terminal_states.items()
+            if agents[aid].agent_type == AgentType.PATROL
+        }
+        refuel_terms = {
+            aid: term for aid, term in terminal_states.items()
+            if agents[aid].agent_type == AgentType.REFUEL
+        }
+
+        # 2. Cluster patrols to refuels
+        clustering = CrossDayPositioner._cluster_patrols_to_refuels(game_map, patrol_terms, refuel_terms)
+
+        # 3. Branching logic
+        extensions: Dict[int, List[AgentAction]] = {aid: [] for aid in agents}
+
+        if current_day == match_days:
+            # Final Day: Greedy stock scavenger
+            for pid, p_term in patrol_terms.items():
+                extensions[pid] = CrossDayPositioner._plan_final_day_scavenger(game_map, p_term)
+        else:
+            # Multi-day partitioned target chains
+            if target_chains_by_day is None:
+                target_chains_by_day = MultiDayChainPartitioner.partition_chains(game_map, match_days)
+
+            tomorrow_chains = target_chains_by_day.get(current_day + 1, set())
+            refuels_committed: Set[int] = set()
+            patrols_handled: Set[int] = set()
+
+            # Handle low-fuel patrols for rendezvous
+            for rid, assigned_pids in clustering.items():
+                if rid not in refuel_terms:
+                    continue
+                r_term = refuel_terms[rid]
+                low_fuel_pids = [
+                    pid for pid in assigned_pids
+                    if pid in patrol_terms and patrol_terms[pid].rem_fuel <= 4
+                ]
+                if low_fuel_pids:
+                    best_pid = min(low_fuel_pids, key=lambda p: patrol_terms[p].rem_fuel)
+                    p_acts, r_acts = CrossDayPositioner._plan_end_of_day_rendezvous(
+                        game_map, patrol_terms[best_pid], r_term
+                    )
+                    extensions[best_pid].extend(p_acts)
+                    extensions[rid].extend(r_acts)
+                    refuels_committed.add(rid)
+                    patrols_handled.add(best_pid)
+
+            # High-fuel patrols forward staging
+            for pid, p_term in patrol_terms.items():
+                if pid not in patrols_handled:
+                    if p_term.rem_fuel >= 3:
+                        p_acts = CrossDayPositioner._plan_forward_staging(
+                            game_map, p_term, tomorrow_chains
+                        )
+                        extensions[pid].extend(p_acts)
+                    patrols_handled.add(pid)
+
+            # Uncommitted refuel cars: centroid staging
+            for rid, r_term in refuel_terms.items():
+                if rid not in refuels_committed:
+                    assigned = [
+                        patrol_terms[pid] for pid in clustering.get(rid, [])
+                        if pid in patrol_terms
+                    ]
+                    r_acts = CrossDayPositioner._plan_refuel_centroid_staging(
+                        game_map, r_term, assigned
+                    )
+                    extensions[rid].extend(r_acts)
+
+        # 4. Combine base_plans with extensions
+        combined_plans: Dict[int, List[AgentAction]] = {}
+        for aid in agents:
+            base = list(base_plans.get(aid, []))
+            ext = extensions.get(aid, [])
+            combined_plans[aid] = base + ext
+
+        # 5. Validate with PreFlightValidator
+        valid, _ = PreFlightValidator.validate_actions(
+            game_map, agents, combined_plans, max_steps=max_steps
+        )
+        if not valid:
+            return base_plans
+
+        return combined_plans
+
 

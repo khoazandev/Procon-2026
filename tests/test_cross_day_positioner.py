@@ -124,3 +124,46 @@ def test_cross_day_refuel_centroid_staging():
     assert len(moves) > 0
     assert moves[0].action_type == AgentActionType.MOVE
 
+
+def test_cross_day_final_day_scavenger():
+    terrain = [TerrainType.PLAIN] * 64
+    spots = {
+        12: UdonSpot(spot_id=1, cell_id=12, chain_id=101, max_stock=5, current_stock=3)
+    }
+    game_map = GameMap(width=8, height=8, terrain_grid=terrain, spots=spots)
+
+    # Day 3 of 3 (Final Day). Patrol at cell 10 with 6 fuel and 10 steps left
+    p_term = AgentTerminalState(end_cell=10, rem_fuel=6, used_steps=10, rem_steps=10, visited_spots=set())
+    moves = CrossDayPositioner._plan_final_day_scavenger(game_map, p_term)
+    assert len(moves) > 0
+    # Reaches cell 12 to eat remaining stock
+    assert any(m.target_cell_id == 12 for m in moves)
+
+
+def test_cross_day_positioner_full_extension_pipeline():
+    terrain = [TerrainType.PLAIN] * 64
+    spots = {
+        20: UdonSpot(spot_id=1, cell_id=20, chain_id=101, max_stock=5, current_stock=5),
+        40: UdonSpot(spot_id=2, cell_id=40, chain_id=102, max_stock=5, current_stock=5),
+    }
+    game_map = GameMap(width=8, height=8, terrain_grid=terrain, spots=spots)
+    agents = {
+        1: AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12),
+        2: AgentState(agent_id=2, agent_type=AgentType.REFUEL, cell_id=7, fuel=999, max_fuel=999),
+    }
+    base_plans = {
+        1: [AgentAction(AgentActionType.MOVE, target_cell_id=1)],
+        2: [AgentAction(AgentActionType.WAIT, wait_steps=2)],
+    }
+    extended = CrossDayPositioner.extend_daily_plans(
+        game_map=game_map,
+        agents=agents,
+        current_day=1,
+        match_days=2,
+        steps_per_day=[20, 20],
+        base_plans=base_plans,
+    )
+    assert len(extended[1]) >= len(base_plans[1])
+    assert len(extended[2]) >= len(base_plans[2])
+
+
