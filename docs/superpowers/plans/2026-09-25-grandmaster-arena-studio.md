@@ -1,6 +1,6 @@
 # Grandmaster Arena Studio & Opponents Bot Ecosystem Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Build a tournament-grade practice arena ecosystem for HEXUDON Procon 2026, featuring a diverse 5-bot opponent pool, a deterministic multi-team simulation engine with Replay JSON serialization, and a high-performance multi-canvas e-sports visualizer studio with timeline scrubber and smooth lerp interpolation.
 
@@ -39,7 +39,7 @@
   - `RandomWalkBot.plan_day(game_map, agents, day, steps, day_road_states, opponent_positions) -> Dict[int, List[AgentAction]]`
   - Uses `random.Random(self.seed + day * 1000 + agent_id)` for seed isolation.
 
-- [ ] **Step 1: Write failing tests for BaseArenaBot and RandomWalkBot**
+- [x] **Step 1: Write failing tests for BaseArenaBot and RandomWalkBot**
 
 ```python
 # In tests/test_arena_bots.py
@@ -76,11 +76,11 @@ def test_random_walk_bot_valid_moves_and_determinism():
             assert plan1[aid][step].target_cell == plan2[aid][step].target_cell
 ```
 
-- [ ] **Step 2: Run pytest to verify the tests fail**
+- [x] **Step 2: Run pytest to verify the tests fail**
 Run: `python -m pytest tests/test_arena_bots.py -v`
 Expected: FAIL with `ModuleNotFoundError: No module named 'mock_server.bots'`
 
-- [ ] **Step 3: Implement BaseArenaBot and RandomWalkBot**
+- [x] **Step 3: Implement BaseArenaBot and RandomWalkBot**
 
 ```python
 # In mock_server/bots/base_bot.py
@@ -154,11 +154,11 @@ from mock_server.bots.base_bot import BaseArenaBot
 from mock_server.bots.random_walk_bot import RandomWalkBot
 ```
 
-- [ ] **Step 4: Run test to verify it passes**
+- [x] **Step 4: Run test to verify it passes**
 Run: `python -m pytest tests/test_arena_bots.py -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 ```bash
 git add mock_server/bots/ tests/test_arena_bots.py
 git commit -m "feat: implement BaseArenaBot and deterministic RandomWalkBot"
@@ -182,7 +182,7 @@ git commit -m "feat: implement BaseArenaBot and deterministic RandomWalkBot"
 - `AStarHeuristicBot`: A* pathfinding with dynamic fuel reserve calculation based on distance to nearest refuel car.
 - `ApexCloneBot`: wraps `ApexChampionSolver` with bounded computation budget.
 
-- [ ] **Step 1: Write failing tests for advanced bots**
+- [x] **Step 1: Write failing tests for advanced bots**
 
 ```python
 # Append to tests/test_arena_bots.py
@@ -220,11 +220,11 @@ def test_astar_heuristic_bot_dynamic_fuel_recharge():
     assert plan[1][0].action_type == AgentActionType.MOVE
 ```
 
-- [ ] **Step 2: Run pytest to verify the tests fail**
+- [x] **Step 2: Run pytest to verify the tests fail**
 Run: `python -m pytest tests/test_arena_bots.py -v`
 Expected: FAIL with `ModuleNotFoundError` for new bots.
 
-- [ ] **Step 3: Implement GreedyCollectorBot, SaboteurBot, AStarHeuristicBot, ApexCloneBot**
+- [x] **Step 3: Implement GreedyCollectorBot, SaboteurBot, AStarHeuristicBot, ApexCloneBot**
 
 ```python
 # In mock_server/bots/greedy_bot.py
@@ -427,11 +427,11 @@ class ApexCloneBot(BaseArenaBot):
 
 Export all bots in `mock_server/bots/__init__.py`.
 
-- [ ] **Step 4: Run pytest to verify all bot tests pass**
+- [x] **Step 4: Run pytest to verify all bot tests pass**
 Run: `python -m pytest tests/test_arena_bots.py -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 ```bash
 git add mock_server/bots/ tests/test_arena_bots.py
 git commit -m "feat: implement Greedy, AStar, Saboteur, and ApexClone opponent bots"
@@ -449,7 +449,7 @@ git commit -m "feat: implement Greedy, AStar, Saboteur, and ApexClone opponent b
 - Consumes: `mock_server.multi_team_engine.MultiTeamSimulationEngine`, match execution records
 - Produces: `MatchReplay` dataclass, `ReplayManager.export_json(replay, filepath)`, `ReplayManager.load_json(filepath_or_str)` with `schema_version` validation.
 
-- [ ] **Step 1: Write failing test for ReplayManager serialization and loading**
+- [x] **Step 1: Write failing test for ReplayManager serialization and loading**
 
 ```python
 # In tests/test_replay_manager.py
@@ -494,11 +494,11 @@ def test_replay_serialization_and_validation():
         ReplayManager.from_dict(invalid_data)
 ```
 
-- [ ] **Step 2: Run pytest to verify test fails**
+- [x] **Step 2: Run pytest to verify test fails**
 Run: `python -m pytest tests/test_replay_manager.py -v`
 Expected: FAIL with `ModuleNotFoundError: No module named 'mock_server.replay_manager'`
 
-- [ ] **Step 3: Implement ReplayManager**
+- [x] **Step 3: Implement ReplayManager**
 
 ```python
 # In mock_server/replay_manager.py
@@ -551,11 +551,11 @@ class ReplayManager:
             return ReplayManager.from_dict(json.load(f))
 ```
 
-- [ ] **Step 4: Run pytest to verify it passes**
+- [x] **Step 4: Run pytest to verify it passes**
 Run: `python -m pytest tests/test_replay_manager.py -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 ```bash
 git add mock_server/replay_manager.py tests/test_replay_manager.py
 git commit -m "feat: implement MatchReplay data structure and ReplayManager schema validator"
@@ -576,7 +576,7 @@ git commit -m "feat: implement MatchReplay data structure and ReplayManager sche
   - Guarantees 100% determinism with fixed seeds.
   - Generates official lexicographical tie-break leaderboard.
 
-- [ ] **Step 1: Write failing tests for MultiTeamSimulationEngine determinism, co-location, and performance**
+- [x] **Step 1: Write failing tests for MultiTeamSimulationEngine determinism, co-location, and performance**
 
 ```python
 # In tests/test_arena_engine.py
@@ -639,22 +639,22 @@ def test_benchmark_performance_large_map():
     assert elapsed < 1.5, f"Simulation took {elapsed:.2f}s, expected < 1.5s"
 ```
 
-- [ ] **Step 2: Run pytest to verify test fails**
+- [x] **Step 2: Run pytest to verify test fails**
 Run: `python -m pytest tests/test_arena_engine.py -v`
 Expected: FAIL because `run_match` currently only returns a leaderboard, not `(results, replay)`.
 
-- [ ] **Step 3: Update MultiTeamSimulationEngine to build MatchReplay and ensure determinism**
+- [x] **Step 3: Update MultiTeamSimulationEngine to build MatchReplay and ensure determinism**
 
 Update `mock_server/multi_team_engine.py` to record detailed day ticks:
 - Add `match_seed` parameter (default 42).
 - Capture step-by-step positions, fuel, actions, traffic stops, and udon portions.
 - Return `(leaderboard, match_replay)` tuple.
 
-- [ ] **Step 4: Run pytest to verify tests pass**
+- [x] **Step 4: Run pytest to verify tests pass**
 Run: `python -m pytest tests/test_arena_engine.py -v`
 Expected: PASS (all 3 tests pass, including the < 1.5s performance benchmark).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 ```bash
 git add mock_server/multi_team_engine.py tests/test_arena_engine.py
 git commit -m "feat: harden MultiTeamSimulationEngine with replay recording, determinism, and benchmark"
@@ -674,7 +674,7 @@ git commit -m "feat: harden MultiTeamSimulationEngine with replay recording, det
   - `GET /api/match/replay/{match_id}`: retrieves cached replay.
   - `POST /api/replay/import`: validates uploaded Replay JSON and caches it for visualizer.
 
-- [ ] **Step 1: Write failing test for new visualizer API endpoints**
+- [x] **Step 1: Write failing test for new visualizer API endpoints**
 
 ```python
 # In tests/test_arena_api.py
@@ -709,21 +709,21 @@ def test_api_match_create_and_replay_export():
     assert match_data["replay"]["schema_version"] == "1.0.0"
 ```
 
-- [ ] **Step 2: Run pytest to verify test fails**
+- [x] **Step 2: Run pytest to verify test fails**
 Run: `python -m pytest tests/test_arena_api.py -v`
 Expected: FAIL.
 
-- [ ] **Step 3: Implement new endpoints in `visualizer/app.py`**
+- [x] **Step 3: Implement new endpoints in `visualizer/app.py`**
 - Register bot factories: `AVAILABLE_BOTS` dict mapping keys to `(name, factory_fn)`.
 - Update `CreateMatchRequest` with `bot_key`.
 - In `api_create_match`, instantiate the requested bots, run `MultiTeamSimulationEngine.run_match(bots)`, cache the resulting `MatchReplay`, and return `{ "match_id": match_id, "replay": replay_dict }`.
 - Add `api_import_replay(payload: dict)`.
 
-- [ ] **Step 4: Run pytest to verify tests pass**
+- [x] **Step 4: Run pytest to verify tests pass**
 Run: `python -m pytest tests/test_arena_api.py -v`
 Expected: PASS
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 ```bash
 git add visualizer/app.py tests/test_arena_api.py
 git commit -m "feat: expand visualizer API with bot pool selection and replay import/export"
@@ -745,10 +745,10 @@ git commit -m "feat: expand visualizer API with bot pool selection and replay im
   - `<canvas id="hudCanvas">`: 60 FPS requestAnimationFrame loop: vehicle lerp motion, fuel gauges, breadcrumb dashed lines, and rendezvous pulse glow.
 - Exposes `HexRenderer` class with `init(container, width, height)`, `renderStatic(board)`, `renderTraffic(roadStates)`, `renderDynamic(agents, alpha)`.
 
-- [ ] **Step 1: Create `canvas_renderer.js` with HexRenderer**
+- [x] **Step 1: Create `canvas_renderer.js` with HexRenderer**
 Implement hex math functions (`axialToPixel`, `cubeDistance`), offscreen caching, and layered rendering routines.
 
-- [ ] **Step 2: Update `index.html` to include stacked canvas layout**
+- [x] **Step 2: Update `index.html` to include stacked canvas layout**
 Replace single `<canvas id="hexCanvas">` with container:
 ```html
 <div class="canvas-viewport" id="viewport">
@@ -758,7 +758,7 @@ Replace single `<canvas id="hexCanvas">` with container:
 </div>
 ```
 
-- [ ] **Step 3: Update `style.css` with CSS absolute positioning**
+- [x] **Step 3: Update `style.css` with CSS absolute positioning**
 ```css
 .canvas-viewport {
   position: relative;
@@ -779,10 +779,10 @@ Replace single `<canvas id="hexCanvas">` with container:
 #hudCanvas { z-index: 3; }
 ```
 
-- [ ] **Step 4: Manual/Browser test via FastAPI test client**
+- [x] **Step 4: Manual/Browser test via FastAPI test client**
 Verify static files are served properly with status 200 via `client.get("/static/canvas_renderer.js")`.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 ```bash
 git add visualizer/static/
 git commit -m "feat: implement 3-layer stacked canvas rendering architecture for 60 FPS performance"
@@ -813,21 +813,21 @@ git commit -m "feat: implement 3-layer stacked canvas rendering architecture for
   - Validates `schema_version == "1.0.0"`; alerts via Toast on error.
   - Immediately loads and plays imported replay.
 
-- [ ] **Step 1: Update `visualizer.js` with PlaybackManager and DragDropHandler**
+- [x] **Step 1: Update `visualizer.js` with PlaybackManager and DragDropHandler**
 Implement state machine: `isPlaying`, `currentDay`, `currentStep`, `playbackSpeed`, `lerpAlpha`.
 Implement `requestAnimationFrame` update loop.
 Implement drag-drop event listeners with schema validation.
 
-- [ ] **Step 2: Update `index.html` with Timeline Bar and Controls**
+- [x] **Step 2: Update `index.html` with Timeline Bar and Controls**
 Add timeline slider, playback control buttons, speed selector, and file upload button.
 
-- [ ] **Step 3: Update `style.css` for modern e-sports aesthetic**
+- [x] **Step 3: Update `style.css` for modern e-sports aesthetic**
 Add neon glow badges, animated pulse keyframes, and sleek slider styling.
 
-- [ ] **Step 4: Verify static assets delivery and API test**
+- [x] **Step 4: Verify static assets delivery and API test**
 Run pytest on `test_visualizer_api.py` and `test_arena_api.py`.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 ```bash
 git add visualizer/static/
 git commit -m "feat: complete visualizer studio timeline playback, tactics overlays, and drag-and-drop replay"
@@ -847,14 +847,14 @@ git commit -m "feat: complete visualizer studio timeline playback, tactics overl
   - Runs full 8-team tournament, exports `replay.json`, verifies zero assertion errors.
   - Verifies all 78+ existing tests pass.
 
-- [ ] **Step 1: Write integration test `tests/test_full_arena_integration.py`**
+- [x] **Step 1: Write integration test `tests/test_full_arena_integration.py`**
 Test end-to-end flow: generate map $\rightarrow$ init bots $\rightarrow$ run multi-team engine $\rightarrow$ verify replay export $\rightarrow$ verify replay reload $\rightarrow$ check ranking correctness.
 
-- [ ] **Step 2: Run all tests across the repository**
+- [x] **Step 2: Run all tests across the repository**
 Run: `python -m pytest tests/ -v`
 Expected: 100% tests PASS (no regressions on core engine, solver, or weapons).
 
-- [ ] **Step 3: Commit and update documentation**
+- [x] **Step 3: Commit and update documentation**
 ```bash
 git add tests/ run_arena.py README.md
 git commit -m "feat: finalize Grandmaster Arena Studio end-to-end integration and verification"
