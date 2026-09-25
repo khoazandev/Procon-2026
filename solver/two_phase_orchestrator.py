@@ -6,6 +6,7 @@ from core.simulator import SimulationEngine
 from core.map import GameMap
 from core.agent import AgentAction, AgentActionType, AgentType, AgentState
 from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
+from solver.cross_day_positioner import CrossDayPositioner
 
 
 class WatchdogTimer:
@@ -115,7 +116,15 @@ class TwoPhaseOrchestrator:
 
     def run_phase_1(self, engine: SimulationEngine) -> Dict[int, List[AgentAction]]:
         """Instant sub-millisecond execution for Safety Lock."""
-        return self.fast_solver.plan_day(engine)
+        base_plan = self.fast_solver.plan_day(engine)
+        return CrossDayPositioner.extend_daily_plans(
+            game_map=engine.game_map,
+            agents=engine.agents,
+            current_day=engine.current_day,
+            match_days=engine.match_days,
+            steps_per_day=engine.steps_per_day,
+            base_plans=base_plan,
+        )
 
     def run_phase_2(
         self,
@@ -152,6 +161,14 @@ class TwoPhaseOrchestrator:
                     break
                 try:
                     cand = solver.plan_day(local_engine)
+                    cand = CrossDayPositioner.extend_daily_plans(
+                        game_map=engine.game_map,
+                        agents=engine.agents,
+                        current_day=engine.current_day,
+                        match_days=engine.match_days,
+                        steps_per_day=engine.steps_per_day,
+                        base_plans=cand,
+                    )
                     _, c_chains, c_udons = DailyGoalEvaluator.evaluate(engine, cand)
                     if (c_chains, c_udons) > best_c_score:
                         best_c_score = (c_chains, c_udons)

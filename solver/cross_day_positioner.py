@@ -176,14 +176,24 @@ class CrossDayPositioner:
             return []
 
         px, py = cell_id_to_xy(p_term.end_cell, game_map.width)
-        def spot_dist(s: UdonSpot) -> int:
-            sx, sy = cell_id_to_xy(s.cell_id, game_map.width)
-            return get_distance_cube(px, py, sx, sy)
+        max_dist = min(p_term.rem_steps, p_term.rem_fuel - 2)
+        if max_dist <= 0:
+            return []
 
-        sorted_spots = sorted(candidate_spots, key=spot_dist)
+        reachable_spots = []
+        for s in candidate_spots:
+            sx, sy = cell_id_to_xy(s.cell_id, game_map.width)
+            d = get_distance_cube(px, py, sx, sy)
+            if d <= max_dist:
+                reachable_spots.append((d, s))
+
+        if not reachable_spots:
+            return []
+
+        reachable_spots.sort(key=lambda item: item[0])
 
         best_path = None
-        for spot in sorted_spots:
+        for d, spot in reachable_spots[:3]:
             path = find_shortest_path_a_star(game_map, p_term.end_cell, spot.cell_id)
             if path and len(path) > 1:
                 best_path = path
@@ -324,14 +334,22 @@ class CrossDayPositioner:
             if not candidate_spots:
                 break
 
+            rem_s = p_term.rem_steps - used_steps
             px, py = cell_id_to_xy(curr_cell, game_map.width)
-            sorted_candidates = sorted(
-                candidate_spots,
-                key=lambda s: get_distance_cube(px, py, *cell_id_to_xy(s.cell_id, game_map.width)),
-            )
+            reachable_candidates = []
+            for s in candidate_spots:
+                sx, sy = cell_id_to_xy(s.cell_id, game_map.width)
+                d = get_distance_cube(px, py, sx, sy)
+                if d <= rem_s and d <= curr_fuel:
+                    reachable_candidates.append((d, s))
+
+            if not reachable_candidates:
+                break
+
+            reachable_candidates.sort(key=lambda item: item[0])
 
             found_target = False
-            for target_spot in sorted_candidates:
+            for d, target_spot in reachable_candidates[:3]:
                 path = find_shortest_path_a_star(game_map, curr_cell, target_spot.cell_id)
                 if not path or len(path) <= 1:
                     continue

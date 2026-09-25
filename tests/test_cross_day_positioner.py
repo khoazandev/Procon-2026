@@ -167,3 +167,28 @@ def test_cross_day_positioner_full_extension_pipeline():
     assert len(extended[2]) >= len(base_plans[2])
 
 
+def test_two_phase_orchestrator_integrates_cross_day_positioning():
+    from solver.two_phase_orchestrator import TwoPhaseOrchestrator
+    from core.simulator import SimulationEngine
+
+    terrain = [TerrainType.PLAIN] * 64
+    spots = {
+        10: UdonSpot(spot_id=1, cell_id=10, chain_id=101, max_stock=5, current_stock=5),
+        50: UdonSpot(spot_id=2, cell_id=50, chain_id=102, max_stock=5, current_stock=5),
+    }
+    game_map = GameMap(width=8, height=8, terrain_grid=terrain, spots=spots)
+    agents = {
+        1: AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12),
+        2: AgentState(agent_id=2, agent_type=AgentType.REFUEL, cell_id=1, fuel=999, max_fuel=999),
+    }
+    engine = SimulationEngine(game_map, agents, match_days=2, steps_per_day=[30, 30])
+
+    orchestrator = TwoPhaseOrchestrator()
+    plan1 = orchestrator.run_phase_1(engine)
+
+    from core.match_cache import PreFlightValidator
+    valid, err = PreFlightValidator.validate_actions(game_map, agents, plan1, max_steps=30)
+    assert valid, f"Validation failed: {err}"
+
+
+

@@ -483,8 +483,8 @@ def test_client_two_phase_execution_with_phase_2_improvement(tmp_path):
             {"agent_id": 0, "agent_type": 0, "cell_id": 0, "fuel": 12, "max_fuel": 12},
             {"agent_id": 1, "agent_type": 0, "cell_id": 1, "fuel": 12, "max_fuel": 12},
         ],
-        "match_days": 1,
-        "steps_per_day": [20],
+        "match_days": 2,
+        "steps_per_day": [20, 20],
         "response_time_sec": 1.0,
     }
     client.load_from_server_json(payload)
