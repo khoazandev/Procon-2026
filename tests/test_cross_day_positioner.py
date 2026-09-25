@@ -77,3 +77,50 @@ def test_cross_day_positioner_fleet_clustering():
     assert 1 in clustering[10]
     assert 2 in clustering[10]
     assert 3 in clustering[11]
+
+
+def test_cross_day_rendezvous_low_fuel_patrol():
+    # Patrol has 2 fuel remaining, Refuel has 10 steps remaining
+    # Path is cells: Plain -> Plain -> Plain (each 2 steps)
+    terrain = [TerrainType.PLAIN] * 64
+    game_map = GameMap(width=8, height=8, terrain_grid=terrain, spots={})
+
+    p_term = AgentTerminalState(end_cell=10, rem_fuel=2, used_steps=10, rem_steps=10, visited_spots=set())
+    r_term = AgentTerminalState(end_cell=13, rem_fuel=999, used_steps=10, rem_steps=10, visited_spots=set())
+
+    p_moves, r_moves = CrossDayPositioner._plan_end_of_day_rendezvous(game_map, p_term, r_term)
+    # Refuel should navigate towards Patrol to meet
+    assert len(r_moves) > 0 or len(p_moves) > 0
+
+
+def test_cross_day_forward_staging_high_fuel_patrol():
+    terrain = [TerrainType.PLAIN] * 64
+    spots = {
+        25: UdonSpot(spot_id=1, cell_id=25, chain_id=102, max_stock=5, current_stock=5)
+    }
+    game_map = GameMap(width=8, height=8, terrain_grid=terrain, spots=spots)
+
+    # Patrol has 8 fuel and 10 steps remaining at cell 20; target chain 102 at cell 25
+    p_term = AgentTerminalState(end_cell=20, rem_fuel=8, used_steps=10, rem_steps=10, visited_spots=set())
+    target_chains = {102}
+
+    moves = CrossDayPositioner._plan_forward_staging(game_map, p_term, target_chains)
+    assert len(moves) > 0
+    # Last action moves closer or to cell 25
+    assert moves[-1].action_type == AgentActionType.MOVE
+
+
+def test_cross_day_refuel_centroid_staging():
+    terrain = [TerrainType.PLAIN] * 64
+    game_map = GameMap(width=8, height=8, terrain_grid=terrain, spots={})
+
+    # Refuel at cell 0 with 10 steps remaining
+    r_term = AgentTerminalState(end_cell=0, rem_fuel=999, used_steps=10, rem_steps=10, visited_spots=set())
+    # 2 patrols at cell 18 and cell 34
+    p1_term = AgentTerminalState(end_cell=18, rem_fuel=8, used_steps=10, rem_steps=10, visited_spots=set())
+    p2_term = AgentTerminalState(end_cell=34, rem_fuel=8, used_steps=10, rem_steps=10, visited_spots=set())
+
+    moves = CrossDayPositioner._plan_refuel_centroid_staging(game_map, r_term, [p1_term, p2_term])
+    assert len(moves) > 0
+    assert moves[0].action_type == AgentActionType.MOVE
+

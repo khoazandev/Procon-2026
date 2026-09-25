@@ -35,6 +35,9 @@ class GameMap:
         cx, cy = cell_id_to_xy(cell_id, self.width)
         return [xy_to_cell_id(nx, ny, self.width) for nx, ny in get_neighbors(cx, cy, self.width, self.height)]
 
+    def is_passable(self, cell_id: int) -> bool:
+        return self.terrain_grid[cell_id] != TerrainType.POND
+
     def validate_map(self) -> tuple[bool, str]:
         if not (8 <= self.width <= 32 and 8 <= self.height <= 32):
             return False, f"Invalid dimensions {self.width}x{self.height}. Width and height must be in [8, 32]."
