@@ -4,7 +4,8 @@
 **Topic:** Real-Time Tour Optimization in Phase 2 Cooperative Daemon Thread  
 **Target File:** `solver/anytime_local_search.py`  
 **Integration Target:** `solver/two_phase_orchestrator.py` & `client.py`  
-**Test Suite:** `tests/test_anytime_local_search.py`
+**Test Suite:** `tests/test_anytime_local_search.py`  
+**Verified Repository Baseline:** 109 passing tests (Milestone 1, 2, 3.1, 3.2) $\to$ Target: 114 passing tests
 
 ---
 
@@ -14,9 +15,9 @@ In NAPROCK 18th International Programming Contest / KOSEN Procon 2026 HEXUDON, t
 
 Currently, our system features a **Two-Phase Architecture**:
 - **Phase 1 (Safety Lock):** Produces a valid, high-performing Hungarian MCMF VRP + Spatio-Temporal Intercept plan in **$\approx 50 - 70\text{ ms}$**, immediately locking in an accepted turn to guarantee zero risk of Time Limit Exceeded (TLE).
-- **Phase 2 (Current Gap):** From $70\text{ ms}$ until the $2,000\text{ ms}$ deadline, there is an idle time window of **$\approx 1.8 - 1.9\text{ seconds}$** during which the CPU is unused.
+- **Phase 2 (Current Gap):** From $70\text{ ms}$ until the $2,000\text{ ms}$ deadline, there is an idle time window of **$\approx 1.6 - 1.9\text{ seconds}$** during which the CPU is unused.
 
-This design specifies the **Phase 2 Anytime Local Search Engine** (`solver/anytime_local_search.py`), a cooperative anytime optimization engine that continuously refines the Phase 1 base plan during the remaining 1.8 seconds. It iteratively applies **2-Opt Edge Swaps**, **Unvisited Spot Insertions**, and **Cross-Patrol Load Rebalancing** to discover strictly superior tours (higher unique chains and extra Udon bowls) and submits a superior overwrite plan before the deadline.
+This design specifies the **Phase 2 Anytime Local Search Engine** (`solver/anytime_local_search.py`), a cooperative anytime optimization engine that continuously refines the Phase 1 base plan during the remaining time window. It precomputes an all-pairs distance matrix, applies **2-Opt Edge Swaps**, **Unvisited Spot Insertions**, and **Cross-Patrol Load Rebalancing** in memory, and submits strictly at most **ONE single overwrite request** before the deadline if a strictly superior plan is found.
 
 ---
 
@@ -30,138 +31,176 @@ This design specifies the **Phase 2 Anytime Local Search Engine** (`solver/anyti
                   │ Phase 1: Hungarian MCMF VRP + Intercept   │
                   │   - Fast execution: < 70 ms               │
                   │   - Egress: Submit Safety Lock to Server  │
+                  │   - Records RTT_sample, updates RTT_EMA   │
                   └─────────────────────┬─────────────────────┘
                                         │
                                         ▼
                   ┌───────────────────────────────────────────┐
-                  │ Launch Phase 2 Anytime Local Search       │
-                  │   - Spawns background worker thread       │
-                  │   - Bounded by Cooperative WatchdogTimer  │
-                  │   - Budget: min(1.8s, ServerTimeout - RTT)│
+                  │ Compute Canonical Time Budget & Deadline  │
+                  │   - TimeBudgetSec = 2.0 - (RTT + Buffer)  │
+                  │   - Precompute All-Pairs Distance Matrix  │
+                  │   - Deepcopy state for thread isolation   │
                   └─────────────────────┬─────────────────────┘
                                         │
-                    ┌───────────────────┴───────────────────┐
-                    ▼                                       ▼
-    ┌───────────────────────────────┐       ┌───────────────────────────────┐
-    │     WatchdogTimer (Main)      │       │     Anytime Worker Loop       │
-    │  - Counts down to deadline    │       │  1. Spot Insertion Heuristic  │
-    │  - Fires stop_event at cutoff │       │  2. 2-Opt Edge Swap           │
-    │                               │       │  3. Cross-Patrol Rebalance    │
-    │                               │       │  4. Monotonic Evaluation Gate │
-    └───────────────┬───────────────┘       └───────────────┬───────────────┘
-                    │                                       │
-                    │               stop_event.set()        │
-                    ├───────────────────────────────────────┤
-                    │                                       │
-                    ▼                                       ▼
+                                        ▼
+                  ┌───────────────────────────────────────────┐
+                  │ Launch Anytime Local Search Loop          │
+                  │   - Inner loop checks: perf_counter() < DL│
+                  │   - Operators: 2-Opt, Insertion, Rebalance│
+                  │   - Memory-only atomic best-so-far update │
+                  └─────────────────────┬─────────────────────┘
+                                        │
+                                        ▼
         ┌───────────────────────────────────────────────────────────────┐
-        │ Egress Decision Gate:                                         │
-        │   - If improved_plan found: SUBMIT OVERWRITE PLAN             │
-        │   - Else: MAINTAIN PHASE 1 BASE PLAN (Zero Risk)              │
+        │ Final Egress Decision Gate (At Cutoff - Strictly <= 1 Overwrite):│
+        │   - If improved_plan found: SUBMIT SINGLE OVERWRITE REQUEST   │
+        │   - Else: MAINTAIN PHASE 1 BASE PLAN (Zero Extra Request)     │
         └───────────────────────────────────────────────────────────────┘
 ```
 
 ---
 
-## 3. Detailed Subsystem Specifications
+## 3. Canonical Time Budgeting, RTT & Server Rate-Limiting Policy
 
-### 3.1. Anytime Local Search Engine (`solver/anytime_local_search.py`)
+### 3.1. Single Canonical Time Budget Formula
+To eliminate any ambiguity across modules, the Phase 2 time budget is calculated via a single canonical formula:
+$$\text{TimeBudgetSec} = \max\left(0.0, \text{server\_timeout\_sec} - \frac{\text{RTT}_{\text{EMA}} + \text{SafetyBufferMs}}{1000.0}\right)$$
 
-The class `AnytimeLocalSearchOptimizer` encapsulates the anytime local search loop.
+Where:
+- `server_timeout_sec`: Configurable, defaults to $2.0\text{ s}$ ($2000.0\text{ ms}$).
+- `SafetyBufferMs`: Safety margin for socket transmission and OS scheduling, fixed at $300.0\text{ ms}$.
+- `initial_rtt_prior_ms`: Day 1 conservative cold-start prior, fixed at $100.0\text{ ms}$ (defined in `core/time_budget.py`).
+- **Day 1 Canonical Budget:**
+  $$\text{TimeBudgetSec} = 2.0 - \frac{100.0 + 300.0}{1000.0} = 1.60\text{ seconds}$$
+
+### 3.2. Dynamic RTT EMA Updating & Underestimation Prevention
+1. **Measurement:** When the server returns HTTP 200 for Phase 1 submission at timestamp $t_{resp}$, sample RTT is:
+   $$\text{RTT}_{\text{sample}} = (t_{resp} - t_{send}) \times 1000.0\text{ ms}$$
+2. **Exponential Smoothing:** Updated with smoothing factor $\alpha = 0.3$:
+   $$\text{RTT}_{\text{EMA}} \leftarrow 0.7 \cdot \text{RTT}_{\text{EMA}} + 0.3 \cdot \text{RTT}_{\text{sample}}$$
+3. **Conservative Clamping:**
+   $$\text{RTT}_{\text{EMA}} \ge 50.0\text{ ms}$$
+   If network latency spikes, $\text{TimeBudgetSec}$ automatically shrinks, guaranteeing the overwrite is never dispatched late.
+
+### 3.3. Strict Server Rate-Limiting & Anti-Flood Protocol
+- **Strictly At Most 2 Server Submissions Per Day:**
+  - **Submission 1 (Safety Lock):** Dispatched immediately after Phase 1 finishes ($t \approx 0.05\text{s}$).
+  - **Submission 2 (Optional Overwrite):** Dispatched **exactly once** at the end of the Phase 2 search window ($t \approx \text{deadline} - \text{SafetyBuffer}$).
+- **Zero In-Loop Submissions:** The anytime worker loop operates **purely in-memory**. It updates an internal `best_so_far` plan without firing any network requests. Only when the search terminates does the client send at most one final overwrite.
+
+---
+
+## 4. GIL Immunity, Thread Isolation & Precomputed Distance Matrix
+
+### 4.1. GIL-Immune Cooperative Search Loop
+To eliminate Python GIL contention and guarantee instantaneous responsiveness:
+1. **Direct Timestamp Guard:** The inner search loop checks `time.perf_counter() >= deadline` directly on **every single iteration**. It does not rely on cross-thread timer interrupts to break the loop.
+2. **Explicit Thread Yielding:** Every 100 iterations, the worker invokes `time.sleep(0)` to voluntarily yield the GIL, ensuring the main thread and I/O handlers are never starved.
+3. **Sub-millisecond Exit:** Because each iteration executes $O(1)$ table lookups (see 4.2), an iteration takes $< 0.01\text{ ms}$, ensuring the loop breaks within $\le 0.1\text{ ms}$ of reaching the deadline.
+
+### 4.2. Precomputed All-Pairs Distance & Path Matrix ($O(1)$ Evaluation)
+Calling `find_shortest_path_a_star` repeatedly during 2,000 iterations would cost tens of thousands of A* calls. Instead, the engine precomputes all pairwise shortest paths once before launching the loop:
+- **Location Set:** All Patrol starting cells $\cup$ all Udon spot cells ($K \le 8 + 25 = 33$ nodes).
+- **Matrix Dimensions:** $33 \times 33 = 1089$ entries.
+- **Precomputation Cost:** $\le 8\text{ ms}$ on $32\times 32$ maps.
+- **Data Stored per Entry $(u, v)$:**
+  ```python
+  @dataclass(frozen=True)
+  class PathEntry:
+      steps: int
+      fuel: int
+      path: List[int]
+  ```
+- **Lookup Complexity:** During 2-Opt and spot insertion, calculating path steps and fuel costs is an instant $O(1)$ dictionary lookup.
+
+### 4.3. Deep Copy & Thread Isolation
+- The worker thread operates on an isolated deep-copy of the game state:
+  `worker_patrols = copy.deepcopy(patrols)`
+  `worker_plans = copy.deepcopy(base_plans)`
+- The shared container `improved_plan_holder = [None]` is updated under a `threading.Lock()`.
+- The main thread only reads the published plan when the worker finishes, preventing torn reads.
+
+---
+
+## 5. Detailed Subsystem Specifications
+
+### 5.1. Anytime Local Search Engine (`solver/anytime_local_search.py`)
 
 ```python
 class AnytimeLocalSearchOptimizer:
-    def __init__(self, game_map: GameMap, all_collected_chains: Set[int]):
+    def __init__(
+        self,
+        game_map: GameMap,
+        all_collected_chains: Set[int],
+        dist_matrix: Dict[Tuple[int, int], PathEntry],
+    ):
         self.game_map = game_map
         self.all_collected_chains = all_collected_chains
+        self.dist_matrix = dist_matrix
 
     def optimize(
         self,
         patrols: List[AgentState],
         base_plans: Dict[int, List[AgentAction]],
         max_steps: int,
+        deadline: float,
         stop_event: threading.Event,
-        max_iterations: int = 2000,
     ) -> Optional[Dict[int, List[AgentAction]]]:
         ...
 ```
 
-#### Core Data Structure: Patrol Tour Model
-Rather than mutating raw `AgentAction` arrays directly, the optimizer abstracts each patrol's route into a sequence of visited spots:
-- `Tour = [spot_id_1, spot_id_2, ..., spot_id_k]`
-- Route reconstruction: A helper converts `Tour` back into deterministic shortest-path `List[AgentAction]` using `find_shortest_path_a_star`, respecting origin-cell terrain costs and patrol fuel limits (12).
+### 5.2. Tour Representation
+Each patrol's itinerary is represented as:
+$$\text{Tour} = [S_0, S_1, ..., S_m]$$
+Where $S_0$ is the patrol's starting cell, and $S_1, ..., S_m$ are visited Udon spot cells.
+Total steps: $\sum_{k=0}^{m-1} \text{dist\_matrix}[S_k, S_{k+1}].steps$  
+Total fuel: $\sum_{k=0}^{m-1} \text{dist\_matrix}[S_k, S_{k+1}].fuel$
 
-### 3.2. Three Local Search Neighborhood Operators
+### 5.3. Three Local Search Operators
 
 #### Operator 1: Unvisited Spot Insertion (`try_insert_spot`)
-- **Objective:** Harvest additional Udon bowls and capture unvisited franchise chains without adding extra days.
-- **Mechanism:**
-  1. Identify candidate spots with `current_stock > 0` not yet in the team's current daily plan.
-  2. Prioritize candidate spots by:
-     - Priority 1: Uncollected all-time franchise chains (`chain_id not in all_collected_chains`).
-     - Priority 2: Uncollected daily chains (`chain_id not in daily_chains`).
-     - Priority 3: Spots with highest remaining stock.
-  3. For each patrol $P$ and each insertion position $i$ in its tour:
-     - Check feasibility: Path step cost $\le$ remaining steps, fuel cost $\le$ available fuel.
-     - If feasible, calculate delta score. Accept insertion if delta score is positive.
+- Candidates: Spots with `current_stock > 0` not yet in the team's tours.
+- Priority:
+  1. $is\_all\_time\_new$ ($+10,000$)
+  2. $is\_daily\_new$ ($+3,000$)
+  3. $stock$ ($+50$)
+- Test insertion into Patrol $P$'s tour at position $k$:
+  - Extra steps: $\text{dist}(S_{k-1}, S_{new}) + \text{dist}(S_{new}, S_k) - \text{dist}(S_{k-1}, S_k)$
+  - Extra fuel: $\text{fuel}(S_{k-1}, S_{new}) + \text{fuel}(S_{new}, S_k) - \text{fuel}(S_{k-1}, S_k)$
+  - Accept if new total steps $\le max\_steps$ and new total fuel $\le 12$.
 
 #### Operator 2: 2-Opt Edge Swap (`try_two_opt_swap`)
-- **Objective:** Eliminate path crossings and detours within a single patrol's tour, freeing up steps and fuel.
-- **Mechanism:**
-  1. For a patrol tour with $\ge 3$ spots $[S_0, S_1, ..., S_n]$:
-  2. Select indices $i < j$. Reverse the sub-tour between $i$ and $j$:
-     $$[S_0, ..., S_i, S_j, S_{j-1}, ..., S_{i+1}, S_{j+1}, ..., S_n]$$
-  3. Recompute path steps. If the reversed sub-tour reduces total step cost while remaining fuel-valid, accept the 2-Opt swap immediately.
-  4. The saved steps immediately increase remaining budget, enabling Operator 1 to insert additional spots.
+- For a tour with $\ge 3$ spots $[S_0, S_1, ..., S_m]$:
+- Choose $1 \le i < j \le m$.
+- Reverse sub-tour between $i$ and $j$.
+- Calculate new steps via $O(1)$ matrix lookup.
+- If new steps $<$ current steps and fuel $\le 12$, accept immediately.
 
 #### Operator 3: Cross-Patrol Load Rebalancing (`try_cross_patrol_rebalance`)
-- **Objective:** Transfer spots from fuel-exhausted/step-constrained patrols to underutilized patrols.
-- **Mechanism:**
-  1. Identify an overloaded patrol $P_{busy}$ (remaining steps $< 3$ or fuel $< 2$).
-  2. Identify an underloaded patrol $P_{idle}$ (remaining steps $\ge 6$ and fuel $\ge 4$).
-  3. Attempt to relocate the furthest spot from $P_{busy}$ into $P_{idle}$'s tour.
-  4. Accept if both tours remain strictly valid and total team score does not decrease.
-
----
-
-## 4. Evaluation Function & Monotonicity Invariants
-
-### 4.1. Lexicographical Score Tuple
-In strict alignment with NAPROCK / KOSEN Procon official rules:
-$$\text{Score}(Plan) = (\text{Total Unique Chains}, \text{Daily Chains Sum}, \text{Total Udons}, -\text{Total Steps Used})$$
-
-### 4.2. Acceptance Criterion
-A candidate plan $Plan_{cand}$ is accepted if and only if:
-$$\text{Score}(Plan_{cand}) > \text{Score}(Plan_{current})$$
-
-This guarantees **strict monotonic improvement**: Phase 2 can NEVER regress below the quality of the Phase 1 base plan.
-
----
-
-## 5. Thread Safety, Cooperative Watchdog & Latency Bounds
-
-1. **Watchdog Cutoff:**
-   `TwoPhaseOrchestrator` schedules `WatchdogTimer(deadline, stop_event)`.
-   - Budget calculation:
-     $$\text{TimeBudget} = \text{server\_timeout\_sec} - \frac{\text{RTT}_{EMA} + \text{SafetyBuffer}}{1000}$$
-     For standard $2.0\text{s}$ timeout with $100\text{ms}$ RTT and $300\text{ms}$ buffer, $\text{TimeBudget} \approx 1.60\text{s}$.
-2. **Cooperative Interruption:**
-   The search loop checks `stop_event.is_set()` on every iteration ($\approx 0.5\text{ ms}$ interval).
-   When `stop_event` is set, the loop terminates cleanly within $< 1.0\text{ ms}$ and returns the best plan found so far.
-3. **Daemon Worker:**
-   The background thread is set to `daemon=True`, preventing thread leakage or hanging process shutdowns.
+- Transfer a spot $S_{target}$ from overloaded patrol $P_A$ to underloaded patrol $P_B$.
+- Constraints:
+  1. $P_B$ has capacity: $P_B.\text{steps} + \text{insert\_cost}(P_B, S_{target}) \le max\_steps$.
+  2. $P_B$ fuel: $P_B.\text{fuel} + \text{insert\_fuel}(P_B, S_{target}) \le 12$.
+  3. Net team score $(\text{Chains}, \text{DailySum}, \text{Udons}, -\text{TotalSteps})$ strictly increases.
 
 ---
 
 ## 6. Verification & Testing Strategy
 
 ### 6.1. Unit Tests (`tests/test_anytime_local_search.py`)
-1. `test_spot_insertion_captures_unvisited_chain`: Verifies Operator 1 inserts an unvisited spot and increases chain count.
-2. `test_two_opt_swap_reduces_step_cost`: Verifies Operator 2 untangles a zigzag route and saves steps.
-3. `test_cross_patrol_rebalance`: Verifies Operator 3 transfers a spot between patrols.
-4. `test_strict_monotonicity`: Verifies the optimizer rejects candidate mutations that decrease score.
-5. `test_watchdog_cooperative_cutoff`: Verifies the search loop terminates cleanly within $\le 5\text{ ms}$ of `stop_event.set()`.
+1. `test_distance_matrix_precomputation`: Verifies $O(1)$ lookup table accuracy matches A*.
+2. `test_spot_insertion_captures_unvisited_chain`: Verifies Operator 1 inserts an unvisited spot into route.
+3. `test_two_opt_swap_untangles_zigzag`: Verifies Operator 2 reduces step cost on crossing routes.
+4. `test_cross_patrol_rebalance_validity`: Verifies Operator 3 transfers spot without violating fuel limits.
+5. `test_strict_monotonicity`: Verifies candidate mutations decreasing score are rejected.
+6. `test_watchdog_cooperative_cutoff_real_latency`: Measures empirical exit latency from deadline trigger ($\le 5\text{ ms}$).
 
-### 6.2. Tournament Integration & Regression Verification
-1. Full test suite verification: Run `python -m pytest` ensuring all 109 existing tests pass without regressions.
-2. 100-Seed Monte Carlo Tournament: Run `python tools/benchmark_100_seeds.py` to confirm win rate $\ge 98\%$ and verify higher average Udon harvesting.
+### 6.2. Test Suite Lineage & Regression Verification
+- **Verified Test Count History:**
+  - Initial baseline: 78 tests.
+  - Fail-safe time-budgeting: +15 tests (93 tests).
+  - Cross-day positioning: +10 tests (103 tests).
+  - Team-aware MCMF: +2 tests (105 tests).
+  - Dynamic mid-day intercept: +4 tests (109 tests).
+  - **Phase 2 Anytime Local Search: +6 tests $\to$ Target: 115 tests passing 100%.**
+- **100-Seed Benchmark Verification:** Run `python tools/benchmark_100_seeds.py` to confirm $\ge 98\%$ win rate and verify higher average Udon harvesting.
