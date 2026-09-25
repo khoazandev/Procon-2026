@@ -1,7 +1,8 @@
 from dataclasses import dataclass, field
 from collections import deque
 from core.terrain import TerrainType, RoadState, TerrainCost, get_terrain_cost
-from core.coordinates import get_neighbors, cell_id_to_xy, xy_to_cell_id
+from core.coordinates import get_neighbors, cell_id_to_xy, xy_to_cell_id, hex_distance
+get_distance_cube = hex_distance
 
 @dataclass
 class UdonSpot:
