@@ -1,0 +1,154 @@
+import pytest
+from core.terrain import TerrainType
+from core.map import GameMap, UdonSpot
+from core.agent import AgentType, AgentState, AgentAction, AgentActionType
+from core.simulator import SimulationEngine
+from solver.dynamic_intercept_planner import (
+    plan_dynamic_intercepts,
+    extract_patrol_trajectories,
+    PatrolWaypoint,
+)
+
+
+def test_extract_patrol_trajectories():
+    w, h = 8, 8
+    grid = [TerrainType.PLAIN] * (w * h)
+    game_map = GameMap(width=w, height=h, terrain_grid=grid)
+
+    patrol = AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12)
+    # Move cell 0 -> 1 -> 2 (each move on Plain takes 2 steps and 1 fuel)
+    actions = [
+        AgentAction(AgentActionType.MOVE, target_cell_id=1),
+        AgentAction(AgentActionType.MOVE, target_cell_id=2),
+    ]
+
+    trajs = extract_patrol_trajectories(game_map, {1: patrol}, {1: actions}, max_steps=10)
+    assert 1 in trajs
+    waypoints = trajs[1]
+    assert len(waypoints) == 3
+    # Waypoint 0: cell 0 at step 0, fuel 12
+    assert waypoints[0] == PatrolWaypoint(cell_id=0, step=0, rem_fuel=12)
+    # Waypoint 1: cell 1 at step 2, fuel 11
+    assert waypoints[1] == PatrolWaypoint(cell_id=1, step=2, rem_fuel=11)
+    # Waypoint 2: cell 2 at step 4, fuel 10
+    assert waypoints[2] == PatrolWaypoint(cell_id=2, step=4, rem_fuel=10)
+
+
+def test_refuel_car_intercepts_moving_patrol_mid_route():
+    """
+    Patrol starts at cell 0 and moves East: 0 -> 1 -> 2 -> 3 -> 4.
+    Refuel car starts at cell 8 (just South of cell 0).
+    Instead of chasing cell 0, Refuel car moves directly to intercept Patrol at cell 2 or 3!
+    """
+    w, h = 8, 8
+    grid = [TerrainType.PLAIN] * (w * h)
+    game_map = GameMap(width=w, height=h, terrain_grid=grid)
+
+    patrol = AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12)
+    refuel = AgentState(agent_id=0, agent_type=AgentType.REFUEL, cell_id=8, fuel=999, max_fuel=999)
+
+    # Patrol moves: 0 -> 1 -> 2 -> 3 (step costs: 2, 4, 6)
+    patrol_actions = [
+        AgentAction(AgentActionType.MOVE, target_cell_id=1),
+        AgentAction(AgentActionType.MOVE, target_cell_id=2),
+        AgentAction(AgentActionType.MOVE, target_cell_id=3),
+    ]
+    patrol_plans = {1: patrol_actions}
+
+    refuel_plans = plan_dynamic_intercepts(
+        game_map=game_map,
+        refuels=[refuel],
+        patrols=[patrol],
+        patrol_plans=patrol_plans,
+        max_steps=10,
+    )
+
+    assert 0 in refuel_plans
+    r_actions = refuel_plans[0]
+    assert len(r_actions) > 0
+
+    # Simulate both agents to verify co-location occurs
+    engine = SimulationEngine(
+        game_map=game_map,
+        agents={0: refuel, 1: patrol},
+        match_days=1,
+        steps_per_day=[10],
+    )
+
+    # Patrol has low fuel initially
+    patrol.fuel = 2
+
+    # Execute simulation
+    for step in range(10):
+        # Move refuel if it has an action at this step
+        if step < len(r_actions):
+            engine.execute_agent_action(0, r_actions[step])
+        if step < len(patrol_actions):
+            engine.execute_agent_action(1, patrol_actions[step])
+
+    # Must have refueled patrol car during the day
+    assert patrol.fuel > 2, f"Expected patrol to be refueled, but fuel is {patrol.fuel}"
+
+
+def test_dynamic_intercept_works_on_different_map_scales():
+    """Verifies intercept planner operates safely on 8x8, 16x16, and 32x32 maps."""
+    for size in [8, 16, 32]:
+        grid = [TerrainType.PLAIN] * (size * size)
+        game_map = GameMap(width=size, height=size, terrain_grid=grid)
+
+        p_pos = 0
+        r_pos = size + 2
+        patrol = AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=p_pos, fuel=12, max_fuel=12)
+        refuel = AgentState(agent_id=0, agent_type=AgentType.REFUEL, cell_id=r_pos, fuel=999, max_fuel=999)
+
+        # Plan 4 moves for patrol
+        curr = p_pos
+        acts = []
+        for _ in range(4):
+            nbrs = game_map.get_neighbors(curr)
+            if nbrs:
+                nxt = nbrs[0]
+                acts.append(AgentAction(AgentActionType.MOVE, target_cell_id=nxt))
+                curr = nxt
+
+        refuel_plans = plan_dynamic_intercepts(
+            game_map=game_map,
+            refuels=[refuel],
+            patrols=[patrol],
+            patrol_plans={1: acts},
+            max_steps=20,
+        )
+
+        assert 0 in refuel_plans
+        assert len(refuel_plans[0]) > 0
+
+
+def test_multi_patrol_chained_intercept():
+    """
+    1 Refuel car, 2 Patrol cars.
+    Patrol 1 needs fuel early (fuel=2), Patrol 2 needs fuel later.
+    Refuel car coordinates intercept for the most urgent patrol.
+    """
+    w, h = 12, 12
+    grid = [TerrainType.PLAIN] * (w * h)
+    game_map = GameMap(width=w, height=h, terrain_grid=grid)
+
+    patrol1 = AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=1, fuel=2, max_fuel=12)
+    patrol2 = AgentState(agent_id=2, agent_type=AgentType.PATROL, cell_id=10, fuel=10, max_fuel=12)
+    refuel = AgentState(agent_id=0, agent_type=AgentType.REFUEL, cell_id=13, fuel=999, max_fuel=999)
+
+    patrol_plans = {
+        1: [AgentAction(AgentActionType.MOVE, target_cell_id=2)],
+        2: [AgentAction(AgentActionType.MOVE, target_cell_id=11)],
+    }
+
+    refuel_plans = plan_dynamic_intercepts(
+        game_map=game_map,
+        refuels=[refuel],
+        patrols=[patrol1, patrol2],
+        patrol_plans=patrol_plans,
+        max_steps=15,
+    )
+
+    assert 0 in refuel_plans
+    assert len(refuel_plans[0]) > 0

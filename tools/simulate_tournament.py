@@ -35,6 +35,7 @@ from solver.multi_day_planner import MultiDayChainPartitioner
 from solver.mcmf_vrp_optimizer import solve_mcmf_vrp_daily_plan
 from solver.cross_day_positioner import CrossDayPositioner
 from solver.pathfinding import find_shortest_path_a_star
+from solver.dynamic_intercept_planner import plan_dynamic_intercepts
 
 
 class GrandmasterBot:
@@ -73,27 +74,17 @@ class GrandmasterBot:
             all_collected_chains=engine.all_collected_chains,
         )
 
-        # 3. Refuel escort: Follow lowest-fuel patrol to provide continuous co-location refueling
+        # 3. Dynamic Mid-Day Waypoint Intercept: Meets patrols at future trajectory waypoints
         if refuels:
-            for r in refuels:
-                target_p = min(patrols, key=lambda p: p.fuel) if patrols else None
-                if target_p:
-                    path = find_shortest_path_a_star(game_map, r.cell_id, target_p.cell_id, max_steps=max_steps)
-                    if path and len(path) > 1:
-                        r_acts = []
-                        c_curr = r.cell_id
-                        used = 0
-                        for nxt in path[1:]:
-                            cst = game_map.get_movement_cost(c_curr)
-                            if used + cst.steps <= max_steps:
-                                r_acts.append(AgentAction(AgentActionType.MOVE, target_cell_id=nxt))
-                                used += cst.steps
-                                c_curr = nxt
-                            else:
-                                break
-                        plans[r.agent_id] = r_acts
-                if r.agent_id not in plans or not plans[r.agent_id]:
-                    plans[r.agent_id] = [AgentAction(AgentActionType.WAIT, None)]
+            refuel_plans = plan_dynamic_intercepts(
+                game_map=game_map,
+                refuels=refuels,
+                patrols=patrols,
+                patrol_plans=plans,
+                max_steps=max_steps,
+            )
+            for r_id, acts in refuel_plans.items():
+                plans[r_id] = acts
 
         # 4. Cross-Day Positioner: End-of-day rendezvous, forward staging to tomorrow's centroid, final-day scavenger
         return CrossDayPositioner.extend_daily_plans(
