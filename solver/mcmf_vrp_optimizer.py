@@ -3,7 +3,7 @@ Weapon 3: Minimum Cost Maximum Flow (MCMF) / Global VRP Optimizer.
 Uses Hungarian Algorithm (Kuhn-Munkres O(N^2 M)) for globally optimal
 bipartite assignment, combined with multi-stop chained VRP tour expansion.
 """
-from typing import List, Dict, Tuple, Optional
+from typing import List, Dict, Tuple, Optional, Set
 from core.map import GameMap, UdonSpot
 from core.agent import AgentState, AgentAction, AgentActionType
 from solver.pathfinding import find_shortest_path_a_star
@@ -74,12 +74,16 @@ def solve_mcmf_vrp_daily_plan(
     game_map: GameMap,
     patrols: List[AgentState],
     max_steps: int,
+    all_collected_chains: Optional[Set[int]] = None,
 ) -> Dict[int, List[AgentAction]]:
     """
     Solves the daily multi-agent vehicle routing problem:
-    1. Global Min-Cost Bipartite Matching for initial targets.
-    2. Multi-stop Chained VRP Expansion for remaining steps/fuel.
+    1. Global Min-Cost Bipartite Matching for initial targets with Team & All-Time Chain Prioritization.
+    2. Multi-stop Chained VRP Expansion for remaining steps/fuel with Team-wide synchronization.
     """
+    if all_collected_chains is None:
+        all_collected_chains = set()
+
     agent_plans: Dict[int, List[AgentAction]] = {p.agent_id: [] for p in patrols}
     if not patrols:
         return agent_plans
@@ -127,9 +131,10 @@ def solve_mcmf_vrp_daily_plan(
                 s = available_spots[s_idx]
 
                 if path is not None and p_steps <= max_steps and p_fuel <= p.fuel:
-                    is_new_chain = 1 if s.chain_id not in p.daily_collected_chains else 0
-                    # Cost function: minimize steps, heavily prioritize new chains (-5000) and stock (-50)
-                    cost = (p_steps * 2.0) - (5000.0 * is_new_chain) - (50.0 * s.current_stock)
+                    is_all_time_new = 1 if s.chain_id not in all_collected_chains else 0
+                    is_daily_new = 1 if s.chain_id not in p.daily_collected_chains else 0
+                    # Cost function: Heavily prioritize all-time new chains (-10000), then daily new (-3000), stock (-50)
+                    cost = (p_steps * 2.0) - (10000.0 * is_all_time_new) - (3000.0 * is_daily_new) - (50.0 * s.current_stock)
                     row.append(cost)
                 else:
                     row.append(100000.0)  # High penalty for unreachable / invalid
@@ -140,19 +145,19 @@ def solve_mcmf_vrp_daily_plan(
     # 3. Solve Optimal Assignment
     assignment = min_cost_bipartite_matching(cost_matrix)
 
-    # Track which spots were assigned
+    # Track which spots were assigned & team-wide daily collection
     assigned_spots_indices = set()
     patrol_remaining_steps: Dict[int, int] = {}
     patrol_remaining_fuel: Dict[int, int] = {}
     patrol_current_cell: Dict[int, int] = {}
-    patrol_collected_chains: Dict[int, set] = {}
+    team_daily_collected: Set[int] = set()
 
     for p_idx, p in enumerate(patrols):
         assigned_spot_idx = assignment[p_idx] if p_idx < len(assignment) else -1
         patrol_remaining_steps[p.agent_id] = max_steps
         patrol_remaining_fuel[p.agent_id] = p.fuel
         patrol_current_cell[p.agent_id] = p.cell_id
-        patrol_collected_chains[p.agent_id] = set(p.daily_collected_chains)
+        team_daily_collected.update(p.daily_collected_chains)
 
         if (
             assigned_spot_idx >= 0
@@ -172,14 +177,13 @@ def solve_mcmf_vrp_daily_plan(
                 patrol_remaining_steps[p.agent_id] -= p_steps
                 patrol_remaining_fuel[p.agent_id] -= p_fuel
                 patrol_current_cell[p.agent_id] = spot.cell_id
-                patrol_collected_chains[p.agent_id].add(spot.chain_id)
+                team_daily_collected.add(spot.chain_id)
 
-    # 4. Multi-Stop Chained VRP Expansion (Greedy Sequential Harvesting)
+    # 4. Multi-Stop Chained VRP Expansion (Greedy Sequential Harvesting with Team-Wide Awareness)
     for p in patrols:
         curr_cell = patrol_current_cell[p.agent_id]
         rem_steps = patrol_remaining_steps[p.agent_id]
         rem_fuel = patrol_remaining_fuel[p.agent_id]
-        collected = patrol_collected_chains[p.agent_id]
 
         while rem_steps > 2 and rem_fuel > 0:
             best_s_idx = None
@@ -196,8 +200,9 @@ def solve_mcmf_vrp_daily_plan(
                     p_steps = sum(game_map.get_movement_cost(c).steps for c in path[:-1])
                     p_fuel = sum(game_map.get_movement_cost(c).fuel for c in path[:-1])
                     if p_steps <= rem_steps and p_fuel <= rem_fuel:
-                        is_new = 1 if s.chain_id not in collected else 0
-                        score = (5000.0 * is_new) + (50.0 * s.current_stock) - (p_steps * 2.0)
+                        is_all_time = 1 if s.chain_id not in all_collected_chains else 0
+                        is_daily = 1 if s.chain_id not in team_daily_collected else 0
+                        score = (10000.0 * is_all_time) + (3000.0 * is_daily) + (50.0 * s.current_stock) - (p_steps * 2.0)
                         if score > best_score:
                             best_score = score
                             best_s_idx = s_idx
@@ -214,7 +219,7 @@ def solve_mcmf_vrp_daily_plan(
                 rem_steps -= best_steps
                 rem_fuel -= best_fuel
                 curr_cell = available_spots[best_s_idx].cell_id
-                collected.add(available_spots[best_s_idx].chain_id)
+                team_daily_collected.add(available_spots[best_s_idx].chain_id)
             else:
                 break
 

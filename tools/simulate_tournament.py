@@ -65,8 +65,13 @@ class GrandmasterBot:
         }
         today_targets = today_targets.union(uncollected)
 
-        # 2. Hungarian MCMF VRP for Patrols
-        plans = solve_mcmf_vrp_daily_plan(game_map, patrols, max_steps)
+        # 2. Hungarian MCMF VRP for Patrols (Team-Aware + All-Time Chain Prioritization)
+        plans = solve_mcmf_vrp_daily_plan(
+            game_map=game_map,
+            patrols=patrols,
+            max_steps=max_steps,
+            all_collected_chains=engine.all_collected_chains,
+        )
 
         # 3. Refuel escort: Follow lowest-fuel patrol to provide continuous co-location refueling
         if refuels:
