@@ -177,6 +177,52 @@ class ProconClient:
 
         return self.format_plan_to_json(plan, elapsed_ms)
 
+    def generate_emergency_fallback_plan(self) -> Tuple[str, Dict[int, List[AgentAction]]]:
+        """
+        Generates a 100% valid stationary WAIT plan for all fleet agents across all remaining steps.
+        Used as a fail-safe base plan if Phase 1 computation raises an exception or fails validation.
+        """
+        if self.engine is None:
+            raise ValueError("Match has not been set up yet.")
+        max_steps = self.engine.steps_per_day[self.engine.current_day - 1]
+        fallback_plan = {
+            aid: [AgentAction(action_type=AgentActionType.WAIT, wait_steps=max_steps)]
+            for aid in self.engine.agents
+        }
+        fallback_json = self.format_plan_to_json(fallback_plan, 0.0)
+        return fallback_json, fallback_plan
+
+    def compute_phase_1(self) -> Tuple[str, Dict[int, List[AgentAction]], Dict[str, Any]]:
+        """
+        Computes Phase 1 plan (< 50ms) using fast MCMF/greedy heuristics.
+        Returns (plan1_json, plan_1, meta1).
+        """
+        if self.engine is None:
+            raise ValueError("Match has not been set up yet.")
+        self.time_budget.start_day()
+        t0 = time.perf_counter()
+        plan_1 = self.orchestrator.run_phase_1(self.engine)
+        p1_latency_ms = (time.perf_counter() - t0) * 1000.0
+
+        max_steps = self.engine.steps_per_day[self.engine.current_day - 1]
+        valid1, _ = PreFlightValidator.validate_actions(
+            self.engine.game_map, self.engine.agents, plan_1, max_steps
+        )
+        if not valid1:
+            _, plan_1 = self.generate_emergency_fallback_plan()
+
+        plan1_json = self.format_plan_to_json(plan_1, p1_latency_ms)
+        all_met, chains_count, udons_count = DailyGoalEvaluator.evaluate(self.engine, plan_1)
+
+        meta = {
+            "phase_1_latency_ms": round(p1_latency_ms, 3),
+            "all_met": all_met,
+            "chains_count": chains_count,
+            "udons_count": udons_count,
+            "day": self.engine.current_day,
+        }
+        return plan1_json, plan_1, meta
+
     def compute_day_two_phase(
         self,
         server_timeout_sec: Optional[float] = None,
