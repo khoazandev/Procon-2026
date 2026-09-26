@@ -223,76 +223,42 @@ class ProconClient:
         }
         return plan1_json, plan_1, meta
 
-    def compute_day_two_phase(
+    def compute_phase_2(
         self,
-        server_timeout_sec: Optional[float] = None,
+        base_plan: Dict[int, List[AgentAction]],
+        time_budget_sec: Optional[float] = None,
         deep_solver: Optional[Any] = None,
-    ) -> Tuple[str, Optional[str], Dict[str, Any]]:
+        min_budget_sec: float = 0.15,
+    ) -> Tuple[Optional[str], Optional[Dict[int, List[AgentAction]]], Dict[str, Any]]:
         """
-        Executes two-phase turn computation:
-        - Starts time budget with half-rtt offset.
-        - Computes phase 1 (< 1ms). Validates with PreFlightValidator.
-        - Evaluates daily goal via DailyGoalEvaluator.
-        - If 100% target chains met, sets early_exit=True, returns (plan1_json, None, meta).
-        - If not 100% and can_run_phase_2(), runs phase 2 with remaining budget. If improved, validates and returns (plan1_json, plan2_json, meta).
+        Computes Phase 2 Anytime Local Search within available remaining time budget.
+        Removed the all_met early exit trap so Phase 2 always runs when budget >= min_budget_sec
+        to maximize Udon harvesting and optimize steps for tie-breakers.
+        Returns (plan2_json, improved_plan, meta2).
         """
         if self.engine is None:
             raise ValueError("Match has not been set up yet.")
 
-        if server_timeout_sec is not None:
-            self.time_budget.server_timeout_sec = float(server_timeout_sec)
-
-        # 1. Start time budget with half-rtt offset
-        self.time_budget.start_day()
-
-        # 2. Compute Phase 1 (< 1-2 ms)
-        t0 = time.perf_counter()
-        plan_1 = self.orchestrator.run_phase_1(self.engine)
-        p1_latency_ms = (time.perf_counter() - t0) * 1000.0
-
-        # Validate with PreFlightValidator
-        max_steps = self.engine.steps_per_day[self.engine.current_day - 1]
-        valid1, _ = PreFlightValidator.validate_actions(
-            self.engine.game_map, self.engine.agents, plan_1, max_steps
-        )
-        if not valid1:
-            plan_1 = {
-                aid: [AgentAction(action_type=AgentActionType.WAIT, wait_steps=max_steps)]
-                for aid in self.engine.agents
-            }
-
-        plan1_json = self.format_plan_to_json(plan_1, p1_latency_ms)
-
-        # 3. Evaluate daily goal via DailyGoalEvaluator
-        all_met, chains_count, udons_count = DailyGoalEvaluator.evaluate(self.engine, plan_1)
-
-        # 4. If 100% target chains met -> early exit
-        if all_met:
-            meta = {
-                "phase_1_latency_ms": round(p1_latency_ms, 3),
-                "early_exit": True,
-                "chains_count": chains_count,
-                "udons_count": udons_count,
-                "phase_2_latency_ms": None,
-                "phase_2_improved": False,
-                "day": self.engine.current_day,
-            }
-            return plan1_json, None, meta
-
-        # 5. If not 100% met and can_run_phase_2(), run phase 2
         plan_2 = None
         p2_latency_ms = None
         phase_2_improved = False
-        final_chains = chains_count
-        final_udons = udons_count
+        _, base_chains, base_udons = DailyGoalEvaluator.evaluate(self.engine, base_plan)
+        final_chains = base_chains
+        final_udons = base_udons
 
-        if self.time_budget.can_run_phase_2(min_budget_sec=0.50):
-            remaining_budget = self.time_budget.get_remaining_budget()
+        budget = (
+            time_budget_sec
+            if time_budget_sec is not None
+            else self.time_budget.get_remaining_budget()
+        )
+
+        if budget >= min_budget_sec:
+            max_steps = self.engine.steps_per_day[self.engine.current_day - 1]
             t_p2_start = time.perf_counter()
             cand_plan_2 = self.orchestrator.run_phase_2(
                 self.engine,
-                time_budget_sec=remaining_budget,
-                base_plan=plan_1,
+                time_budget_sec=budget,
+                base_plan=base_plan,
                 deep_solver=deep_solver,
             )
             p2_latency_ms = (time.perf_counter() - t_p2_start) * 1000.0
@@ -313,15 +279,45 @@ class ProconClient:
         )
 
         meta = {
-            "phase_1_latency_ms": round(p1_latency_ms, 3),
+            "phase_2_latency_ms": round(p2_latency_ms, 3) if p2_latency_ms is not None else None,
+            "phase_2_improved": phase_2_improved,
             "early_exit": False,
             "chains_count": final_chains,
             "udons_count": final_udons,
-            "phase_2_latency_ms": round(p2_latency_ms, 3) if p2_latency_ms is not None else None,
-            "phase_2_improved": phase_2_improved,
             "day": self.engine.current_day,
         }
-        return plan1_json, plan2_json, meta
+        return plan2_json, plan_2, meta
+
+    def compute_day_two_phase(
+        self,
+        server_timeout_sec: Optional[float] = None,
+        deep_solver: Optional[Any] = None,
+    ) -> Tuple[str, Optional[str], Dict[str, Any]]:
+        """
+        Executes two-phase turn computation (backward-compatible wrapper):
+        - Calls compute_phase_1().
+        - Calls compute_phase_2(base_plan).
+        - Returns (plan1_json, plan2_json, combined_meta).
+        """
+        if server_timeout_sec is not None:
+            self.time_budget.server_timeout_sec = float(server_timeout_sec)
+
+        plan1_json, base_plan, meta1 = self.compute_phase_1()
+        plan2_json, improved_plan, meta2 = self.compute_phase_2(
+            base_plan=base_plan,
+            deep_solver=deep_solver,
+        )
+
+        combined_meta = {
+            "phase_1_latency_ms": meta1["phase_1_latency_ms"],
+            "early_exit": False,
+            "chains_count": meta2["chains_count"],
+            "udons_count": meta2["udons_count"],
+            "phase_2_latency_ms": meta2["phase_2_latency_ms"],
+            "phase_2_improved": meta2["phase_2_improved"],
+            "day": self.engine.current_day,
+        }
+        return plan1_json, plan2_json, combined_meta
 
 
 if __name__ == "__main__":

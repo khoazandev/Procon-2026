@@ -79,3 +79,41 @@ def test_client_emergency_fallback_plan():
     assert err == "Valid"
 
 
+def test_client_compute_phase_2_without_early_exit():
+    w, h = 10, 10
+    grid = [TerrainType.PLAIN] * (w * h)
+    spots = {10: UdonSpot(spot_id=0, cell_id=10, chain_id=0, max_stock=3, current_stock=3)}
+    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=1, fuel=12, max_fuel=12),
+    }
+    client = ProconClient()
+    client.setup_match(game_map=game_map, agents=agents, match_days=1, steps_per_day=[15])
+
+    plan1_json, base_plan, meta1 = client.compute_phase_1()
+    # Even if meta1["all_met"] is True, compute_phase_2 must not be blocked by an early exit trap
+    plan2_json, improved_plan, meta2 = client.compute_phase_2(base_plan, time_budget_sec=0.20)
+    assert "phase_2_latency_ms" in meta2
+    assert meta2["phase_2_latency_ms"] is not None
+    assert meta2["early_exit"] is False
+
+
+def test_compute_day_two_phase_wrapper_equivalence():
+    w, h = 10, 10
+    grid = [TerrainType.PLAIN] * (w * h)
+    spots = {10: UdonSpot(spot_id=0, cell_id=10, chain_id=0, max_stock=3, current_stock=3)}
+    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=1, fuel=12, max_fuel=12),
+    }
+    client = ProconClient()
+    client.setup_match(game_map=game_map, agents=agents, match_days=1, steps_per_day=[15])
+
+    p1, p2, meta = client.compute_day_two_phase(server_timeout_sec=2.0)
+    assert p1 is not None
+    assert isinstance(meta, dict)
+    assert "phase_1_latency_ms" in meta
+    assert "phase_2_improved" in meta
+
+
+
