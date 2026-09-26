@@ -2,7 +2,7 @@
 
 **Document ID:** `SPEC-2026-09-26-PKG-A`  
 **Author:** 30-Year Competitive Programming Grandmaster & Antigravity Pair  
-**Status:** Validated & Ready for Review (Revision 2 - Incorporating Cross-Agent Refueling & Exact BFS Lineage)  
+**Status:** Validated & Ready for Review (Revision 3 - Exact Test Lineage & Deterministic Target 136)  
 **Date:** 2026-09-26  
 **Target Subsystem:** `mock_server`, `solver/pathfinding.py`, `solver/fleet_role_allocator.py`, `mock_server/bots`  
 
@@ -156,8 +156,8 @@ def find_shortest_path_a_star(
 
 ### 3.3 Subsystem 3: Hex-Topological Fleet Role Allocation (`solver/fleet_role_allocator.py`)
 
-#### Algorithmic Resolution (Per-Agent BFS for True 1-Median Centrality):
-To mathematically evaluate the global 1-median centrality across all individual Udon spots without Euclidean distortion:
+#### Algorithmic Procedure (Per-Agent BFS for Exact 1-Median Centrality):
+To mathematically evaluate global 1-median centrality across all individual Udon spots without Euclidean distortion:
 1. **Per-Agent Topological BFS:**
    - For each agent starting cell $S_i$ ($i \in \{1, \dots, M\}$ where $M \le 8$):
      - Execute a Single-Source BFS on passable cells (ignoring `POND`) rooted at $S_i$.
@@ -202,33 +202,67 @@ Update `GreedyCollectorBot`, `RandomWalkBot`, `AStarHeuristicBot`, `SaboteurBot`
 
 ## 4. Verification & Testing Strategy
 
-### 4.0 Test Suite Lineage Ledger
-To guarantee full traceability and eliminate baseline discrepancies across development milestones:
+### 4.0 Verified Test Suite Lineage Ledger
+To guarantee full historical traceability and eliminate baseline discrepancies across all development documents:
 
-| Milestone | Scope / Target Subsystem | Cumulative Test Count | Added Test Modules & Focus |
+```
+  M0 (Baseline Engine): 78
+      │
+      ├── +15 (Fail-Safe & Time Budgeting) ──────────────► 93
+      │
+      ├── +10 (Cross-Day Positioning) ──────────────────► 103
+      │
+      ├── +2 (Team-Aware Hungarian MCMF) ──────────────► 105
+      │
+      ├── +4 (Dynamic Spatio-Temporal Intercept) ───────► 109
+      │
+      ├── +6 (Phase 2 Anytime Local Search Engine) ─────► 115
+      │
+      ├── +1 (Orchestrator Integration Test) ────────────► 116
+      │
+      └── +11 (Live Client Sequential Egress Hardening) ─► 127
+            ├── test_client.py: +4 tests
+            ├── test_http_client.py: +4 tests
+            ├── test_audit_enhancements.py: +2 tests
+            └── test_weapons.py: +1 test
+```
+
+| Milestone | Scope / Target Subsystem | Cumulative Test Count | Added Test Modules & Detailed Invariants |
 |---|---|---|---|
-| **M1** | Core Engine, Map & Baseline Solvers | **78** | `test_agent`, `test_coordinates`, `test_map`, `test_simulator`, `test_traffic`, `test_solver` |
-| **M2** | Multi-Team Engine & Time Budgeting | **109** (+31) | `test_arena_bots`, `test_arena_engine`, `test_two_phase_fail_safe`, `test_multi_team` |
-| **M3** | Arena Studio & Replay Serialization | **116** (+7) | `test_arena_api`, `test_replay_manager`, `test_visualizer_api` |
-| **M4** | Two-Step Sequential Egress | **121** (+5) | `test_http_client` (5 tests: Safety Lock, retry budget, rate limit, sequence, rescue) |
-| **M5** | Phase 2 Anytime Local Search | **127** (+6) | `test_anytime_local_search` (6 tests: matrix precalc, tour eval, reconstruct, 2-opt, insertion, full cycle) |
-| **Package A** | **Foundational Correctness & Exact Simulation** | **135+** (+8~10) | `test_2d_constrained_astar` (3), `test_strict_engine_simulation` (3), `test_fleet_role_allocator_topo` (2) |
+| **M0** | Core Engine, Map & Baseline Solvers | **78** | Core domain unit tests (`test_agent`, `test_coordinates`, `test_map`, `test_simulator`, `test_traffic`, `test_solver`, `test_arena_bots`, `test_arena_engine`, etc.) |
+| **M1** | Fail-Safe & Time Budgeting | **93** (+15) | Added 15 tests in `test_two_phase_fail_safe.py` (TimeBudgetManager, MatchStateCache, basic PreFlightValidator) |
+| **M2** | Cross-Day Positioning | **103** (+10) | Added 10 tests in `test_cross_day_positioner.py` (Multi-day chain partitioner, staging, rendezvous) |
+| **M3** | Team-Aware MCMF | **105** (+2) | Added 2 tests in `test_mcmf_vrp_team_aware.py` (All-time uncollected chain prioritization, deduplication) |
+| **M4** | Spatio-Temporal Intercept | **109** (+4) | Added 4 tests in `test_dynamic_intercept.py` (Patrol trajectory extraction, mid-route waypoint intercept) |
+| **M5** | Phase 2 Anytime Local Search | **115** (+6) | Created `test_anytime_local_search.py` (6 tests: matrix precalc, tour eval, reconstruct, 2-opt, insertion, full cycle) |
+| **M6** | Orchestrator Integration | **116** (+1) | Added `test_two_phase_orchestrator_runs_anytime_local_search` in `test_two_phase_fail_safe.py` |
+| **M7** | Live Client Sequential Egress | **127** (+11) | Hardened live HTTP egress: +4 in `test_client.py`, +4 in `test_http_client.py`, +2 in `test_audit_enhancements.py`, +1 in `test_weapons.py` |
+| **Package A** | **Foundational Correctness & Exact Simulation** | **136** (+9) | Exact deterministic target: 3 in `test_2d_constrained_astar`, 4 in `test_strict_engine_simulation`, 2 in `test_fleet_role_allocator_topo` |
 
-### Unit Tests to Create:
-1. `tests/test_2d_constrained_astar.py`:
-   - `test_road_vs_plain_fuel_constrained()`: When fuel is 2, path chooses 2 Plain cells (4 steps, 2 fuel) over 2 Road cells (2 steps, 4 fuel).
-   - `test_unsolvable_fuel_returns_none()`: Returns `None` when goal is unreachable within fuel limit.
-   - `test_backward_compatible_1d()`: `max_fuel=None` matches 1D A* results.
-2. `tests/test_strict_engine_simulation.py`:
-   - `test_movement_latency_delay()`: Agent leaving Plain at $t=0$ stays at cell $u$ during $t=0, 1$, and arrives at $t=2$.
-   - `test_strict_disqualification_exceeded_steps()`: Submitting a plan with 32 steps when `max_steps=30` marks the team as disqualified and zeroed out for that day.
-   - `test_traffic_stops_accurate_count()`: Verifies road cells record stops corresponding to actual transit duration.
-   - `test_synchronized_team_validation_preserves_rendezvous()`: Verifies a patrol car needing 18 fuel across 30 steps passes validation because it meets a tanker at step 10.
-3. `tests/test_fleet_role_allocator_topo.py`:
-   - `test_lake_obstacle_avoids_euclidean_trap()`: Agent visually close across a lake is not chosen over an agent with unobstructed path.
-   - `test_exact_1_median_centrality()`: Verifies role allocation matches sum of topological BFS distances.
-4. **Full Regression Suite:**
-   - Execute `python -m pytest` across all existing 127 tests to verify 0 regressions.
+---
+
+### 4.1 Unit Tests to Create (Exactly 9 Tests):
+
+#### 1. `tests/test_2d_constrained_astar.py` (3 tests):
+1. `test_road_vs_plain_fuel_constrained`: On a dual-route map, with fuel limit = 2, verifies A* selects the 2 Plain cells (4 steps, 2 fuel) over 2 Road cells (2 steps, 4 fuel). When fuel limit = 10, verifies A* selects the Road route.
+2. `test_unsolvable_fuel_returns_none`: Returns `None` when the goal is reachable only through a route exceeding `max_fuel`.
+3. `test_backward_compatible_1d`: When `max_fuel=None`, returns identical optimal-step path as 1D A*.
+
+#### 2. `tests/test_strict_engine_simulation.py` (4 tests):
+4. `test_movement_latency_delay`: An agent leaving Plain at $t=0$ remains registered at origin cell during $t=0$ and $t=1$, and completes arrival at destination at $t=2$.
+5. `test_strict_disqualification_exceeded_steps`: Submitting a plan with cumulative steps $= 32 > 30$ results in `DISQUALIFIED_DAY`, replaces all actions with stationary `WAIT`, and yields 0 points.
+6. `test_traffic_stops_accurate_count`: Verifies that road cells record traffic stops corresponding strictly to the duration spent on the cell.
+7. `test_synchronized_team_validation_preserves_rendezvous`: Verifies that a patrol car executing an 18-fuel trajectory across 30 steps passes validation because it shares a cell with a tanker at step 10.
+
+#### 3. `tests/test_fleet_role_allocator_topo.py` (2 tests):
+8. `test_lake_obstacle_avoids_euclidean_trap`: On a map with a large lake `POND` bisecting the terrain, verifies that an agent with unobstructed path is selected as tanker over an agent visually closer in Euclidean metric but blocked by the lake.
+9. `test_exact_1_median_centrality`: Verifies that role allocation accurately sorts agents by $\sum_{k} \text{dist}_{\text{topo}}(S_i, k)$ via Single-Source BFS from each agent.
+
+---
+
+### 4.2 Full Regression Suite:
+- Execute `python -m pytest` across all existing 127 tests to verify 0 regressions.
+- Final passing count after Package A implementation: **136 passed**.
 
 ---
 
