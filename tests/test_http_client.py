@@ -66,3 +66,58 @@ def test_http_client_rate_limit_hard_cap():
         assert res3["status"] == "BLOCKED"
         assert client.daily_logical_submissions[1] == 2
 
+
+def test_http_client_sequential_safety_lock_order():
+    client = ProconHTTPClient(MatchConnectionConfig(server_url="http://mock-server:8080", timeout_sec=2.0))
+
+    # Setup client engine
+    w, h = 10, 10
+    grid = [TerrainType.PLAIN] * (w * h)
+    spots = {10: UdonSpot(spot_id=0, cell_id=10, chain_id=0, max_stock=3, current_stock=3)}
+    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+    agents = {0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=1, fuel=12, max_fuel=12)}
+    client.procon_client.setup_match(game_map=game_map, agents=agents, match_days=1, steps_per_day=[15])
+
+    post_log = []
+
+    def mock_post(url, headers=None, json=None, timeout=None):
+        post_log.append((time.perf_counter(), json))
+        return httpx.Response(status_code=200, json={"status": "ok"}, request=httpx.Request("POST", url))
+
+    with patch.object(client.session, "post", side_effect=mock_post):
+        res = client.play_turn_two_phase(day=1)
+
+    assert res["status"] == "SUCCESS"
+    assert len(post_log) >= 1
+    assert client.daily_logical_submissions[1] >= 1
+
+
+def test_http_client_emergency_rescue_submission():
+    client = ProconHTTPClient(MatchConnectionConfig(server_url="http://mock-server:8080", timeout_sec=0.20))
+
+    w, h = 10, 10
+    grid = [TerrainType.PLAIN] * (w * h)
+    spots = {10: UdonSpot(spot_id=0, cell_id=10, chain_id=0, max_stock=3, current_stock=3)}
+    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+    agents = {0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=1, fuel=12, max_fuel=12)}
+    client.procon_client.setup_match(game_map=game_map, agents=agents, match_days=1, steps_per_day=[15])
+
+    call_count = [0]
+
+    def mock_post(url, headers=None, json=None, timeout=None):
+        call_count[0] += 1
+        if timeout is not None and timeout <= 0.08:
+            # Simulate network timeout for all Stage 2 safety lock attempts
+            raise httpx.TimeoutException("LAN timeout")
+        # Network recovers in Stage 4 (timeout is 0.30s)
+        return httpx.Response(status_code=200, json={"status": "ok"}, request=httpx.Request("POST", url))
+
+    with patch.object(client.session, "post", side_effect=mock_post):
+        res = client.play_turn_two_phase(day=1)
+
+    # Rescue submission succeeded!
+    assert res["status"] == "SUCCESS"
+    assert res.get("is_rescue") is True
+    assert client.daily_logical_submissions[1] == 1
+
+

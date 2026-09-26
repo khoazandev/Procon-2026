@@ -183,7 +183,7 @@ class ProconClient:
         Used as a fail-safe base plan if Phase 1 computation raises an exception or fails validation.
         """
         if self.engine is None:
-            raise ValueError("Match has not been set up yet.")
+            return json.dumps({"day": 1, "actions": {}, "computation_time_ms": 0.0}), {}
         max_steps = self.engine.steps_per_day[self.engine.current_day - 1]
         fallback_plan = {
             aid: [AgentAction(action_type=AgentActionType.WAIT, wait_steps=max_steps)]
