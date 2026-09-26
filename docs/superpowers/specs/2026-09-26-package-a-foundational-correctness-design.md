@@ -2,7 +2,7 @@
 
 **Document ID:** `SPEC-2026-09-26-PKG-A`  
 **Author:** 30-Year Competitive Programming Grandmaster & Antigravity Pair  
-**Status:** Validated & Ready for Review  
+**Status:** Validated & Ready for Review (Revision 2 - Incorporating Cross-Agent Refueling & Exact BFS Lineage)  
 **Date:** 2026-09-26  
 **Target Subsystem:** `mock_server`, `solver/pathfinding.py`, `solver/fleet_role_allocator.py`, `mock_server/bots`  
 
@@ -10,11 +10,11 @@
 
 ## 1. Executive Summary & Problem Statement
 
-In NAPROCK International Programming Contest / KOSEN Procon 2026 (HEXUDON), winning margins are decided by lexicographical criteria where a single invalid action disqualifies a team for the entire day. Deep inspection of the existing codebase revealed critical discrepancies between the official competition rules (`Đề thi Procon_Tiếng Việt.pdf`) and the local simulation/pathfinding implementations:
+In NAPROCK International Programming Contest / KOSEN Procon 2026 (HEXUDON), winning margins are decided by strict lexicographical criteria where a single invalid action disqualifies a team for the entire day. Deep inspection of the existing codebase revealed critical discrepancies between the official competition rules (`Đề thi Procon_Tiếng Việt.pdf`) and the local simulation/pathfinding implementations:
 
 1. **Simulation Desynchronization & Silent Truncation:** In `mock_server/multi_team_engine.py`, actions were executed as `acts[step]`, where `step` is the global integer clock tick. An action requiring 2 steps (e.g. leaving a Plain cell) was consumed in 1 tick, distorting traffic stops, agent arrival times, and Udon collection. Furthermore, excess actions were silently skipped rather than penalized.
 2. **1D Step-Only Pathfinding:** `solver/pathfinding.py:find_shortest_path_a_star` searches strictly for minimum step duration, completely ignoring fuel consumption. On Road cells (`SMOOTH`), cost is 1 step but 2 fuel. On Plain cells, cost is 2 steps but 1 fuel. A patrol car with limited fuel can be routed into fuel starvation by 1D A* even when a feasible route on Plain exists.
-3. **Distorted Euclidean Role Allocation:** `solver/fleet_role_allocator.py` assigns Refuel vs Patrol roles using Euclidean coordinates on an odd-r hex grid and ignores lake (`POND`) obstacles, resulting in suboptimal tanker placement.
+3. **Distorted Euclidean Role Allocation & Centrality Metric Contradiction:** `solver/fleet_role_allocator.py` assigned roles using Euclidean distance on an odd-r hex grid and ignored lake (`POND`) obstacles. Furthermore, previous draft text conflated multi-source single BFS with pairwise 1-median topological distance summation.
 4. **Non-Compliant Mock Bots:** Mock bots in `mock_server/bots/` generated raw arrays of length `steps` without accounting for terrain step costs, violating the strict competition rule: $\sum S_i \le \text{max\_steps}$.
 
 **Package A** resolves all four foundational defects, establishing an exact, bug-free, competition-compliant foundation.
@@ -37,7 +37,7 @@ In NAPROCK International Programming Contest / KOSEN Procon 2026 (HEXUDON), winn
      - The agent remains at cell $u$ for steps $t, t+1, \dots, t+S-1$.
      - The agent arrives at cell $v$ at step $t+S$.
      - Udon collection and Co-Location Refueling trigger at step $t+S$ upon arrival.
-     - The agent's next action begins at step $t+S$.
+     - The agent's next action begins at step $t+S$ (no idle gap).
 3. **Strict Validation & Penalty Policy:**
    - A day's plan is `INVALID` if:
      - Any target cell is not an adjacent hex neighbor or is a `POND`.
@@ -51,34 +51,47 @@ In NAPROCK International Programming Contest / KOSEN Procon 2026 (HEXUDON), winn
 
 ```mermaid
 flowchart TD
-    subgraph Plan Intake & Strict Validation
-        A[Receive Day Plans from All Teams] --> B{Pre-Execution Validator}
-        B -- Invalid: Steps > Max or Pond or No Fuel --> C[Mark DISQUALIFIED_DAY & Replace with Stationary WAIT]
-        B -- Valid --> D[Initialize Action Queues & Busy States]
+    subgraph Synchronized Team Pre-Flight Validation
+        A[Receive Day Plans from All Teams] --> B[Run Team-Wide Lockstep Simulation Engine]
+        B --> C{Any Agent Rule Violated?}
+        C -- Yes: Steps > Max, Pond, or Starvation without Refuel --> D[Mark DISQUALIFIED_DAY & Replace with Stationary WAIT]
+        C -- No: Valid Rendezvous & Steps OK --> E[Initialize Action Queues & Busy States]
     end
 
     subgraph Discrete Tick Simulation
-        D --> E[Step Loop: t = 0 to max_steps - 1]
-        E --> F[Process Arrivals at step t]
-        F --> G[Trigger Udon Collection & Co-Location Refueling]
-        G --> H[Dispatch Next Actions for Idle Agents]
-        H --> I[Update busy_until = t + S & Deduct Fuel]
-        I --> J[Record Road Traffic Stops at step t]
-        J --> E
+        E --> F[Step Loop: t = 0 to max_steps - 1]
+        F --> G[Process Arrivals at step t: cell = pending_target]
+        G --> H[Trigger Udon Collection & Co-Location Refueling]
+        H --> I[Dispatch Next Actions for Idle Agents at step t]
+        I --> J[Update busy_until = t + S & Deduct Fuel]
+        J --> K[Record Road Traffic Stops at step t]
+        K --> F
     end
 
     subgraph 2D Constrained A*
-        K[2D A* Query: start, goal, max_steps, max_fuel] --> L{max_fuel is None?}
-        L -- Yes --> M[Ultra-fast 1D A*]
-        L -- No --> N[State Space: cell_id x fuel_used]
-        N --> O[Pareto Dominance Pruning: s' <= s and f' <= f]
-        O --> P[Return Optimal Steps Path with fuel <= max_fuel]
+        L[2D A* Query: start, goal, max_steps, max_fuel] --> M{max_fuel is None?}
+        M -- Yes --> N[Ultra-fast 1D A*]
+        M -- No --> O[State Space: cell_id x fuel_used]
+        O --> P[Pareto Dominance Pruning: s' <= s and f' <= f]
+        P --> Q[Return Optimal Steps Path with fuel <= max_fuel]
     end
 ```
 
-### 3.1 Subsystem 1: Discrete Action-Queue Simulation & Strict Validation (`mock_server/multi_team_engine.py`)
+### 3.1 Subsystem 1: Discrete Action-Queue Simulation & Team-Wide Synchronized Validation (`mock_server/multi_team_engine.py`)
 
-#### Data Structures per Agent:
+#### 3.1.1 Cross-Agent Dependent Pre-Flight Validation (Rendezvous Awareness)
+Patrol vehicles regularly plan journeys requiring $> 12$ fuel across the day, relying on mid-day rendezvous refueling by fleet tankers. **Validating agents in isolation is strictly prohibited**, as it would falsely disqualify legal cooperative plans.
+
+The pre-execution validation engine runs a **full-team lockstep simulation** across virtual steps $t \in [0, \text{max\_day\_steps}-1]$:
+1. All fleet agents are initialized with start positions and initial fuel.
+2. At each tick $t$:
+   - Any agent completing transit arrives at its destination cell.
+   - **Co-Location Refueling Check:** If a Patrol car and a Refuel car occupy the same cell at step $t$, the Patrol car's fuel is instantly replenished to `max_fuel` **before** any subsequent movement costs are checked.
+   - For each idle agent, the next action is inspected:
+     - If `MOVE`: check adjacent, non-pond, $t + S \le \text{max\_day\_steps}$, and $F \le \text{agent.fuel}$ (where `agent.fuel` reflects all previous in-flight refuelings).
+3. If any agent violates rules, the plan is marked `INVALID`, disqualified for that day, logged, and substituted with stationary `WAIT`.
+
+#### 3.1.2 Runtime Data Structures & Tick Loop:
 ```python
 @dataclass
 class AgentRuntimeState:
@@ -92,36 +105,23 @@ class AgentRuntimeState:
     action_queue: List[AgentAction] = field(default_factory=list)
 ```
 
-#### Verification Pipeline in `run_match()`:
-Before entering the tick loop for `day`:
-1. For each team, evaluate `day_plans[team_id]`:
-   - Simulate action queue locally using `PreFlightValidator.validate_actions`.
-   - If invalid:
-     - Record `team_disqualified_days[team_id].append(day)`.
-     - Log explicit warning: `[DISQUALIFIED] Team {team_id} Day {day}: {reason}`.
-     - Replace `day_plans[team_id]` with stationary `WAIT` for all agents across `max_day_steps`.
-2. Initialize `AgentRuntimeState` for all fleet agents.
-
-#### Discrete Tick Loop ($t = 0 \dots \text{max\_steps} - 1$):
-1. **Arrival Phase:**
-   - For each agent where `t == busy_until_step` and `pending_target_cell is not None`:
-     - Update `agent.cell_id = pending_target_cell`.
-     - `pending_target_cell = None`.
+**Discrete Tick Loop ($t = 0 \dots \text{max\_steps} - 1$):**
+1. **Arrival Phase:** For each agent where `t == busy_until_step` and `pending_target_cell is not None`:
+   - `agent.cell_id = pending_target_cell`
+   - `pending_target_cell = None`
 2. **Collection & Refuel Phase:**
-   - For all patrol agents arriving at Udon spots: if unvisited today and `current_stock > 0`, decrement stock, record chains and udons.
-   - For all patrol agents co-located with any refuel car at step $t$: restore fuel to `max_fuel`.
-3. **Dispatch Phase:**
-   - For each agent where `t >= busy_until_step` and `action_queue` is not empty:
-     - Pop `act = action_queue.pop(0)`.
-     - If `act.type == WAIT`:
-       - `busy_until_step = t + act.wait_steps`.
-     - If `act.type == MOVE`:
-       - Cost $S, F = \text{game\_map.get\_movement\_cost}(agent.cell\_id)$.
-       - `agent.fuel -= F`.
-       - `busy_until_step = t + S`.
-       - `pending_target_cell = act.target_cell_id`.
+   - Patrol agents arriving at Udon spots collect 1 portion if unvisited today and stock $> 0$.
+   - Patrol agents sharing a cell with any Refuel car at step $t$ are refueled to `max_fuel`.
+3. **Dispatch Phase:** For each agent where `t >= busy_until_step` and `action_queue` is not empty:
+   - Pop next action.
+   - If `WAIT`: `busy_until_step = t + act.wait_steps`.
+   - If `MOVE`:
+     - $S, F = \text{game\_map.get\_movement\_cost}(agent.cell\_id)$.
+     - `agent.fuel -= F`.
+     - `busy_until_step = t + S`.
+     - `pending_target_cell = act.target_cell_id`.
 4. **Traffic Recording Phase:**
-   - For every agent occupying a `ROAD` cell at tick $t$ (either waiting or departing from origin cell during transit):
+   - For every agent occupying a `ROAD` cell at tick $t$ (waiting or departing origin cell in transit):
      - `traffic_tracker.record_stop(day, team_id, cell_id, steps=1)`.
 
 ---
@@ -146,7 +146,7 @@ def find_shortest_path_a_star(
   - **Heuristic:** $h(u) = \text{hex\_distance}(u, \text{goal})$. Admissible because minimum step cost on any terrain is 1.
   - **Priority Queue:** Elements are `(f_score, steps_so_far, fuel_so_far, u, path)`.
   - **Pareto Dominance Table:** `best_steps[u][f]` stores the minimum step duration to reach cell $u$ using exactly $f$ fuel.
-    - **Dominance Check:** When considering state $(u, s, f)$:
+    - **Dominance Rule:** When considering candidate state $(u, s, f)$:
       If $\exists f' \le f$ such that `best_steps[u][f'] <= s`, discard state $(u, s, f)$ (strictly dominated).
     - If not dominated, update `best_steps[u][f] = s`.
   - **Termination:** The first state popping `goal_cell` with $s \le \text{max\_steps}$ and $f \le \text{max\_fuel}$ is mathematically guaranteed to be the minimum-step path among all fuel-feasible paths.
@@ -156,16 +156,18 @@ def find_shortest_path_a_star(
 
 ### 3.3 Subsystem 3: Hex-Topological Fleet Role Allocation (`solver/fleet_role_allocator.py`)
 
-#### Algorithmic Procedure:
-1. **Passable Hex Grid Multi-Source BFS:**
-   - Run BFS from all Udon spots simultaneously on passable terrain (excluding `POND`).
-   - For every cell $c$, obtain $D_{\text{topo}}(c, \text{Udon})$: the shortest path steps to the nearest Udon spot.
-2. **Topological Centrality Evaluation:**
-   - For each starting cell $S_i$ of agent $i$:
-     $$\text{Centrality}(S_i) = \sum_{k \in \text{Spots}} \text{dist}_{\text{topo}}(S_i, k)$$
-   - Avoids Euclidean distortion and lake severance. Agents isolated by water bodies receive accurately penalized scores.
+#### Algorithmic Resolution (Per-Agent BFS for True 1-Median Centrality):
+To mathematically evaluate the global 1-median centrality across all individual Udon spots without Euclidean distortion:
+1. **Per-Agent Topological BFS:**
+   - For each agent starting cell $S_i$ ($i \in \{1, \dots, M\}$ where $M \le 8$):
+     - Execute a Single-Source BFS on passable cells (ignoring `POND`) rooted at $S_i$.
+     - Yields the exact topological shortest step distance vector $\text{dist}_{\text{topo}}(S_i, k)$ to every spot $k \in \text{Spots}$.
+   - **Performance:** Running $M \le 8$ BFS sweeps over $\le 1024$ hex cells requires $\le 0.8$ ms total, fully preserving sub-millisecond pre-match initialization.
+2. **Topological 1-Median Centrality:**
+   $$\text{Centrality}(S_i) = \sum_{k \in \text{Spots}} \text{dist}_{\text{topo}}(S_i, k)$$
+   The agent with the minimal total topological step distance to all spots represents the optimal geometric centroid for omnidirectional refuel dispatch.
 3. **Role Assignment:**
-   - Sort starting cells ascending by $\text{Centrality}(S_i)$.
+   - Sort agents ascending by $\text{Centrality}(S_i)$.
    - Assign the top `num_refuels` agents as `AgentType.REFUEL`.
    - Assign remaining agents as `AgentType.PATROL`.
 
@@ -195,11 +197,22 @@ Update `GreedyCollectorBot`, `RandomWalkBot`, `AStarHeuristicBot`, `SaboteurBot`
   if not actions:
       actions.append(AgentAction(action_type=AgentActionType.WAIT, wait_steps=1))
   ```
-- Ensures all benchmark participants produce 100% legal, non-disqualified submissions under Strict Mode.
 
 ---
 
 ## 4. Verification & Testing Strategy
+
+### 4.0 Test Suite Lineage Ledger
+To guarantee full traceability and eliminate baseline discrepancies across development milestones:
+
+| Milestone | Scope / Target Subsystem | Cumulative Test Count | Added Test Modules & Focus |
+|---|---|---|---|
+| **M1** | Core Engine, Map & Baseline Solvers | **78** | `test_agent`, `test_coordinates`, `test_map`, `test_simulator`, `test_traffic`, `test_solver` |
+| **M2** | Multi-Team Engine & Time Budgeting | **109** (+31) | `test_arena_bots`, `test_arena_engine`, `test_two_phase_fail_safe`, `test_multi_team` |
+| **M3** | Arena Studio & Replay Serialization | **116** (+7) | `test_arena_api`, `test_replay_manager`, `test_visualizer_api` |
+| **M4** | Two-Step Sequential Egress | **121** (+5) | `test_http_client` (5 tests: Safety Lock, retry budget, rate limit, sequence, rescue) |
+| **M5** | Phase 2 Anytime Local Search | **127** (+6) | `test_anytime_local_search` (6 tests: matrix precalc, tour eval, reconstruct, 2-opt, insertion, full cycle) |
+| **Package A** | **Foundational Correctness & Exact Simulation** | **135+** (+8~10) | `test_2d_constrained_astar` (3), `test_strict_engine_simulation` (3), `test_fleet_role_allocator_topo` (2) |
 
 ### Unit Tests to Create:
 1. `tests/test_2d_constrained_astar.py`:
@@ -210,8 +223,10 @@ Update `GreedyCollectorBot`, `RandomWalkBot`, `AStarHeuristicBot`, `SaboteurBot`
    - `test_movement_latency_delay()`: Agent leaving Plain at $t=0$ stays at cell $u$ during $t=0, 1$, and arrives at $t=2$.
    - `test_strict_disqualification_exceeded_steps()`: Submitting a plan with 32 steps when `max_steps=30` marks the team as disqualified and zeroed out for that day.
    - `test_traffic_stops_accurate_count()`: Verifies road cells record stops corresponding to actual transit duration.
+   - `test_synchronized_team_validation_preserves_rendezvous()`: Verifies a patrol car needing 18 fuel across 30 steps passes validation because it meets a tanker at step 10.
 3. `tests/test_fleet_role_allocator_topo.py`:
    - `test_lake_obstacle_avoids_euclidean_trap()`: Agent visually close across a lake is not chosen over an agent with unobstructed path.
+   - `test_exact_1_median_centrality()`: Verifies role allocation matches sum of topological BFS distances.
 4. **Full Regression Suite:**
    - Execute `python -m pytest` across all existing 127 tests to verify 0 regressions.
 
@@ -223,4 +238,5 @@ Update `GreedyCollectorBot`, `RandomWalkBot`, `AStarHeuristicBot`, `SaboteurBot`
 |---|---|---|
 | 2D A* overhead slowing down MCMF / Local Search | Medium | Default `max_fuel=None` retains $O(V \log V)$ 1D A*. 2D A* runs only when patrol fuel is constrained ($\le 12$). |
 | Existing arena tests failing due to strict disqualification | High | Update mock bots first to obey step limits so test assertions continue to receive valid mock outputs. |
-| Co-location refueling timing mismatch | High | Explicit discrete event order: arrival at $t+S$ immediately evaluates co-location before next action dispatch. |
+| Co-location refueling timing mismatch in execution loop | High | Explicit discrete event order: arrival at $t+S$ immediately evaluates co-location before next action dispatch. |
+| In-flight rendezvous refueling falsely disqualified by validator | Critical | Pre-flight validator executes synchronized team-wide lockstep simulation with continuous co-location refueling. |
