@@ -101,6 +101,12 @@ class ProconClient:
         Backward-compatible synchronous wrapper for offline benchmarks and tests.
         Calls compute_phase_1(), then compute_phase_2().
         """
+
+    def generate_emergency_fallback_plan(self) -> Tuple[str, Dict[int, List[AgentAction]]]:
+        """
+        Generates a 100% valid stationary WAIT plan for all fleet agents across all remaining steps.
+        Used as a fail-safe base plan if Phase 1 computation raises an exception or fails validation.
+        """
 ```
 
 ### 3.2. Sequential Dispatch Pipeline & Time-Bounded Retry (`http_client.py`)
@@ -110,21 +116,29 @@ class ProconClient:
 #### Stage 1: State Ingestion & Timer Start
 - Save snapshot to `MatchStateCache`.
 - Start day timer: `self.procon_client.time_budget.start_day()`.
-- Calculate Phase 1: `plan1_json, base_plan, meta1 = self.procon_client.compute_phase_1()`.
+- Calculate Phase 1 with exception guard:
+  - Try: `plan1_json, base_plan, meta1 = self.procon_client.compute_phase_1()`
+  - Except: Catch any unexpected error, log `[WARN] Phase 1 compute error`, and invoke `plan1_json, base_plan = self.procon_client.generate_emergency_fallback_plan()`.
 
-#### Stage 2: Time-Bounded Safety Lock Dispatch (Zero-TLE Retry Protocol)
-To prevent unconstrained socket timeouts from consuming the 2.0s match budget:
+#### Stage 2: Mathematically Clamped Safety Lock Dispatch ($\le 200\text{ ms}$ Guarantee)
+To eliminate any possibility of overshoot beyond $200\text{ ms}$:
 - **Total Safety Lock Retry Budget:** $\text{MaxRetryBudgetMs} = 200.0\text{ ms}$.
-- **Per-Attempt Socket Timeout:** `p1_timeout_sec = 0.08\text{ s}$ (80 ms).
+- **Per-Attempt Dynamic Timeout Clamping:**
+  $$\text{remaining\_retry\_budget\_ms} = \text{MaxRetryBudgetMs} - (\text{time.perf\_counter}() - t_{\text{start}}) \times 1000.0$$
+  Before starting attempt $k$:
+  - If $\text{remaining\_retry\_budget\_ms} < 40.0\text{ ms}$, break out of retry loop immediately.
+  - Dynamically clamp the socket timeout for attempt $k$:
+    $$\text{attempt\_timeout\_sec} = \min\left(0.08, \frac{\text{remaining\_retry\_budget\_ms}}{1000.0}\right)$$
+  - Even if attempt 3 starts at $t = 180\text{ ms}$, its socket timeout is clamped to $20\text{ ms}$, guaranteeing that the total time spent across all attempts **never exceeds $200.0\text{ ms}$**.
 - **Inter-Attempt Delay:** Linear micro-sleep $10\text{ ms}$ (no exponential backoff).
-- **Time Guard:** If $\text{elapsed} \ge \text{MaxRetryBudgetMs}$, abort further Phase 1 retries immediately.
 - **Success:** Record sample RTT into `TimeBudgetManager` and proceed to Stage 3.
 - **Fallback on Complete Phase 1 Failure:**
   - If all retries fail within 200ms, log `[CRITICAL] Safety Lock failed within 200ms retry budget`.
   - **Do NOT raise an unhandled exception or crash the process.**
   - Record failure in metadata: `plan1_result = {"status": "ERROR"}`.
-  - Keep `daily_logical_submissions[day] = 0`.
-  - Proceed to Stage 3 so Phase 2 can still attempt an emergency single submission at $t \approx 1,700\text{ ms}$ if LAN connectivity recovers.
+  - Keep `daily_logical_submissions[day] = 0` (zero successful submissions locked).
+  - `base_plan` remains valid in memory (either normal Phase 1 plan or emergency fallback plan).
+  - Proceed to Stage 3.
 
 #### Stage 3: Phase 2 Execution & Minimum Budget Justification
 - Query dynamic remaining budget:
@@ -139,11 +153,18 @@ To prevent unconstrained socket timeouts from consuming the 2.0s match budget:
 - If `remaining_budget >= min_phase_2_budget_sec`:
   `plan2_json, improved_plan, meta2 = self.procon_client.compute_phase_2(base_plan, remaining_budget)`
 
-#### Stage 4: Single Overwrite Dispatch at Deadline
-- If `plan2_json is not None` and `daily_logical_submissions[day] < 2`:
-  - Dispatched at $t \approx \text{deadline}$.
-  - Transport timeout: `p2_timeout_sec = safety_buffer_ms / 1000.0` (0.30s).
-  - Submit: `self.submit_day_action(day, plan2_json)`.
+#### Stage 4: Single Overwrite / Emergency Rescue Dispatch at Deadline
+- **Case A (Phase 1 Submission Succeeded at Stage 2):**
+  - If `plan2_json is not None` and `daily_logical_submissions[day] < 2`:
+    - Dispatched at $t \approx \text{deadline}$.
+    - Transport timeout: `p2_timeout_sec = safety_buffer_ms / 1000.0` (0.30s).
+    - Submit overwrite: `self.submit_day_action(day, plan2_json)`.
+- **Case B (Phase 1 Submission Failed at Stage 2 — Zero Points Rescue Policy):**
+  - Because no plan is locked on the server, the team faces a forfeit if nothing is sent.
+  - At $t \approx \text{deadline}$, the client dispatches an **Emergency Rescue Submission**:
+    - If `plan2_json is not None`: submit `plan2_json`.
+    - Otherwise: submit `plan1_json` (the un-submitted base plan / fallback plan).
+  - This ensures that if LAN network connectivity recovers near the end of the 2.0s window, the client will lock in actions instead of taking an automatic 0-point forfeit!
 
 ---
 
@@ -154,7 +175,7 @@ To prevent unconstrained socket timeouts from consuming the 2.0s match budget:
 | **Max Submissions / Day** | Exactly $\le 2$ | Tracked in `daily_logical_submissions[day]`; blocked at transport gate |
 | **Submission 1 Timing** | $t \le 100\text{ ms}$ (max 200ms under network retry) | Dispatched immediately after `compute_phase_1()` returns |
 | **Submission 2 Timing** | $t \approx \text{deadline}$ | Dispatched once at the end of the Anytime search window |
-| **Phase 1 Retry Budget** | $\le 200\text{ ms}$ absolute ceiling | Inner loop checks `elapsed_ms >= 200.0`; per-attempt timeout 80ms |
+| **Phase 1 Retry Budget** | $\le 200\text{ ms}$ absolute ceiling | Dynamic socket timeout clamping: $\min(0.08, \text{remaining\_budget})$; loop aborts if remaining $< 40\text{ ms}$ |
 | **Min Phase 2 Budget** | Configurable, default $0.15\text{ s}$ ($150\text{ ms}$) | Guaranteed $> 8,000$ iterations above the $11\text{ ms}$ fixed overhead |
 | **Monotonicity Rule** | Overwrite must strictly beat base | Enforced via `is_strictly_better_score()` and `PreFlightValidator` |
 
@@ -165,12 +186,14 @@ To prevent unconstrained socket timeouts from consuming the 2.0s match budget:
 ### 5.1. Unit Tests (`tests/test_client.py`)
 1. `test_client_compute_phase_1_fast`: Confirms `compute_phase_1()` executes in $< 50\text{ ms}$ and outputs valid JSON.
 2. `test_client_compute_phase_2_without_early_exit`: Verifies Phase 2 executes and optimizes Udon harvesting even when Phase 1 captures 100% of chains.
-3. `test_compute_day_two_phase_wrapper_equivalence`: Confirms the backward-compatible `compute_day_two_phase()` wrapper produces the identical tuple signature `(plan1_json, plan2_json, meta)` and preserves exact behavior for offline benchmark scripts (`tools/simulate_tournament.py`, `tools/benchmark_phase2_seeds.py`).
+3. `test_client_emergency_fallback_plan`: Verifies `generate_emergency_fallback_plan()` produces a 100% valid stationary WAIT plan satisfying `PreFlightValidator`.
+4. `test_compute_day_two_phase_wrapper_equivalence`: Confirms the backward-compatible `compute_day_two_phase()` wrapper produces the identical tuple signature `(plan1_json, plan2_json, meta)` and preserves exact behavior for offline benchmark scripts (`tools/simulate_tournament.py`, `tools/benchmark_phase2_seeds.py`).
 
 ### 5.2. Integration Tests (`tests/test_http_client.py`)
-4. `test_http_client_sequential_safety_lock_order`: Using a mock HTTP server, records timestamps of POST requests. Verifies Plan 1 POST is sent before Phase 2 computation starts ($t_1 \ll t_2$).
-5. `test_http_client_safety_lock_retry_budget_and_timeout_bound`: Simulates continuous network timeouts and verifies that Phase 1 retries abort strictly within $\le 200\text{ ms}$ without crashing the client process.
-6. `test_http_client_rate_limit_hard_cap`: Verifies that attempting a 3rd submission returns status `BLOCKED`.
+5. `test_http_client_sequential_safety_lock_order`: Using a mock HTTP server, records timestamps of POST requests. Verifies Plan 1 POST is sent before Phase 2 computation starts ($t_1 \ll t_2$).
+6. `test_http_client_safety_lock_retry_budget_and_timeout_bound`: Simulates continuous network timeouts and verifies that Phase 1 retries abort strictly within $\le 200\text{ ms}$ (total elapsed $< 200.0\text{ ms}$) without crashing the client process.
+7. `test_http_client_emergency_rescue_submission`: Simulates Phase 1 submission failure (simulated network timeout) followed by successful Stage 4 rescue submission at $t \approx \text{deadline}$, verifying the team never forfeits with 0 submissions if network recovers.
+8. `test_http_client_rate_limit_hard_cap`: Verifies that attempting a 3rd submission returns status `BLOCKED`.
 
 ### 5.3. Test Suite Lineage & Regression Verification
 - **Verified Cumulative Lineage:**
@@ -181,4 +204,4 @@ To prevent unconstrained socket timeouts from consuming the 2.0s match budget:
   - Dynamic mid-day intercept (`test_dynamic_intercept.py`): +4 tests (109 tests).
   - Phase 2 Anytime Local Search unit tests (`test_anytime_local_search.py`): +6 tests (115 tests).
   - Phase 2 Orchestrator integration test (`test_two_phase_fail_safe.py:test_two_phase_orchestrator_runs_anytime_local_search`): +1 test (**Current Baseline: 116 tests PASS 100%**).
-  - **Live Client Sequential Egress Hardening: +5 tests $\to$ Target: 121 tests passing 100%.**
+  - **Live Client Sequential Egress Hardening: +6 tests $\to$ Target: 122 tests passing 100%.**
