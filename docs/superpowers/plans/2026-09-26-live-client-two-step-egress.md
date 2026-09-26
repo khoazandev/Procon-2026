@@ -36,7 +36,7 @@
   def generate_emergency_fallback_plan(self) -> Tuple[str, Dict[int, List[AgentAction]]]: ...
   ```
 
-- [ ] **Step 1: Write the failing tests in `tests/test_client.py`**
+- [x] **Step 1: Write the failing tests in `tests/test_client.py`**
   Add `test_client_compute_phase_1_fast` and `test_client_emergency_fallback_plan`:
   ```python
   def test_client_compute_phase_1_fast():
@@ -84,11 +84,11 @@
       assert err is None
   ```
 
-- [ ] **Step 2: Run it to make sure it fails**
+- [x] **Step 2: Run it to make sure it fails**
   Run: `python -m pytest tests/test_client.py`
   Confirm failure: `AttributeError: 'ProconClient' object has no attribute 'compute_phase_1'`.
 
-- [ ] **Step 3: Implement minimal code to make tests pass**
+- [x] **Step 3: Implement minimal code to make tests pass**
   In `client.py`:
   Implement `compute_phase_1()` and `generate_emergency_fallback_plan()`:
   ```python
@@ -131,11 +131,11 @@
       return plan1_json, plan_1, meta
   ```
 
-- [ ] **Step 4: Run the tests and make sure they pass**
+- [x] **Step 4: Run the tests and make sure they pass**
   Run: `python -m pytest tests/test_client.py`
   Confirm all tests in `tests/test_client.py` pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   Run: `git add client.py tests/test_client.py; git commit -m "feat(client): implement compute_phase_1 and generate_emergency_fallback_plan"`
 
 ---
@@ -165,7 +165,7 @@
   ) -> Tuple[str, Optional[str], Dict[str, Any]]: ...
   ```
 
-- [ ] **Step 1: Write the failing tests in `tests/test_client.py`**
+- [x] **Step 1: Write the failing tests in `tests/test_client.py`**
   Add `test_client_compute_phase_2_without_early_exit` and `test_compute_day_two_phase_wrapper_equivalence`:
   ```python
   def test_client_compute_phase_2_without_early_exit():
@@ -204,11 +204,11 @@
       assert "phase_2_improved" in meta
   ```
 
-- [ ] **Step 2: Run it to make sure it fails**
+- [x] **Step 2: Run it to make sure it fails**
   Run: `python -m pytest tests/test_client.py`
   Confirm failure: `AttributeError: 'ProconClient' object has no attribute 'compute_phase_2'`.
 
-- [ ] **Step 3: Implement minimal code to make tests pass**
+- [x] **Step 3: Implement minimal code to make tests pass**
   In `client.py`:
   Implement `compute_phase_2()` (removing the `all_met` early exit trap) and refactor `compute_day_two_phase()`:
   ```python
@@ -295,11 +295,11 @@
       return plan1_json, plan2_json, combined_meta
   ```
 
-- [ ] **Step 4: Run the tests and make sure they pass**
+- [x] **Step 4: Run the tests and make sure they pass**
   Run: `python -m pytest tests/test_client.py`
   Confirm all tests in `tests/test_client.py` pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   Run: `git add client.py tests/test_client.py; git commit -m "feat(client): implement compute_phase_2 without early exit trap and backward-compatible wrapper"`
 
 ---
@@ -316,7 +316,7 @@
   `submit_day_action(day: int, actions_payload: Union[dict, str], max_retries: Optional[int] = None, timeout_sec: Optional[float] = None) -> dict`
   `submit_day_action_safety_lock(day: int, plan1_json: str, max_retry_budget_ms: float = 200.0) -> dict`
 
-- [ ] **Step 1: Write the failing tests in `tests/test_http_client.py`**
+- [x] **Step 1: Write the failing tests in `tests/test_http_client.py`**
   Add `test_http_client_safety_lock_retry_budget_and_timeout_bound` and `test_http_client_rate_limit_hard_cap`:
   ```python
   import time
@@ -366,11 +366,11 @@
           assert client.daily_logical_submissions[1] == 2
   ```
 
-- [ ] **Step 2: Run it to make sure it fails**
+- [x] **Step 2: Run it to make sure it fails**
   Run: `python -m pytest tests/test_http_client.py`
   Confirm failure: `AttributeError: 'ProconHTTPClient' object has no attribute 'submit_day_action_safety_lock'`.
 
-- [ ] **Step 3: Implement minimal code to make tests pass**
+- [x] **Step 3: Implement minimal code to make tests pass**
   In `http_client.py`:
   Enhance `submit_day_action()` to accept `timeout_sec: Optional[float] = None`, and add `submit_day_action_safety_lock()`:
   ```python
@@ -497,11 +497,11 @@
       }
   ```
 
-- [ ] **Step 4: Run the tests and make sure they pass**
+- [x] **Step 4: Run the tests and make sure they pass**
   Run: `python -m pytest tests/test_http_client.py`
   Confirm all tests in `tests/test_http_client.py` pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   Run: `git add http_client.py tests/test_http_client.py; git commit -m "feat(http_client): implement dynamic socket timeout clamping for Safety Lock and rate limiting"`
 
 ---
@@ -517,7 +517,7 @@
 - Produces:
   Refactored `play_turn_two_phase(self, day: int, match_state: Optional[dict] = None) -> dict`
 
-- [ ] **Step 1: Write the failing tests in `tests/test_http_client.py`**
+- [x] **Step 1: Write the failing tests in `tests/test_http_client.py`**
   Add `test_http_client_sequential_safety_lock_order` and `test_http_client_emergency_rescue_submission`:
   ```python
   def test_http_client_sequential_safety_lock_order():
@@ -575,11 +575,11 @@
       assert client.daily_logical_submissions[1] == 1
   ```
 
-- [ ] **Step 2: Run it to make sure it fails**
+- [x] **Step 2: Run it to make sure it fails**
   Run: `python -m pytest tests/test_http_client.py`
   Confirm failure: assertion fails because old pipeline runs Phase 2 before Plan 1 POST and lacks `is_rescue`.
 
-- [ ] **Step 3: Implement minimal code to make tests pass**
+- [x] **Step 3: Implement minimal code to make tests pass**
   In `http_client.py`:
   Refactor `play_turn_two_phase()` to implement the 4-stage sequential state machine:
   ```python
@@ -653,11 +653,11 @@
       }
   ```
 
-- [ ] **Step 4: Run the tests and make sure they pass**
+- [x] **Step 4: Run the tests and make sure they pass**
   Run: `python -m pytest tests/test_http_client.py`
   Confirm all tests in `tests/test_http_client.py` pass.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
   Run: `git add http_client.py tests/test_http_client.py; git commit -m "feat(http_client): implement sequential two-step dispatch pipeline with Stage 4 rescue submission"`
 
 ---
@@ -667,13 +667,13 @@
 **Files:**
 - Entire repository test suite: `tests/`
 
-- [ ] **Step 1: Run full test suite**
+- [x] **Step 1: Run full test suite**
   Run: `python -m pytest`
   Confirm all 122 tests pass 100% with 0 failures and 0 errors:
   - 116 existing tests continue to pass.
   - +6 new tests (3 unit tests in `test_client.py`, 3 integration tests in `test_http_client.py`).
   - Total: **122 passed**.
 
-- [ ] **Step 2: Commit clean state**
+- [x] **Step 2: Commit clean state**
   Run: `git status`
   Verify clean working directory.
