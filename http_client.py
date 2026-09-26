@@ -45,29 +45,40 @@ class ProconHTTPClient:
         self.cache = self.procon_client.cache
         self.logical_submissions_count = 0
         self.daily_logical_submissions: Dict[int, int] = {}
+        self.session = httpx.Client(timeout=self.config.timeout_sec)
+
+    def close(self):
+        """Closes persistent HTTP session."""
+        if hasattr(self, "session") and self.session is not None:
+            self.session.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
 
     def fetch_match_info(self) -> dict:
         """Fetches initial match configuration from server."""
         url = f"{self.config.server_url}/matches/{self.config.match_id}"
-        with httpx.Client(timeout=self.config.timeout_sec) as client:
-            resp = client.get(url, headers=self.headers)
-            resp.raise_for_status()
-            return resp.json()
+        resp = self.session.get(url, headers=self.headers)
+        resp.raise_for_status()
+        return resp.json()
 
     def declare_agents(self, roles_payload: list) -> dict:
         """Submits pre-match agent role declaration to official server."""
         url = f"{self.config.server_url}/matches/{self.config.match_id}/agents"
         payload = {"agents": roles_payload}
-        with httpx.Client(timeout=self.config.timeout_sec) as client:
-            resp = client.post(url, headers=self.headers, json=payload)
-            resp.raise_for_status()
-            return resp.json()
+        resp = self.session.post(url, headers=self.headers, json=payload)
+        resp.raise_for_status()
+        return resp.json()
 
     def submit_day_action(
         self,
         day: int,
         actions_payload: Union[dict, str],
         max_retries: Optional[int] = None,
+        timeout_sec: Optional[float] = None,
     ) -> dict:
         """
         Submits today's action plan to official server with transport retries.
@@ -99,27 +110,97 @@ class ProconHTTPClient:
         }
 
         retries = max_retries if max_retries is not None else self.config.retry_attempts
+        effective_timeout = timeout_sec if timeout_sec is not None else self.config.timeout_sec
         last_error = None
 
         for attempt in range(1, retries + 1):
             try:
-                t0 = time.time()
-                with httpx.Client(timeout=self.config.timeout_sec) as client:
-                    resp = client.post(url, headers=self.headers, json=payload)
-                    resp.raise_for_status()
-                    latency_ms = (time.time() - t0) * 1000.0
-                    try:
-                        resp_data = resp.json()
-                    except Exception:
-                        resp_data = {"status": "ok"}
+                t0 = time.perf_counter()
+                resp = self.session.post(
+                    url, headers=self.headers, json=payload, timeout=effective_timeout
+                )
+                resp.raise_for_status()
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                try:
+                    resp_data = resp.json()
+                except Exception:
+                    resp_data = {"status": "ok"}
 
-                    # Successful 200 OK logical submission
+                # Successful 200 OK logical submission
+                self.daily_logical_submissions[day] = (
+                    self.daily_logical_submissions.get(day, 0) + 1
+                )
+                self.logical_submissions_count = self.daily_logical_submissions[day]
+
+                # Record RTT sample into TimeBudgetManager
+                self.procon_client.time_budget.record_rtt_sample(latency_ms)
+
+                return {
+                    "status": "SUCCESS",
+                    "latency_ms": latency_ms,
+                    "data": resp_data,
+                    "attempt": attempt,
+                }
+            except Exception as e:
+                last_error = str(e)
+                if attempt == retries:
+                    return {"status": "ERROR", "error": last_error, "attempt": attempt}
+                time.sleep(0.05 * (attempt ** 1.2))
+
+        return {"status": "ERROR", "error": last_error, "attempt": retries}
+
+    def submit_day_action_safety_lock(
+        self,
+        day: int,
+        plan1_json: str,
+        max_retry_budget_ms: float = 200.0,
+    ) -> dict:
+        """
+        Dispatches Phase 1 Safety Lock with mathematically clamped socket retries (<= 200.0 ms).
+        Dynamic socket clamping: attempt_timeout = min(0.08, remaining_ms / 1000.0).
+        Early abort guard: stops if remaining_ms < 40.0 ms.
+        Linear micro-sleep: 10 ms (no exponential backoff).
+        """
+        if self.daily_logical_submissions.get(day, 0) >= 2:
+            return {"status": "BLOCKED", "error": f"Daily quota reached for day {day}"}
+
+        url = f"{self.config.server_url}/matches/{self.config.match_id}/action"
+        try:
+            parsed = json.loads(plan1_json)
+            actions = parsed.get("actions", parsed)
+        except Exception:
+            actions = plan1_json
+
+        payload = {"day": day, "actions": actions}
+        t_start = time.perf_counter()
+        attempt = 0
+        last_error = None
+
+        while True:
+            elapsed_ms = (time.perf_counter() - t_start) * 1000.0
+            remaining_ms = max_retry_budget_ms - elapsed_ms
+            if remaining_ms < 40.0:
+                break
+
+            attempt += 1
+            attempt_timeout_sec = min(0.08, remaining_ms / 1000.0)
+
+            try:
+                t0 = time.perf_counter()
+                resp = self.session.post(
+                    url, headers=self.headers, json=payload, timeout=attempt_timeout_sec
+                )
+                resp.raise_for_status()
+                latency_ms = (time.perf_counter() - t0) * 1000.0
+                try:
+                    resp_data = resp.json()
+                except Exception:
+                    resp_data = {"status": "ok"}
+
                     self.daily_logical_submissions[day] = (
                         self.daily_logical_submissions.get(day, 0) + 1
                     )
                     self.logical_submissions_count = self.daily_logical_submissions[day]
-
-                    # Record RTT sample into TimeBudgetManager
                     self.procon_client.time_budget.record_rtt_sample(latency_ms)
 
                     return {
@@ -130,11 +211,14 @@ class ProconHTTPClient:
                     }
             except Exception as e:
                 last_error = str(e)
-                if attempt == retries:
-                    return {"status": "ERROR", "error": last_error, "attempt": attempt}
-                time.sleep(0.05 * (attempt ** 1.2))
+                time.sleep(0.01)
 
-        return {"status": "ERROR", "error": last_error, "attempt": retries}
+        return {
+            "status": "ERROR",
+            "error": last_error or "Safety Lock retry budget exceeded",
+            "attempt": attempt,
+        }
+
 
     def play_turn_two_phase(self, day: int, match_state: Optional[dict] = None) -> dict:
         """
