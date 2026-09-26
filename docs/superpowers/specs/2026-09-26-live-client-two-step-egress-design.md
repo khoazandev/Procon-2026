@@ -1,10 +1,10 @@
 # Architectural Design: Live Client Sequential Two-Step Egress Pipeline
 
 **Date:** 2026-09-26  
-**Topic:** Live Match Protocol Hardening: Immediate Safety Lock Dispatch & Anytime Overwrite  
+**Topic:** Live Match Protocol Hardening: Immediate Safety Lock Dispatch, Time-Bounded Retries & Anytime Overwrite  
 **Target Files:** `client.py`, `http_client.py`  
 **Test Suites:** `tests/test_client.py`, `tests/test_http_client.py`, `tests/test_two_phase_fail_safe.py`  
-**Verified Repository Baseline:** 116 passing tests $\to$ Target: 120 passing tests  
+**Verified Repository Baseline:** 116 passing tests (Lineage: 78 baseline + 15 fail-safe + 10 positioner + 2 team-mcmf + 4 intercept + 6 anytime + 1 orchestrator) $\to$ Target: 121 passing tests  
 
 ---
 
@@ -40,7 +40,7 @@ Time (ms)           ProconHTTPClient                ProconClient                
                            │                                  │ (MCMF + Intercept + Position) │
    t ≈ 30-50 ms            │◄── (plan1_json, base_plan) ──────┤                               │
    (Safety Lock Ready)     ├─── POST /matches/{id}/action ────────────────────────────────────►│
-                           │    (Submit Plan 1 Immediately)   │                               │
+                           │    (Bounded Retry: <= 200ms)     │                               │
    t ≈ 50-70 ms            │◄── HTTP 200 OK (Safety Locked) ──────────────────────────────────┤
    (Empirical RTT Measured)│                                  │                               │
                            ├─── Record RTT sample into EMA    │                               │
@@ -89,7 +89,7 @@ class ProconClient:
         3. If strictly superior per NAPROCK lexicographical ranking:
            (Chains, DailySum, Udons, -TotalSteps), formats plan2_json.
         4. Returns (plan2_json, improved_plan, meta).
-        Note: Removed the 'all_met' early exit trap. Phase 2 always runs if budget >= 0.50s.
+        Note: Removed the 'all_met' early exit trap. Phase 2 runs whenever time_budget_sec >= min_phase_2_budget_sec.
         """
 
     def compute_day_two_phase(
@@ -103,35 +103,47 @@ class ProconClient:
         """
 ```
 
-### 3.2. Sequential Dispatch Pipeline (`http_client.py`)
+### 3.2. Sequential Dispatch Pipeline & Time-Bounded Retry (`http_client.py`)
 
 `ProconHTTPClient.play_turn_two_phase(day: int, match_state: Optional[dict] = None) -> dict` is refactored into a strict 5-stage sequential workflow:
 
-1. **State Ingestion & Local Snapshotting:**
-   - Save state payload to `MatchStateCache`.
-   - Ensure `SimulationEngine` is loaded with current road states and agent locations.
+#### Stage 1: State Ingestion & Timer Start
+- Save snapshot to `MatchStateCache`.
+- Start day timer: `self.procon_client.time_budget.start_day()`.
+- Calculate Phase 1: `plan1_json, base_plan, meta1 = self.procon_client.compute_phase_1()`.
 
-2. **Stage 1 (Immediate Safety Lock Computation):**
-   - Start day timer: `self.procon_client.time_budget.start_day()`.
-   - Calculate Phase 1: `plan1_json, base_plan, meta1 = self.procon_client.compute_phase_1()`.
+#### Stage 2: Time-Bounded Safety Lock Dispatch (Zero-TLE Retry Protocol)
+To prevent unconstrained socket timeouts from consuming the 2.0s match budget:
+- **Total Safety Lock Retry Budget:** $\text{MaxRetryBudgetMs} = 200.0\text{ ms}$.
+- **Per-Attempt Socket Timeout:** `p1_timeout_sec = 0.08\text{ s}$ (80 ms).
+- **Inter-Attempt Delay:** Linear micro-sleep $10\text{ ms}$ (no exponential backoff).
+- **Time Guard:** If $\text{elapsed} \ge \text{MaxRetryBudgetMs}$, abort further Phase 1 retries immediately.
+- **Success:** Record sample RTT into `TimeBudgetManager` and proceed to Stage 3.
+- **Fallback on Complete Phase 1 Failure:**
+  - If all retries fail within 200ms, log `[CRITICAL] Safety Lock failed within 200ms retry budget`.
+  - **Do NOT raise an unhandled exception or crash the process.**
+  - Record failure in metadata: `plan1_result = {"status": "ERROR"}`.
+  - Keep `daily_logical_submissions[day] = 0`.
+  - Proceed to Stage 3 so Phase 2 can still attempt an emergency single submission at $t \approx 1,700\text{ ms}$ if LAN connectivity recovers.
 
-3. **Stage 2 (Immediate Physical Submission):**
-   - Submit Plan 1 to server:
-     `plan1_res = self.submit_day_action(day, plan1_json, max_retries=3)`
-   - Server returns HTTP 200 OK.
-   - `submit_day_action()` measures socket response latency and automatically records `RTT_sample` into `TimeBudgetManager`.
-   - **Guarantee:** Safety Lock is confirmed on server at $t \le 100\text{ ms}$.
+#### Stage 3: Phase 2 Execution & Minimum Budget Justification
+- Query dynamic remaining budget:
+  `remaining_budget = self.procon_client.time_budget.get_remaining_budget()`
+- **Fixed Overhead Breakdown:**
+  - Distance matrix precomputation: $\le 8\text{ ms}$
+  - Deepcopy of fleet state: $\approx 2\text{ ms}$
+  - Thread creation & setup: $\approx 1\text{ ms}$
+  - $\to$ **Total Fixed Setup Overhead:** $\approx 11\text{ ms}$.
+- At $< 0.01\text{ ms}$ per mutation iteration, even $100\text{ ms}$ allows $> 8,000$ iterations!
+- **Configurable Minimum Budget:** `min_phase_2_budget_sec: float = 0.15` (150 ms, configurable; replacing the arbitrary 0.50s hardcode).
+- If `remaining_budget >= min_phase_2_budget_sec`:
+  `plan2_json, improved_plan, meta2 = self.procon_client.compute_phase_2(base_plan, remaining_budget)`
 
-4. **Stage 3 (Dynamic Time Budget Recalibration & Phase 2 Search):**
-   - Query dynamic remaining budget from `TimeBudgetManager`:
-     `remaining_budget = self.procon_client.time_budget.get_remaining_budget()`
-   - If `remaining_budget >= 0.50s` and `daily_logical_submissions < 2`:
-     `plan2_json, improved_plan, meta2 = self.procon_client.compute_phase_2(base_plan, remaining_budget)`
-
-5. **Stage 4 (Single Overwrite Dispatch at Deadline):**
-   - If `plan2_json is not None`:
-     `plan2_res = self.submit_day_action(day, plan2_json, max_retries=self.config.retry_attempts)`
-   - Strictly at most 2 successful submissions per day.
+#### Stage 4: Single Overwrite Dispatch at Deadline
+- If `plan2_json is not None` and `daily_logical_submissions[day] < 2`:
+  - Dispatched at $t \approx \text{deadline}$.
+  - Transport timeout: `p2_timeout_sec = safety_buffer_ms / 1000.0` (0.30s).
+  - Submit: `self.submit_day_action(day, plan2_json)`.
 
 ---
 
@@ -140,9 +152,10 @@ class ProconClient:
 | Metric | Specification | Enforcement Mechanism |
 | :--- | :--- | :--- |
 | **Max Submissions / Day** | Exactly $\le 2$ | Tracked in `daily_logical_submissions[day]`; blocked at transport gate |
-| **Submission 1 Timing** | $t \le 100\text{ ms}$ | Dispatched immediately after `compute_phase_1()` returns |
+| **Submission 1 Timing** | $t \le 100\text{ ms}$ (max 200ms under network retry) | Dispatched immediately after `compute_phase_1()` returns |
 | **Submission 2 Timing** | $t \approx \text{deadline}$ | Dispatched once at the end of the Anytime search window |
-| **Network Retries** | Up to 3 transport retries | Handled at HTTP layer; failed attempts do NOT consume logical quota |
+| **Phase 1 Retry Budget** | $\le 200\text{ ms}$ absolute ceiling | Inner loop checks `elapsed_ms >= 200.0`; per-attempt timeout 80ms |
+| **Min Phase 2 Budget** | Configurable, default $0.15\text{ s}$ ($150\text{ ms}$) | Guaranteed $> 8,000$ iterations above the $11\text{ ms}$ fixed overhead |
 | **Monotonicity Rule** | Overwrite must strictly beat base | Enforced via `is_strictly_better_score()` and `PreFlightValidator` |
 
 ---
@@ -152,11 +165,20 @@ class ProconClient:
 ### 5.1. Unit Tests (`tests/test_client.py`)
 1. `test_client_compute_phase_1_fast`: Confirms `compute_phase_1()` executes in $< 50\text{ ms}$ and outputs valid JSON.
 2. `test_client_compute_phase_2_without_early_exit`: Verifies Phase 2 executes and optimizes Udon harvesting even when Phase 1 captures 100% of chains.
+3. `test_compute_day_two_phase_wrapper_equivalence`: Confirms the backward-compatible `compute_day_two_phase()` wrapper produces the identical tuple signature `(plan1_json, plan2_json, meta)` and preserves exact behavior for offline benchmark scripts (`tools/simulate_tournament.py`, `tools/benchmark_phase2_seeds.py`).
 
 ### 5.2. Integration Tests (`tests/test_http_client.py`)
-3. `test_http_client_sequential_safety_lock_order`: Using a mock HTTP server, records timestamps of POST requests. Verifies Plan 1 POST is sent before Phase 2 computation starts ($t_1 \ll t_2$).
-4. `test_http_client_rate_limit_hard_cap`: Verifies that attempting a 3rd submission returns status `BLOCKED`.
+4. `test_http_client_sequential_safety_lock_order`: Using a mock HTTP server, records timestamps of POST requests. Verifies Plan 1 POST is sent before Phase 2 computation starts ($t_1 \ll t_2$).
+5. `test_http_client_safety_lock_retry_budget_and_timeout_bound`: Simulates continuous network timeouts and verifies that Phase 1 retries abort strictly within $\le 200\text{ ms}$ without crashing the client process.
+6. `test_http_client_rate_limit_hard_cap`: Verifies that attempting a 3rd submission returns status `BLOCKED`.
 
-### 5.3. Full Suite Regression Verification
-- All 116 existing unit tests must continue to pass 100% (`python -m pytest`).
-- Target after Phase 2 egress hardening: **120 tests passing 100%**.
+### 5.3. Test Suite Lineage & Regression Verification
+- **Verified Cumulative Lineage:**
+  - Initial baseline: 78 tests.
+  - Fail-safe time-budgeting (`test_two_phase_fail_safe.py`): +15 tests (93 tests).
+  - Cross-day positioning (`test_cross_day_positioner.py`): +10 tests (103 tests).
+  - Team-aware MCMF (`test_mcmf_vrp_team_aware.py`): +2 tests (105 tests).
+  - Dynamic mid-day intercept (`test_dynamic_intercept.py`): +4 tests (109 tests).
+  - Phase 2 Anytime Local Search unit tests (`test_anytime_local_search.py`): +6 tests (115 tests).
+  - Phase 2 Orchestrator integration test (`test_two_phase_fail_safe.py:test_two_phase_orchestrator_runs_anytime_local_search`): +1 test (**Current Baseline: 116 tests PASS 100%**).
+  - **Live Client Sequential Egress Hardening: +5 tests $\to$ Target: 121 tests passing 100%.**
