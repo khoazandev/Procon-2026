@@ -2,7 +2,7 @@ from collections import deque
 from typing import Dict, List, Optional
 from core.map import GameMap
 from core.coordinates import cell_id_to_xy, hex_distance
-from core.agent import AgentState, AgentAction, AgentActionType
+from core.agent import AgentState, AgentAction, AgentActionType, AgentType
 from core.terrain import RoadState, TerrainType
 from mock_server.bots.base_bot import BaseArenaBot
 
@@ -10,7 +10,8 @@ from mock_server.bots.base_bot import BaseArenaBot
 class GreedyCollectorBot(BaseArenaBot):
     """
     GreedyCollectorBot:
-    Finds the nearest accessible Udon spot and moves towards it using BFS.
+    Finds the nearest accessible Udon spot and moves towards it using BFS,
+    strictly respecting terrain step costs and patrol fuel limits.
     """
     def plan_day(
         self,
@@ -27,19 +28,30 @@ class GreedyCollectorBot(BaseArenaBot):
         for aid, agent in agents.items():
             actions: List[AgentAction] = []
             curr = agent.cell_id
+            curr_fuel = agent.fuel
+            used_steps = 0
 
             target = None
             if active_spots:
                 target = min(active_spots, key=lambda s: self._dist(game_map, curr, s))
 
             path = self._bfs(game_map, curr, target) if target is not None else []
-            step_idx = 0
-            while len(actions) < steps:
-                if step_idx < len(path):
-                    actions.append(AgentAction(action_type=AgentActionType.MOVE, target_cell_id=path[step_idx]))
-                    step_idx += 1
-                else:
-                    actions.append(AgentAction(action_type=AgentActionType.WAIT, target_cell_id=None, wait_steps=1))
+            for next_cell in path:
+                cost = game_map.get_movement_cost(curr)
+                if used_steps + cost.steps > steps:
+                    break
+                if agent.agent_type == AgentType.PATROL and curr_fuel < cost.fuel:
+                    break
+                actions.append(AgentAction(action_type=AgentActionType.MOVE, target_cell_id=next_cell))
+                used_steps += cost.steps
+                if agent.agent_type == AgentType.PATROL:
+                    curr_fuel -= cost.fuel
+                curr = next_cell
+
+            while used_steps < steps:
+                actions.append(AgentAction(action_type=AgentActionType.WAIT, target_cell_id=None, wait_steps=1))
+                used_steps += 1
+
             plan[aid] = actions
         return plan
 

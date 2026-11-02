@@ -6,6 +6,7 @@ from core.map import GameMap
 from core.agent import AgentType, AgentState, AgentAction, AgentActionType
 from core.traffic import TrafficTracker
 from core.simulator import SimulationEngine, MatchScore
+from core.match_cache import PreFlightValidator
 from mock_server.replay_manager import MatchReplay, ReplayManager
 
 TEAM_PALETTE = [
@@ -46,6 +47,7 @@ class MultiTeamSimulationEngine:
         self.jam_threshold = jam_threshold
         self.match_seed = match_seed
         self.match_id = match_id or f"match_{int(time.time() * 1000)}"
+        self.disqualified_days: dict[str, set[int]] = {tid: set() for tid in self.team_ids}
 
         self.traffic_tracker = TrafficTracker(congestion_threshold, jam_threshold)
         self.road_cell_ids = {
@@ -63,6 +65,17 @@ class MultiTeamSimulationEngine:
                 match_days=match_days,
                 steps_per_day=self.steps_per_day,
             )
+
+    def _collect_udon_if_present(self, engine: SimulationEngine, agent: AgentState):
+        if agent.agent_type == AgentType.PATROL and agent.cell_id in engine.game_map.spots:
+            spot = engine.game_map.spots[agent.cell_id]
+            if spot.spot_id not in agent.daily_collected_spots and spot.current_stock > 0:
+                spot.current_stock -= 1
+                agent.daily_collected_spots.add(spot.spot_id)
+                agent.daily_collected_chains.add(spot.chain_id)
+                agent.collected_chains.add(spot.chain_id)
+                engine.all_collected_chains.add(spot.chain_id)
+                engine.total_udons_collected += 1
 
     def run_match_with_replay(self, solvers: dict[str, object]) -> Tuple[list[dict], MatchReplay]:
         return self.run_match(solvers, return_replay=True)
@@ -89,8 +102,9 @@ class MultiTeamSimulationEngine:
             # Record initial road states for replay
             road_states_start = {str(k): int(v) for k, v in shared_road_states.items()}
             day_ticks: List[Dict[str, Any]] = []
+            max_day_steps = self.steps_per_day[day - 1]
 
-            # 2. Get plans from all solvers for today
+            # 2. Get plans from all solvers for today and validate via PreFlightValidator
             day_plans: dict[str, dict[int, list[AgentAction]]] = {}
             for team_id, solver in solvers.items():
                 engine = self.team_engines[team_id]
@@ -109,7 +123,7 @@ class MultiTeamSimulationEngine:
                             game_map=engine.game_map,
                             agents=engine.agents,
                             day=day,
-                            steps=self.steps_per_day[day - 1],
+                            steps=max_day_steps,
                             day_road_states=shared_road_states,
                             opponent_positions=opponent_positions,
                         )
@@ -117,36 +131,90 @@ class MultiTeamSimulationEngine:
                     plan = {}
                 elapsed_ms = (time.time() - t0) * 1000
                 engine.total_response_time_ms += elapsed_ms
+
+                valid, _msg = PreFlightValidator.validate_actions(
+                    engine.game_map, engine.agents, plan, max_day_steps
+                )
+                if not valid:
+                    self.disqualified_days[team_id].add(day)
+                    plan = {
+                        aid: [AgentAction(AgentActionType.WAIT, None, wait_steps=max_day_steps)]
+                        for aid in engine.agents
+                    }
                 day_plans[team_id] = plan
 
+            # Track per-agent runtime state for discrete event simulation
+            team_runtime_state: dict[str, dict[int, dict[str, Any]]] = {
+                team_id: {
+                    aid: {
+                        "act_idx": 0,
+                        "busy_until_step": 0,
+                        "pending_target_cell": None,
+                        "current_action": AgentAction(AgentActionType.WAIT, None, wait_steps=1),
+                    }
+                    for aid in self.team_engines[team_id].agents
+                }
+                for team_id in self.team_ids
+            }
+
             # 3. Simulate day step-by-step across all teams and record road stops
-            max_day_steps = self.steps_per_day[day - 1]
             for step in range(max_day_steps):
                 step_traffic_stops: Dict[str, int] = {}
                 step_teams_data: Dict[str, Any] = {}
 
                 for team_id in self.team_ids:
                     engine = self.team_engines[team_id]
-                    plan = day_plans[team_id]
+                    plan = day_plans.get(team_id, {})
+                    rt_agents = team_runtime_state[team_id]
 
-                    # Execute actions
+                    # Phase 1 (Arrival): Process arrivals completing at this step
+                    for agent_id, agent in engine.agents.items():
+                        rt = rt_agents[agent_id]
+                        if rt["pending_target_cell"] is not None and step >= rt["busy_until_step"]:
+                            agent.cell_id = rt["pending_target_cell"]
+                            rt["pending_target_cell"] = None
+                            self._collect_udon_if_present(engine, agent)
+
+                    # Phase 2 (Co-Location Refueling): Refuel patrols co-located with refuel cars
+                    engine.check_and_apply_refueling()
+
+                    # Phase 3 (Dispatch): Dispatch next action for idle agents
                     agents_step_info = []
                     for agent_id, agent in engine.agents.items():
+                        rt = rt_agents[agent_id]
                         acts = plan.get(agent_id, [])
-                        action = acts[step] if step < len(acts) else AgentAction(AgentActionType.WAIT, None)
-                        engine.execute_agent_action(agent_id, action)
+                        if step >= rt["busy_until_step"]:
+                            if rt["act_idx"] < len(acts):
+                                act = acts[rt["act_idx"]]
+                                rt["act_idx"] += 1
+                                if act.action_type == AgentActionType.WAIT:
+                                    w = act.wait_steps if act.wait_steps and act.wait_steps > 0 else 1
+                                    rt["busy_until_step"] = step + w
+                                    rt["current_action"] = act
+                                elif act.action_type == AgentActionType.MOVE:
+                                    cost = engine.game_map.get_movement_cost(agent.cell_id)
+                                    if agent.agent_type == AgentType.PATROL:
+                                        agent.fuel -= cost.fuel
+                                    rt["busy_until_step"] = step + cost.steps
+                                    rt["pending_target_cell"] = act.target_cell_id
+                                    rt["current_action"] = act
+                            else:
+                                rt["busy_until_step"] = step + 1
+                                rt["current_action"] = AgentAction(AgentActionType.WAIT, None, wait_steps=1)
 
+                        agent.busy_until_step = rt["busy_until_step"]
+                        cur_act = rt["current_action"]
                         agents_step_info.append({
                             "agent_id": agent.agent_id,
                             "type": "REFUEL" if agent.agent_type == AgentType.REFUEL else "PATROL",
                             "cell_id": agent.cell_id,
                             "fuel": agent.fuel,
                             "max_fuel": agent.max_fuel,
-                            "action": "MOVE" if action.action_type == AgentActionType.MOVE else "WAIT",
-                            "target_cell_id": action.target_cell_id,
+                            "action": "MOVE" if cur_act.action_type == AgentActionType.MOVE else "WAIT",
+                            "target_cell_id": cur_act.target_cell_id,
                         })
 
-                    # Record road stops for all agents of this team
+                    # Phase 4 (Traffic Stops & Replay Snapshot): Record road stops for all agents of this team
                     for agent in engine.agents.values():
                         if agent.cell_id in self.road_cell_ids:
                             self.traffic_tracker.record_stop(
@@ -173,6 +241,18 @@ class MultiTeamSimulationEngine:
                     "teams": step_teams_data,
                     "traffic_stops": step_traffic_stops,
                 })
+
+            # End-of-Day Final Arrival (step == max_day_steps)
+            for team_id in self.team_ids:
+                engine = self.team_engines[team_id]
+                rt_agents = team_runtime_state[team_id]
+                for agent_id, agent in engine.agents.items():
+                    rt = rt_agents[agent_id]
+                    if rt["pending_target_cell"] is not None and rt["busy_until_step"] <= max_day_steps:
+                        agent.cell_id = rt["pending_target_cell"]
+                        rt["pending_target_cell"] = None
+                        self._collect_udon_if_present(engine, agent)
+                engine.check_and_apply_refueling()
 
             replay_days.append({
                 "day": day,
@@ -256,11 +336,11 @@ class MultiTeamSimulationEngine:
                 "busy_threshold": self.congestion_threshold,
                 "jammed_threshold": self.jam_threshold,
             },
+            teams=replay_teams,
             board={
                 "terrain_grid": [int(t) for t in self.base_map.terrain_grid],
                 "spots": board_spots,
             },
-            teams=replay_teams,
             days=replay_days,
             final_ranking=final_ranking,
         )

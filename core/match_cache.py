@@ -77,6 +77,7 @@ class PreFlightValidator:
                 "max_fuel": a.max_fuel,
                 "agent_type": a.agent_type,
                 "busy_until": 0,
+                "pending_target": None,
                 "act_idx": 0,
             }
             for aid, a in agents.items()
@@ -93,11 +94,21 @@ class PreFlightValidator:
                 if st["cell_id"] in refuel_cells:
                     st["fuel"] = st["max_fuel"]
 
-        # Initial refueling check at step 0
-        apply_co_location_refueling()
+        # 3. Simulate step-by-step across t in range(max_steps + 1)
+        for t in range(max_steps + 1):
+            # 1. Process arrivals completing at tick t
+            for st in fleet_state.values():
+                if st["pending_target"] is not None and st["busy_until"] <= t:
+                    st["cell_id"] = st["pending_target"]
+                    st["pending_target"] = None
 
-        # 3. Simulate step-by-step
-        for t in range(max_steps):
+            # 2. Apply dynamic refueling upon arrival / co-location at tick t
+            apply_co_location_refueling()
+
+            if t == max_steps:
+                break
+
+            # 3. Dispatch next action for idle agents at tick t
             for aid, st in fleet_state.items():
                 act_list = actions.get(aid, [])
                 if st["act_idx"] < len(act_list) and st["busy_until"] <= t:
@@ -127,11 +138,8 @@ class PreFlightValidator:
                                 return False, f"Agent {aid}: Insufficient fuel ({st['fuel']} < {cost.fuel})"
                             st["fuel"] -= cost.fuel
 
-                        st["cell_id"] = target
+                        st["pending_target"] = target
                         st["busy_until"] = t + cost.steps
-
-            # Apply dynamic refueling after moves at step t
-            apply_co_location_refueling()
 
         # Check for unexecuted leftover actions
         for aid, st in fleet_state.items():
@@ -140,4 +148,3 @@ class PreFlightValidator:
                 return False, f"Agent {aid}: Steps exceeded (actions remaining after step {max_steps})"
 
         return True, "Valid"
-

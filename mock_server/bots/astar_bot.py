@@ -11,7 +11,7 @@ class AStarHeuristicBot(BaseArenaBot):
     """
     AStarHeuristicBot:
     Balances collecting Udon with dynamic fuel reserve management based on
-    actual distance to the nearest refuel car.
+    actual distance to the nearest refuel car, respecting step and fuel limits.
     """
     def plan_day(
         self,
@@ -28,21 +28,19 @@ class AStarHeuristicBot(BaseArenaBot):
         for aid, agent in agents.items():
             actions: List[AgentAction] = []
             curr = agent.cell_id
+            curr_fuel = agent.fuel
+            used_steps = 0
 
-            # Dynamic fuel reserve calculation
             dist_to_refuel = (
                 min(self._dist(game_map, curr, r.cell_id) for r in refuel_agents)
                 if refuel_agents else 0
             )
-            # Cost estimate: dist * 2 fuel per plain/road + safety margin 2
             dynamic_reserve = dist_to_refuel * 2 + 2
 
             target = None
             if agent.agent_type == AgentType.PATROL and agent.fuel <= dynamic_reserve and refuel_agents:
-                # Target nearest refuel car for rendezvous
                 target = min(refuel_agents, key=lambda r: self._dist(game_map, curr, r.cell_id)).cell_id
             else:
-                # Target nearest udon spot with stock
                 spots = [cid for cid, s in game_map.spots.items() if s.current_stock > 0]
                 if spots:
                     target = min(spots, key=lambda s: self._dist(game_map, curr, s))
@@ -51,17 +49,29 @@ class AStarHeuristicBot(BaseArenaBot):
 
             path = []
             if target is not None and target != curr:
-                full_path = find_shortest_path_a_star(game_map, curr, target)
+                max_f = curr_fuel if agent.agent_type == AgentType.PATROL else None
+                full_path = find_shortest_path_a_star(game_map, curr, target, max_steps=steps, max_fuel=max_f)
+                if full_path is None:
+                    full_path = find_shortest_path_a_star(game_map, curr, target)
                 if full_path and len(full_path) > 1:
                     path = full_path[1:]
 
-            step_idx = 0
-            while len(actions) < steps:
-                if step_idx < len(path):
-                    actions.append(AgentAction(action_type=AgentActionType.MOVE, target_cell_id=path[step_idx]))
-                    step_idx += 1
-                else:
-                    actions.append(AgentAction(action_type=AgentActionType.WAIT, target_cell_id=None, wait_steps=1))
+            for next_cell in path:
+                cost = game_map.get_movement_cost(curr)
+                if used_steps + cost.steps > steps:
+                    break
+                if agent.agent_type == AgentType.PATROL and curr_fuel < cost.fuel:
+                    break
+                actions.append(AgentAction(action_type=AgentActionType.MOVE, target_cell_id=next_cell))
+                used_steps += cost.steps
+                if agent.agent_type == AgentType.PATROL:
+                    curr_fuel -= cost.fuel
+                curr = next_cell
+
+            while used_steps < steps:
+                actions.append(AgentAction(action_type=AgentActionType.WAIT, target_cell_id=None, wait_steps=1))
+                used_steps += 1
+
             plan[aid] = actions
         return plan
 

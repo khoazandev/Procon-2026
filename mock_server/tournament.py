@@ -3,7 +3,88 @@ import time
 from core.terrain import TerrainType
 from core.agent import AgentType, AgentState, AgentAction, AgentActionType
 from core.simulator import SimulationEngine, MatchScore
+from core.match_cache import PreFlightValidator
 from mock_server.map_generator import generate_benchmark_map
+
+
+def _simulate_day_discrete(
+    engine: SimulationEngine,
+    plan: dict[int, list[AgentAction]],
+    max_day_steps: int,
+) -> None:
+    valid, _msg = PreFlightValidator.validate_actions(
+        engine.game_map, engine.agents, plan, max_day_steps
+    )
+    if not valid:
+        plan = {
+            aid: [AgentAction(AgentActionType.WAIT, None, wait_steps=max_day_steps)]
+            for aid in engine.agents
+        }
+
+    rt_agents = {
+        aid: {
+            "act_idx": 0,
+            "busy_until_step": 0,
+            "pending_target_cell": None,
+        }
+        for aid in engine.agents
+    }
+
+    def collect_udon_if_present(agent: AgentState):
+        if agent.agent_type == AgentType.PATROL and agent.cell_id in engine.game_map.spots:
+            spot = engine.game_map.spots[agent.cell_id]
+            if spot.spot_id not in agent.daily_collected_spots and spot.current_stock > 0:
+                spot.current_stock -= 1
+                agent.daily_collected_spots.add(spot.spot_id)
+                agent.daily_collected_chains.add(spot.chain_id)
+                agent.collected_chains.add(spot.chain_id)
+                engine.all_collected_chains.add(spot.chain_id)
+                engine.total_udons_collected += 1
+
+    for step in range(max_day_steps):
+        # Phase 1: Arrival
+        for agent_id, agent in engine.agents.items():
+            rt = rt_agents[agent_id]
+            if rt["pending_target_cell"] is not None and step >= rt["busy_until_step"]:
+                agent.cell_id = rt["pending_target_cell"]
+                rt["pending_target_cell"] = None
+                collect_udon_if_present(agent)
+
+        # Phase 2: Co-location refueling
+        engine.check_and_apply_refueling()
+
+        # Phase 3: Dispatch
+        for agent_id, agent in engine.agents.items():
+            rt = rt_agents[agent_id]
+            acts = plan.get(agent_id, [])
+            if step >= rt["busy_until_step"]:
+                if rt["act_idx"] < len(acts):
+                    act = acts[rt["act_idx"]]
+                    rt["act_idx"] += 1
+                    if act.action_type == AgentActionType.WAIT:
+                        w = act.wait_steps if act.wait_steps and act.wait_steps > 0 else 1
+                        rt["busy_until_step"] = step + w
+                    elif act.action_type == AgentActionType.MOVE:
+                        cost = engine.game_map.get_movement_cost(agent.cell_id)
+                        if agent.agent_type == AgentType.PATROL:
+                            agent.fuel -= cost.fuel
+                        rt["busy_until_step"] = step + cost.steps
+                        rt["pending_target_cell"] = act.target_cell_id
+                else:
+                    rt["busy_until_step"] = step + 1
+            agent.busy_until_step = rt["busy_until_step"]
+
+        engine.current_step += 1
+
+    # End-of-day final arrival (step == max_day_steps)
+    for agent_id, agent in engine.agents.items():
+        rt = rt_agents[agent_id]
+        if rt["pending_target_cell"] is not None and rt["busy_until_step"] <= max_day_steps:
+            agent.cell_id = rt["pending_target_cell"]
+            rt["pending_target_cell"] = None
+            collect_udon_if_present(agent)
+    engine.check_and_apply_refueling()
+
 
 def run_head_to_head_match(
     solver_a,
@@ -55,6 +136,8 @@ def run_head_to_head_match(
 
     # Run Days
     for day in range(1, num_days + 1):
+        max_day_steps = steps_per_day[day - 1]
+
         # Solver A planning
         t0 = time.time()
         plan_a = solver_a.plan_day(engine_a)
@@ -65,21 +148,9 @@ def run_head_to_head_match(
         plan_b = solver_b.plan_day(engine_b)
         engine_b.total_response_time_ms += (time.time() - t1) * 1000
 
-        # Execute Plan A step-by-step
-        max_plan_len_a = max((len(acts) for acts in plan_a.values()), default=0)
-        for step_idx in range(max_plan_len_a):
-            for agent_id, acts in plan_a.items():
-                if step_idx < len(acts):
-                    engine_a.execute_agent_action(agent_id, acts[step_idx])
-            engine_a.current_step += 1
-
-        # Execute Plan B step-by-step
-        max_plan_len_b = max((len(acts) for acts in plan_b.values()), default=0)
-        for step_idx in range(max_plan_len_b):
-            for agent_id, acts in plan_b.items():
-                if step_idx < len(acts):
-                    engine_b.execute_agent_action(agent_id, acts[step_idx])
-            engine_b.current_step += 1
+        # Execute Plan A and Plan B with discrete step simulation
+        _simulate_day_discrete(engine_a, plan_a, max_day_steps)
+        _simulate_day_discrete(engine_b, plan_b, max_day_steps)
 
         if day < num_days:
             engine_a.advance_day()

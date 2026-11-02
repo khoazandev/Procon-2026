@@ -29,9 +29,10 @@ class SaboteurBot(BaseArenaBot):
         for aid, agent in agents.items():
             actions: List[AgentAction] = []
             curr = agent.cell_id
+            curr_fuel = agent.fuel
+            used_steps = 0
 
             if day == 1 and agent.agent_type == AgentType.REFUEL and road_cells:
-                # Target a prominent road cell and linger
                 target_road = road_cells[aid % len(road_cells)]
                 path = []
                 if target_road != curr:
@@ -39,26 +40,47 @@ class SaboteurBot(BaseArenaBot):
                     if full_path and len(full_path) > 1:
                         path = full_path[1:]
 
-                for p in path[:steps]:
-                    actions.append(AgentAction(action_type=AgentActionType.MOVE, target_cell_id=p))
-                while len(actions) < steps:
+                for next_cell in path:
+                    cost = game_map.get_movement_cost(curr)
+                    if used_steps + cost.steps > steps:
+                        break
+                    actions.append(AgentAction(action_type=AgentActionType.MOVE, target_cell_id=next_cell))
+                    used_steps += cost.steps
+                    curr = next_cell
+
+                while used_steps < steps:
                     actions.append(AgentAction(action_type=AgentActionType.WAIT, target_cell_id=None, wait_steps=1))
+                    used_steps += 1
             else:
-                # Harvest udon
                 spots = [cid for cid, s in game_map.spots.items() if s.current_stock > 0]
                 target = None
                 if spots:
                     target = min(spots, key=lambda s: self._dist(game_map, curr, s))
                 path = []
                 if target is not None and target != curr:
-                    full_path = find_shortest_path_a_star(game_map, curr, target)
+                    max_f = curr_fuel if agent.agent_type == AgentType.PATROL else None
+                    full_path = find_shortest_path_a_star(game_map, curr, target, max_steps=steps, max_fuel=max_f)
+                    if full_path is None:
+                        full_path = find_shortest_path_a_star(game_map, curr, target)
                     if full_path and len(full_path) > 1:
                         path = full_path[1:]
 
-                for p in path[:steps]:
-                    actions.append(AgentAction(action_type=AgentActionType.MOVE, target_cell_id=p))
-                while len(actions) < steps:
+                for next_cell in path:
+                    cost = game_map.get_movement_cost(curr)
+                    if used_steps + cost.steps > steps:
+                        break
+                    if agent.agent_type == AgentType.PATROL and curr_fuel < cost.fuel:
+                        break
+                    actions.append(AgentAction(action_type=AgentActionType.MOVE, target_cell_id=next_cell))
+                    used_steps += cost.steps
+                    if agent.agent_type == AgentType.PATROL:
+                        curr_fuel -= cost.fuel
+                    curr = next_cell
+
+                while used_steps < steps:
                     actions.append(AgentAction(action_type=AgentActionType.WAIT, target_cell_id=None, wait_steps=1))
+                    used_steps += 1
+
             plan[aid] = actions
         return plan
 

@@ -2,6 +2,7 @@ import pytest
 from core.terrain import TerrainType, RoadState
 from core.map import GameMap, UdonSpot
 from core.agent import AgentType, AgentState, AgentActionType
+from core.match_cache import PreFlightValidator
 from mock_server.bots.random_walk_bot import RandomWalkBot
 from mock_server.bots.greedy_bot import GreedyCollectorBot
 from mock_server.bots.astar_bot import AStarHeuristicBot
@@ -22,22 +23,25 @@ def test_random_walk_bot_valid_moves_and_determinism():
     bot1 = RandomWalkBot(name="Random_1", seed=42)
     plan1 = bot1.plan_day(game_map, agents, day=1, steps=10, day_road_states={}, opponent_positions={})
 
-    # Check plan structure
+    # Check plan structure and PreFlightValidator compliance
     assert 1 in plan1 and 2 in plan1
-    assert len(plan1[1]) == 10
-    assert len(plan1[2]) == 10
+    assert 1 <= len(plan1[1]) <= 10
+    assert 1 <= len(plan1[2]) <= 10
+    valid, msg = PreFlightValidator.validate_actions(game_map, agents, plan1, max_steps=10)
+    assert valid, msg
 
     # Determinism check: same seed produces identical plan
     bot2 = RandomWalkBot(name="Random_2", seed=42)
     plan2 = bot2.plan_day(game_map, agents, day=1, steps=10, day_road_states={}, opponent_positions={})
     for aid in [1, 2]:
-        for step in range(10):
+        assert len(plan1[aid]) == len(plan2[aid])
+        for step in range(len(plan1[aid])):
             assert plan1[aid][step].action_type == plan2[aid][step].action_type
             assert plan1[aid][step].target_cell_id == plan2[aid][step].target_cell_id
 
     # Verify no agent steps into POND (cell 9)
     for aid in [1, 2]:
-        for step in range(10):
+        for step in range(len(plan1[aid])):
             assert plan1[aid][step].target_cell_id != 9
 
 
@@ -51,7 +55,9 @@ def test_greedy_collector_bot_targets_spots():
 
     bot = GreedyCollectorBot(name="Greedy")
     plan = bot.plan_day(game_map, agents, day=1, steps=10, day_road_states={}, opponent_positions={})
-    assert len(plan[1]) == 10
+    assert 1 <= len(plan[1]) <= 10
+    valid, msg = PreFlightValidator.validate_actions(game_map, agents, plan, max_steps=10)
+    assert valid, msg
     # First action should move towards cell 15
     assert plan[1][0].action_type == AgentActionType.MOVE
     assert plan[1][0].target_cell_id is not None
@@ -67,6 +73,9 @@ def test_astar_heuristic_bot_dynamic_fuel_recharge():
     }
     bot = AStarHeuristicBot(name="AStar")
     plan = bot.plan_day(game_map, agents, day=1, steps=10, day_road_states={}, opponent_positions={})
+    assert 1 <= len(plan[1]) <= 10
+    valid, msg = PreFlightValidator.validate_actions(game_map, agents, plan, max_steps=10)
+    assert valid, msg
     # Patrol with low fuel (2) must seek rendezvous with refuel car at 0
     assert plan[1][0].action_type == AgentActionType.MOVE
 
@@ -81,7 +90,9 @@ def test_saboteur_bot_targets_roads_on_day_1():
     }
     bot = SaboteurBot(name="Saboteur")
     plan = bot.plan_day(game_map, agents, day=1, steps=10, day_road_states={}, opponent_positions={})
-    assert len(plan[1]) == 10
+    assert 1 <= len(plan[1]) <= 10
+    valid, msg = PreFlightValidator.validate_actions(game_map, agents, plan, max_steps=10)
+    assert valid, msg
     # Refuel car should move to road cell
     assert plan[1][0].action_type == AgentActionType.MOVE
 
@@ -99,4 +110,6 @@ def test_apex_clone_bot():
     bot = ApexCloneBot(name="ApexClone")
     plan = bot.plan_day(game_map, agents, day=1, steps=10, day_road_states={}, opponent_positions={})
     assert 1 in plan and 2 in plan
-    assert len(plan[1]) == 10
+    assert 1 <= len(plan[1]) <= 10
+    valid, msg = PreFlightValidator.validate_actions(game_map, agents, plan, max_steps=10)
+    assert valid, msg
