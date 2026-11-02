@@ -53,7 +53,7 @@ class ApexChampionSolver:
     def set_tactical_mode(self, new_mode: TacticalPlanMode):
         self.mode = new_mode
 
-    def plan_day(self, engine: SimulationEngine) -> Dict[int, List[AgentAction]]:
+    def plan_day(self, engine: SimulationEngine, max_stops_per_patrol: Optional[int] = None) -> Dict[int, List[AgentAction]]:
         game_map = engine.game_map
         max_steps = engine.steps_per_day[engine.current_day - 1]
         patrols = [a for a in engine.agents.values() if a.agent_type == AgentType.PATROL]
@@ -70,7 +70,16 @@ class ApexChampionSolver:
 
         # Tactical Branch 2: Plan Alpha (Multi-Fleet Flying Rendezvous Blitzkrieg)
         if self.mode == TacticalPlanMode.PLAN_ALPHA_BLITZ:
-            return plan_multi_flying_rendezvous(game_map, refuels, patrols, max_steps)
+            return plan_multi_flying_rendezvous(
+                game_map,
+                refuels,
+                patrols,
+                max_steps,
+                all_collected_chains=engine.all_collected_chains,
+                current_day=engine.current_day,
+                match_days=engine.match_days,
+                max_stops_per_patrol=max_stops_per_patrol,
+            )
 
         # Tactical Branch 3: Plan Omega (AlphaZero MCTS Deep Lookahead)
         if self.mode == TacticalPlanMode.PLAN_OMEGA_MCTS:

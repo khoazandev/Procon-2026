@@ -45,6 +45,7 @@ class PreFlightValidator:
     """
     Validates agent actions locally before sending HTTP POST.
     Ensures 0% 400 Bad Request by catching step overruns, fuel starvation, and pond entries.
+    Features lockstep multi-agent space-time simulation with dynamic co-location refueling.
     """
 
     @staticmethod
@@ -54,50 +55,89 @@ class PreFlightValidator:
         actions: Dict[int, List[AgentAction]],
         max_steps: int,
     ) -> Tuple[bool, str]:
+        # 1. Structural and agent ID checks
         for aid, act_list in actions.items():
             if aid not in agents:
                 return False, f"Unknown agent_id {aid}"
-            agent = agents[aid]
-            curr_cell = agent.cell_id
-            curr_fuel = agent.fuel
-            used_steps = 0
-
-            for step_idx, act in enumerate(act_list):
+            for act in act_list:
                 if act.action_type == AgentActionType.WAIT:
                     if act.wait_steps <= 0:
                         return False, f"Agent {aid}: Wait steps must be > 0"
-                    used_steps += act.wait_steps
-                    if used_steps > max_steps:
-                        return False, f"Agent {aid}: Exceeded max_steps ({used_steps} > {max_steps})"
-
                 elif act.action_type == AgentActionType.MOVE:
                     if act.target_cell_id is None:
                         return False, f"Agent {aid}: Target cell is None"
-                    target = act.target_cell_id
-
-                    # Check adjacency
-                    cx, cy = cell_id_to_xy(curr_cell, game_map.width)
-                    tx, ty = cell_id_to_xy(target, game_map.width)
-                    if (tx, ty) not in get_neighbors(cx, cy, game_map.width, game_map.height):
-                        return False, f"Agent {aid}: Target {target} not adjacent to {curr_cell}"
-
-                    # Check Pond
-                    if game_map.terrain_grid[target] == TerrainType.POND:
-                        return False, f"Agent {aid}: Cannot move into POND at cell {target}"
-
-                    # Origin cell cost rule
-                    cost = game_map.get_movement_cost(curr_cell)
-                    used_steps += cost.steps
-                    if used_steps > max_steps:
-                        return False, f"Agent {aid}: Steps exceeded ({used_steps} > {max_steps})"
-
-                    if agent.agent_type == AgentType.PATROL:
-                        if curr_fuel < cost.fuel:
-                            return False, f"Agent {aid}: Insufficient fuel ({curr_fuel} < {cost.fuel})"
-                        curr_fuel -= cost.fuel
-
-                    curr_cell = target
                 else:
                     return False, f"Agent {aid}: Unknown action type {act.action_type}"
 
+        # 2. Setup clone state for lockstep simulation
+        fleet_state = {
+            aid: {
+                "cell_id": a.cell_id,
+                "fuel": a.fuel,
+                "max_fuel": a.max_fuel,
+                "agent_type": a.agent_type,
+                "busy_until": 0,
+                "act_idx": 0,
+            }
+            for aid, a in agents.items()
+        }
+
+        refuel_states = [st for st in fleet_state.values() if st["agent_type"] == AgentType.REFUEL]
+        patrol_states = [st for st in fleet_state.values() if st["agent_type"] == AgentType.PATROL]
+
+        def apply_co_location_refueling():
+            if not refuel_states:
+                return
+            refuel_cells = {st["cell_id"] for st in refuel_states}
+            for st in patrol_states:
+                if st["cell_id"] in refuel_cells:
+                    st["fuel"] = st["max_fuel"]
+
+        # Initial refueling check at step 0
+        apply_co_location_refueling()
+
+        # 3. Simulate step-by-step
+        for t in range(max_steps):
+            for aid, st in fleet_state.items():
+                act_list = actions.get(aid, [])
+                if st["act_idx"] < len(act_list) and st["busy_until"] <= t:
+                    act = act_list[st["act_idx"]]
+                    st["act_idx"] += 1
+
+                    if act.action_type == AgentActionType.WAIT:
+                        w = act.wait_steps
+                        if t + w > max_steps:
+                            return False, f"Agent {aid}: Exceeded max_steps ({t + w} > {max_steps})"
+                        st["busy_until"] = t + w
+
+                    elif act.action_type == AgentActionType.MOVE:
+                        target = act.target_cell_id
+                        if target not in game_map.get_neighbors(st["cell_id"]):
+                            return False, f"Agent {aid}: Target {target} not adjacent to {st['cell_id']}"
+
+                        if game_map.terrain_grid[target] == TerrainType.POND:
+                            return False, f"Agent {aid}: Cannot move into POND at cell {target}"
+
+                        cost = game_map.get_movement_cost(st["cell_id"])
+                        if t + cost.steps > max_steps:
+                            return False, f"Agent {aid}: Steps exceeded ({t + cost.steps} > {max_steps})"
+
+                        if st["agent_type"] == AgentType.PATROL:
+                            if st["fuel"] < cost.fuel:
+                                return False, f"Agent {aid}: Insufficient fuel ({st['fuel']} < {cost.fuel})"
+                            st["fuel"] -= cost.fuel
+
+                        st["cell_id"] = target
+                        st["busy_until"] = t + cost.steps
+
+            # Apply dynamic refueling after moves at step t
+            apply_co_location_refueling()
+
+        # Check for unexecuted leftover actions
+        for aid, st in fleet_state.items():
+            act_list = actions.get(aid, [])
+            if st["act_idx"] < len(act_list):
+                return False, f"Agent {aid}: Steps exceeded (actions remaining after step {max_steps})"
+
         return True, "Valid"
+

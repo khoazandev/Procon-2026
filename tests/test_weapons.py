@@ -24,6 +24,24 @@ def test_flying_rendezvous_coordination():
     assert len(refuel_plan) > 0
     assert len(patrol_plan[1]) > 0
 
+def test_flying_rendezvous_multi_stop_harvesting():
+    w, h = 6, 6
+    grid = [TerrainType.PLAIN] * (w * h)
+    spots = {
+        1: UdonSpot(spot_id=0, cell_id=1, chain_id=0, max_stock=5, current_stock=5),
+        2: UdonSpot(spot_id=1, cell_id=2, chain_id=1, max_stock=5, current_stock=5),
+        3: UdonSpot(spot_id=2, cell_id=3, chain_id=2, max_stock=5, current_stock=5),
+    }
+    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+    patrol = AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12)
+
+    _, patrol_plan = plan_flying_rendezvous(game_map, AgentState(agent_id=0, agent_type=AgentType.REFUEL, cell_id=0, fuel=999, max_fuel=999), [patrol], max_steps=20)
+    targets = [act.target_cell_id for act in patrol_plan[1] if act.action_type == AgentActionType.MOVE]
+    # In multi-stop harvesting, patrol must visit all reachable candidate spots instead of stopping at 1
+    assert 1 in targets
+    assert 2 in targets
+    assert 3 in targets
+
 def test_traffic_sabotage_detection():
     w, h = 10, 10
     grid = [TerrainType.PLAIN] * (w * h)

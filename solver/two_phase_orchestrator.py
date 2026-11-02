@@ -73,19 +73,24 @@ class DailyGoalEvaluator:
         )
         sim_engine.all_collected_chains = copy.copy(engine.all_collected_chains)
 
-        # Execute actions: simulate Refuel units first so they reach positions before Patrol moves
-        sorted_aids = sorted(
-            plan.keys(),
-            key=lambda aid: (
-                0 if aid in sim_agents and sim_agents[aid].agent_type == AgentType.REFUEL else 1
-            ),
-        )
-        for aid in sorted_aids:
-            if aid not in sim_agents:
-                continue
-            for act in plan[aid]:
-                sim_engine.current_step = sim_agents[aid].busy_until_step
-                sim_engine.execute_agent_action(aid, act)
+        # Execute actions synchronously in space-time across all agents
+        max_day_steps = sim_engine.steps_per_day[0]
+        act_ptrs = {aid: 0 for aid in sim_agents}
+        for a in sim_agents.values():
+            a.busy_until_step = 0
+
+        # Check initial refueling
+        sim_engine.check_and_apply_refueling()
+
+        for t in range(max_day_steps):
+            sim_engine.current_step = t
+            for aid, agent in sim_agents.items():
+                if aid in plan and act_ptrs[aid] < len(plan[aid]):
+                    if agent.busy_until_step <= t:
+                        act = plan[aid][act_ptrs[aid]]
+                        act_ptrs[aid] += 1
+                        sim_engine.execute_agent_action(aid, act)
+            sim_engine.check_and_apply_refueling()
 
         # Count collected chains
         collected_chains = set()
@@ -114,9 +119,12 @@ class TwoPhaseOrchestrator:
     def __init__(self, fast_solver: Optional[ApexChampionSolver] = None):
         self.fast_solver = fast_solver or ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ)
 
-    def run_phase_1(self, engine: SimulationEngine) -> Dict[int, List[AgentAction]]:
+    def run_phase_1(self, engine: SimulationEngine, max_stops_per_patrol: int = 1) -> Dict[int, List[AgentAction]]:
         """Instant sub-millisecond execution for Safety Lock."""
-        base_plan = self.fast_solver.plan_day(engine)
+        try:
+            base_plan = self.fast_solver.plan_day(engine, max_stops_per_patrol=max_stops_per_patrol)
+        except TypeError:
+            base_plan = self.fast_solver.plan_day(engine)
         return CrossDayPositioner.extend_daily_plans(
             game_map=engine.game_map,
             agents=engine.agents,

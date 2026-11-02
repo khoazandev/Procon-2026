@@ -122,3 +122,87 @@ def test_client_declare_roles():
     assert len(refuels) == 1
     # Agent 1 is at cell 54 (adjacent to 55), so it should be the refuel agent
     assert refuels[0]["agent_id"] == 1
+
+
+def test_preflight_validator_space_time_rendezvous():
+    from core.match_cache import PreFlightValidator
+    from core.agent import AgentAction, AgentActionType
+    w, h = 4, 4
+    grid = [TerrainType.PLAIN] * (w * h)
+    game_map = GameMap(width=w, height=h, terrain_grid=grid)
+
+    # Patrol has only 2 initial fuel (max 12), needs 4 fuel to make 4 moves
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=2, max_fuel=12),
+        1: AgentState(agent_id=1, agent_type=AgentType.REFUEL, cell_id=1, fuel=100, max_fuel=100),
+    }
+
+    # Case A: Co-location Rendezvous at cell 4 at step 2
+    # Agent 0: 0 -> 4 -> 5 -> 6 -> 7
+    # Agent 1: 1 -> 4 -> wait
+    plans_rendezvous = {
+        0: [
+            AgentAction(AgentActionType.MOVE, target_cell_id=4),  # t=0..2, fuel: 2->1
+            AgentAction(AgentActionType.MOVE, target_cell_id=5),  # t=2..4, refueled to 12 at t=2, fuel: 12->11
+            AgentAction(AgentActionType.MOVE, target_cell_id=6),  # t=4..6, fuel: 11->10
+            AgentAction(AgentActionType.MOVE, target_cell_id=7),  # t=6..8, fuel: 10->9
+        ],
+        1: [
+            AgentAction(AgentActionType.MOVE, target_cell_id=4),  # t=0..2, meets agent 0 at cell 4!
+            AgentAction(AgentActionType.WAIT, wait_steps=6),
+        ],
+    }
+    valid_a, msg_a = PreFlightValidator.validate_actions(game_map, agents, plans_rendezvous, max_steps=10)
+    assert valid_a is True, f"Expected valid rendezvous but got: {msg_a}"
+
+    # Case B: Missed Rendezvous (Agent 1 moves to cell 5 instead of 4 at t=0, so no refuel at cell 4)
+    # Agent 0 runs out of fuel when attempting move 3 (cell 5 -> 6)
+    plans_missed = {
+        0: [
+            AgentAction(AgentActionType.MOVE, target_cell_id=4),  # t=0..2, fuel: 2->1
+            AgentAction(AgentActionType.MOVE, target_cell_id=5),  # t=2..4, fuel: 1->0
+            AgentAction(AgentActionType.MOVE, target_cell_id=6),  # t=4..6, fuel 0 < 1 -> FAILS
+        ],
+        1: [
+            AgentAction(AgentActionType.MOVE, target_cell_id=2),  # moves away from agent 0
+            AgentAction(AgentActionType.WAIT, wait_steps=6),
+        ],
+    }
+    valid_b, msg_b = PreFlightValidator.validate_actions(game_map, agents, plans_missed, max_steps=10)
+    assert valid_b is False
+    assert "FUEL" in msg_b.upper()
+
+
+def test_daily_goal_evaluator_space_time_rendezvous():
+    from solver.two_phase_orchestrator import DailyGoalEvaluator
+    from core.agent import AgentAction, AgentActionType
+    w, h = 4, 4
+    grid = [TerrainType.PLAIN] * (w * h)
+    spots = {
+        7: UdonSpot(spot_id=0, cell_id=7, chain_id=0, max_stock=2, current_stock=2)
+    }
+    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=2, max_fuel=12),
+        1: AgentState(agent_id=1, agent_type=AgentType.REFUEL, cell_id=1, fuel=100, max_fuel=100),
+    }
+    engine = SimulationEngine(game_map, agents, match_days=1, steps_per_day=[10])
+
+    plans_rendezvous = {
+        0: [
+            AgentAction(AgentActionType.MOVE, target_cell_id=4),
+            AgentAction(AgentActionType.MOVE, target_cell_id=5),
+            AgentAction(AgentActionType.MOVE, target_cell_id=6),
+            AgentAction(AgentActionType.MOVE, target_cell_id=7),
+        ],
+        1: [
+            AgentAction(AgentActionType.MOVE, target_cell_id=4),
+            AgentAction(AgentActionType.WAIT, wait_steps=6),
+        ],
+    }
+
+    all_met, chains, udons = DailyGoalEvaluator.evaluate(engine, plans_rendezvous)
+    assert all_met is True
+    assert chains == 1
+    assert udons == 1

@@ -6,9 +6,10 @@ from core.simulator import SimulationEngine
 from core.agent import AgentType, AgentAction, AgentActionType, AgentState
 from core.map import GameMap, UdonSpot
 from core.terrain import TerrainType
+from core.coordinates import cell_id_to_xy, hex_distance
 from solver.pathfinding import find_shortest_path_a_star
 from solver.clustering import partition_chains_across_days, assign_daily_chains_to_patrols
-from solver.flying_rendezvous import plan_flying_rendezvous
+from solver.flying_rendezvous import plan_multi_flying_rendezvous, plan_flying_rendezvous
 
 @dataclass
 class StrategyGenome:
@@ -100,9 +101,12 @@ class ParameterizedEvolutionarySolver:
             team_daily_collected_chains.update(visited_chains)
 
         # 3. Plan Refueling Cars
-        for refuel in refuels:
-            refuel_actions, _ = plan_flying_rendezvous(game_map, refuel, patrols, max_steps)
-            agent_plans[refuel.agent_id] = refuel_actions
+        if refuels:
+            refuel_plans = plan_multi_flying_rendezvous(game_map, refuels, patrols, max_steps)
+            for refuel in refuels:
+                agent_plans[refuel.agent_id] = refuel_plans.get(
+                    refuel.agent_id, [AgentAction(AgentActionType.WAIT, wait_steps=1)]
+                )
 
         return agent_plans
 
@@ -118,8 +122,10 @@ class ParameterizedEvolutionarySolver:
         curr_cell = patrol.cell_id
         curr_fuel = patrol.fuel
         used_steps = 0
+        w = game_map.width
 
         unvisited = list(candidate_spots)
+        path_cache: dict[tuple[int, int], list[int]] = {}
 
         while unvisited and used_steps < max_steps:
             best_spot = None
@@ -127,9 +133,19 @@ class ParameterizedEvolutionarySolver:
             best_utility = -float("inf")
             best_steps = 0
             best_fuel = 0
+            cx, cy = cell_id_to_xy(curr_cell, w)
 
             for spot in unvisited:
-                path = find_shortest_path_a_star(game_map, curr_cell, spot.cell_id)
+                sx, sy = cell_id_to_xy(spot.cell_id, w)
+                d = hex_distance(cx, cy, sx, sy)
+                if d > curr_fuel or used_steps + d > max_steps:
+                    continue
+
+                pair_key = (curr_cell, spot.cell_id)
+                if pair_key not in path_cache:
+                    path_cache[pair_key] = find_shortest_path_a_star(game_map, curr_cell, spot.cell_id)
+                path = path_cache[pair_key]
+
                 if path and len(path) > 1:
                     path_steps = 0
                     path_fuel = 0
