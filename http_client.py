@@ -311,12 +311,62 @@ class ProconHTTPClient:
             "meta": {**meta1, **meta2},
         }
 
-    def play_live_match(self):
-        """Full automated match loop."""
+    def play_live_match(self) -> Dict[str, Any]:
+        """Full automated multi-day live match execution loop."""
         print(f"📡 Connecting to Procon Server at {self.config.server_url} (Match ID: {self.config.match_id})...")
         match_info = self.fetch_match_info()
         print("✅ Match configuration received successfully!")
-        return match_info
+
+        roles_declared = []
+        if "terrain_grid" in match_info and "agents" in match_info:
+            roles_declared = self.procon_client.declare_initial_agent_roles(match_info)
+            try:
+                self.declare_agents(roles_declared)
+            except Exception:
+                pass
+            self.procon_client.load_from_server_json(match_info)
+
+        match_days = int(
+            match_info.get(
+                "match_days",
+                self.procon_client.engine.match_days if self.procon_client.engine else 1,
+            )
+        )
+        daily_results: List[Dict[str, Any]] = []
+
+        for day in range(1, match_days + 1):
+            day_state = match_info if day == 1 else None
+            if day > 1:
+                try:
+                    day_state = self.fetch_match_info()
+                    if (
+                        day_state is not None
+                        and "terrain_grid" in day_state
+                        and self.procon_client.engine is not None
+                    ):
+                        prev_chains = set(self.procon_client.engine.all_collected_chains)
+                        prev_daily_sum = self.procon_client.engine.daily_unique_chains_sum
+                        prev_udons = self.procon_client.engine.total_udons_collected
+                        self.procon_client.load_from_server_json(day_state)
+                        self.procon_client.engine.all_collected_chains = prev_chains
+                        self.procon_client.engine.daily_unique_chains_sum = prev_daily_sum
+                        self.procon_client.engine.total_udons_collected = prev_udons
+                        self.procon_client.engine.current_day = day
+                except Exception:
+                    day_state = self.procon_client.latest_payload
+
+            if self.procon_client.engine is not None:
+                self.procon_client.engine.current_day = day
+
+            res = self.play_turn_two_phase(day=day, match_state=day_state)
+            daily_results.append(res)
+
+        return {
+            "match_id": self.config.match_id,
+            "match_days": match_days,
+            "roles_declared": roles_declared,
+            "daily_results": daily_results,
+        }
 
 if __name__ == "__main__":
     print("🚀 Procon-2026 Production HTTP REST Client initialized.")

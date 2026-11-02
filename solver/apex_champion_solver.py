@@ -1,7 +1,10 @@
 from enum import Enum
+import copy
 from typing import Optional, Dict, List
+from core.map import GameMap
 from core.simulator import SimulationEngine
 from core.agent import AgentType, AgentAction, AgentActionType, AgentState
+from core.match_cache import PreFlightValidator
 from solver.flying_rendezvous import plan_multi_flying_rendezvous
 from solver.traffic_sabotage import detect_chokepoints_and_plan_sabotage, plan_sabotage_route
 from solver.mcmf_vrp_optimizer import solve_mcmf_vrp_daily_plan
@@ -84,8 +87,78 @@ class ApexChampionSolver:
         # Tactical Branch 3: Plan Omega (AlphaZero MCTS Deep Lookahead)
         if self.mode == TacticalPlanMode.PLAN_OMEGA_MCTS:
             step_actions = self.mcts_engine.run_mcts_search(engine)
-            # Expand into daily trajectories
-            return {aid: [act] for aid, act in step_actions.items()}
+            sim_spots = {cid: copy.copy(spot) for cid, spot in game_map.spots.items()}
+            sim_map = GameMap(
+                width=game_map.width,
+                height=game_map.height,
+                terrain_grid=game_map.terrain_grid,
+                spots=sim_spots,
+                road_states=dict(game_map.road_states),
+            )
+            sim_agents = {
+                aid: AgentState(
+                    agent_id=a.agent_id,
+                    agent_type=a.agent_type,
+                    cell_id=a.cell_id,
+                    fuel=a.fuel,
+                    max_fuel=a.max_fuel,
+                    busy_until_step=a.busy_until_step,
+                    daily_collected_spots=set(a.daily_collected_spots),
+                    daily_collected_chains=set(a.daily_collected_chains),
+                    collected_chains=set(a.collected_chains),
+                )
+                for aid, a in engine.agents.items()
+            }
+            sim_engine = SimulationEngine(
+                game_map=sim_map,
+                agents=sim_agents,
+                match_days=engine.match_days,
+                steps_per_day=list(engine.steps_per_day),
+            )
+            sim_engine.current_day = engine.current_day
+            sim_engine.all_collected_chains = set(engine.all_collected_chains)
+
+            opening_plan: Dict[int, List[AgentAction]] = {}
+            used_steps: Dict[int, int] = {}
+            for aid, act in step_actions.items():
+                agent = sim_engine.agents[aid]
+                if act.action_type == AgentActionType.MOVE and act.target_cell_id is not None:
+                    cost = sim_map.get_movement_cost(agent.cell_id)
+                    ok, _ = sim_engine.execute_agent_action(aid, act)
+                    if ok:
+                        opening_plan[aid] = [act]
+                        used_steps[aid] = cost.steps
+                    else:
+                        opening_plan[aid] = [AgentAction(AgentActionType.WAIT, wait_steps=1)]
+                        used_steps[aid] = 1
+                else:
+                    w_steps = max(1, min(act.wait_steps, max_steps))
+                    opening_plan[aid] = [AgentAction(AgentActionType.WAIT, wait_steps=w_steps)]
+                    used_steps[aid] = w_steps
+
+            rem_steps = max_steps - max(used_steps.values(), default=1)
+            if rem_steps >= 1:
+                sim_patrols = [a for a in sim_engine.agents.values() if a.agent_type == AgentType.PATROL]
+                sim_refuels = [a for a in sim_engine.agents.values() if a.agent_type == AgentType.REFUEL]
+                continuation = plan_multi_flying_rendezvous(
+                    sim_map,
+                    sim_refuels,
+                    sim_patrols,
+                    rem_steps,
+                    all_collected_chains=sim_engine.all_collected_chains,
+                    current_day=engine.current_day,
+                    match_days=engine.match_days,
+                    max_stops_per_patrol=max_stops_per_patrol,
+                )
+                combined_plan = {
+                    aid: opening_plan.get(aid, []) + continuation.get(aid, [])
+                    for aid in engine.agents
+                }
+                valid, _ = PreFlightValidator.validate_actions(game_map, engine.agents, combined_plan, max_steps)
+                if valid:
+                    return combined_plan
+
+            return opening_plan
 
         # Tactical Branch 4: Plan Charlie / Standard Evolved Baseline
         return self.base_solver.plan_day(engine)

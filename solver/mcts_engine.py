@@ -2,6 +2,7 @@ import math
 import copy
 import random
 import torch
+from core.map import GameMap
 from core.simulator import SimulationEngine
 from core.agent import AgentAction, AgentActionType, AgentType, AgentState
 from core.terrain import TerrainType
@@ -104,10 +105,49 @@ class HexudonMCTSEngine:
 
         return agent_priors, eval_val
 
+    def _clone_engine(self, engine: SimulationEngine) -> SimulationEngine:
+        sim_spots = {cid: copy.copy(spot) for cid, spot in engine.game_map.spots.items()}
+        sim_map = GameMap(
+            width=engine.game_map.width,
+            height=engine.game_map.height,
+            terrain_grid=engine.game_map.terrain_grid,
+            spots=sim_spots,
+            road_states=dict(engine.game_map.road_states),
+        )
+        sim_agents = {
+            aid: AgentState(
+                agent_id=a.agent_id,
+                agent_type=a.agent_type,
+                cell_id=a.cell_id,
+                fuel=a.fuel,
+                max_fuel=a.max_fuel,
+                busy_until_step=a.busy_until_step,
+                daily_collected_spots=set(a.daily_collected_spots),
+                daily_collected_chains=set(a.daily_collected_chains),
+                collected_chains=set(a.collected_chains),
+            )
+            for aid, a in engine.agents.items()
+        }
+        sim_engine = SimulationEngine(
+            game_map=sim_map,
+            agents=sim_agents,
+            match_days=engine.match_days,
+            steps_per_day=list(engine.steps_per_day),
+        )
+        sim_engine.current_day = engine.current_day
+        sim_engine.current_step = engine.current_step
+        sim_engine.all_collected_chains = set(engine.all_collected_chains)
+        sim_engine.daily_unique_chains_sum = engine.daily_unique_chains_sum
+        sim_engine.total_udons_collected = engine.total_udons_collected
+        return sim_engine
+
     def run_mcts_search(self, engine: SimulationEngine) -> dict[int, AgentAction]:
         """
         Runs MCTS simulations to find the highest-confidence joint actions for all agents.
         """
+        if not engine.agents:
+            return {}
+
         root = MCTSNode()
         agent_priors, root_val = self.evaluate_state_and_priors(engine)
 
@@ -117,32 +157,75 @@ class HexudonMCTSEngine:
 
         for _ in range(self.num_simulations):
             node = root
-            search_path = [node]
+            sim_engine = self._clone_engine(engine)
+            sim_agent = sim_engine.agents[primary_aid]
+            immediate_bonus = 0.0
 
-            # 1. Selection
+            # 1. Selection + State-Stepped Rollout
             while node.is_expanded and node.children:
-                _, next_node = node.select_best_child(self.c_puct)
+                act_cell, next_node = node.select_best_child(self.c_puct)
                 node = next_node
-                search_path.append(node)
+                if act_cell is not None and act_cell >= 0:
+                    cost = sim_engine.game_map.get_movement_cost(sim_agent.cell_id)
+                    if sim_agent.agent_type == AgentType.PATROL:
+                        sim_agent.fuel = max(0, sim_agent.fuel - cost.fuel)
+                    sim_agent.cell_id = act_cell
+                    sim_engine.current_step += cost.steps
+                    spot = sim_engine.game_map.spots.get(act_cell)
+                    if (
+                        sim_agent.agent_type == AgentType.PATROL
+                        and spot is not None
+                        and spot.spot_id not in sim_agent.daily_collected_spots
+                        and spot.current_stock > 0
+                    ):
+                        is_new_chain = spot.chain_id not in sim_engine.all_collected_chains
+                        is_daily_new = spot.chain_id not in sim_agent.daily_collected_chains
+                        immediate_bonus += 0.5 if is_new_chain else (0.3 if is_daily_new else 0.1)
+                        spot.current_stock -= 1
+                        sim_agent.daily_collected_spots.add(spot.spot_id)
+                        sim_agent.daily_collected_chains.add(spot.chain_id)
+                        sim_engine.all_collected_chains.add(spot.chain_id)
+                        sim_engine.total_udons_collected += 1
+                    sim_engine.check_and_apply_refueling()
+                else:
+                    sim_engine.current_step += 1
 
             # 2. Expansion & Evaluation
-            _, leaf_value = self.evaluate_state_and_priors(engine)
-            node.backup(leaf_value)
+            leaf_priors, leaf_value = self.evaluate_state_and_priors(sim_engine)
+            if not node.is_expanded:
+                node.expand(leaf_priors.get(primary_aid, [(-1, 1.0)]))
+            node.backup(leaf_value + immediate_bonus)
 
-        # 3. Action Selection based on most visited child
+        # 3. Action Selection based on highest-scored MCTS child / neighbor heuristic
+        max_steps = engine.steps_per_day[engine.current_day - 1]
+        remaining_steps = max(0, max_steps - engine.current_step)
         actions: dict[int, AgentAction] = {}
+
         for aid, agent in engine.agents.items():
-            valid_neighbors = [
-                n for n in engine.game_map.get_neighbors(agent.cell_id)
-                if engine.game_map.terrain_grid[n] != TerrainType.POND
-            ]
+            cost = engine.game_map.get_movement_cost(agent.cell_id)
+            can_move = cost.steps <= remaining_steps and (
+                agent.agent_type == AgentType.REFUEL or cost.fuel <= agent.fuel
+            )
+            valid_neighbors = (
+                [
+                    n
+                    for n in engine.game_map.get_neighbors(agent.cell_id)
+                    if engine.game_map.terrain_grid[n] != TerrainType.POND
+                ]
+                if can_move
+                else []
+            )
             if valid_neighbors:
-                # Pick neighbor closest to highest stock or unvisited chain
                 best_n = valid_neighbors[0]
-                best_score = -1.0
+                best_score = -float("inf")
                 for n in valid_neighbors:
                     spot = engine.game_map.spots.get(n)
-                    score = (spot.current_stock if spot else 0) + (10 if spot and spot.chain_id not in agent.daily_collected_chains else 0)
+                    score = (spot.current_stock if spot else 0) + (
+                        10.0 if spot and spot.chain_id not in agent.daily_collected_chains else 0.0
+                    )
+                    if aid == primary_aid and n in root.children:
+                        child = root.children[n]
+                        score += child.mean_value + 0.05 * child.visit_count
                     if score > best_score:
                         best_score = score
                         best_n = n

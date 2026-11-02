@@ -22,12 +22,12 @@ from core.simulator import SimulationEngine
 from mock_server.map_generator import generate_benchmark_map
 from solver.state_encoder import encode_game_state_to_tensor
 from solver.neural_net import HexudonDualHeadNet
-from solver.lns_solver import LNSSolver
+from solver.apex_champion_solver import ApexChampionSolver
 
 def collect_training_samples(num_episodes: int = 20) -> list[tuple[torch.Tensor, int, float]]:
     print(f"[*] Generating training data from {num_episodes} self-play episodes...")
     samples = []
-    solver = LNSSolver(time_budget_sec=0.05)
+    solver = ApexChampionSolver()
 
     for ep in range(num_episodes):
         w = random.choice([10, 12, 16])
