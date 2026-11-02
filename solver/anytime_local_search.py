@@ -286,6 +286,7 @@ def try_cross_patrol_rebalance(
     dist_matrix: Dict[Tuple[int, int], PathEntry],
     max_steps: int,
     max_fuel: int = 12,
+    patrol_max_fuels: Optional[Dict[int, int]] = None,
 ) -> Optional[Tuple[int, int, List[int], List[int]]]:
     """
     Operator 3: Cross-Patrol Load Rebalancing.
@@ -303,6 +304,7 @@ def try_cross_patrol_rebalance(
         if len(donor_tour) < 3:
             continue
         donor_steps_old, _ = evaluate_tour_cost(donor_tour, dist_matrix)
+        d_max_fuel = patrol_max_fuels.get(donor_id, max_fuel) if patrol_max_fuels else max_fuel
 
         for receiver_id in pids:
             if receiver_id == donor_id:
@@ -310,16 +312,17 @@ def try_cross_patrol_rebalance(
             receiver_tour = tours[receiver_id]
             receiver_steps_old, _ = evaluate_tour_cost(receiver_tour, dist_matrix)
             old_combined_steps = donor_steps_old + receiver_steps_old
+            r_max_fuel = patrol_max_fuels.get(receiver_id, max_fuel) if patrol_max_fuels else max_fuel
 
             for idx in range(1, len(donor_tour)):
                 spot_to_move = donor_tour[idx]
                 new_donor_tour = donor_tour[:idx] + donor_tour[idx + 1:]
                 donor_steps, donor_fuel = evaluate_tour_cost(new_donor_tour, dist_matrix)
-                if donor_fuel > max_fuel or donor_steps > max_steps:
+                if donor_fuel > d_max_fuel or donor_steps > max_steps:
                     continue
 
                 new_receiver_tour = try_insert_spot(
-                    receiver_tour, spot_to_move, dist_matrix, max_steps, max_fuel
+                    receiver_tour, spot_to_move, dist_matrix, max_steps, r_max_fuel
                 )
                 if new_receiver_tour is not None:
                     receiver_steps, receiver_fuel = evaluate_tour_cost(new_receiver_tour, dist_matrix)
@@ -387,6 +390,7 @@ class AnytimeLocalSearchOptimizer:
         best_plan: Optional[Dict[int, List[Any]]] = None
 
         current_tours = self._extract_tours_from_base_plans(local_patrols, local_base_plans)
+        patrol_fuels = {p.agent_id: p.fuel for p in local_patrols}
         all_spots = [cid for cid, s in self.game_map.spots.items() if s.current_stock > 0]
 
         rng = random.Random(42)
@@ -417,7 +421,11 @@ class AnytimeLocalSearchOptimizer:
                 eligible_pids = [pid for pid, t in candidate_tours.items() if len(t) >= 4]
                 if eligible_pids:
                     chosen_pid = rng.choice(eligible_pids)
-                    untangled = try_two_opt_swap(candidate_tours[chosen_pid], self.dist_matrix)
+                    untangled = try_two_opt_swap(
+                        candidate_tours[chosen_pid],
+                        self.dist_matrix,
+                        max_fuel=patrol_fuels.get(chosen_pid, 12),
+                    )
                     if untangled is not None:
                         candidate_tours[chosen_pid] = untangled
                         mutated = True
@@ -428,13 +436,24 @@ class AnytimeLocalSearchOptimizer:
                 if unvisited and local_patrols:
                     chosen_spot = rng.choice(unvisited)
                     chosen_pid = rng.choice([p.agent_id for p in local_patrols])
-                    new_tour = try_insert_spot(candidate_tours[chosen_pid], chosen_spot, self.dist_matrix, max_steps)
+                    new_tour = try_insert_spot(
+                        candidate_tours[chosen_pid],
+                        chosen_spot,
+                        self.dist_matrix,
+                        max_steps,
+                        max_fuel=patrol_fuels.get(chosen_pid, 12),
+                    )
                     if new_tour is not None:
                         candidate_tours[chosen_pid] = new_tour
                         mutated = True
             else:
                 # Cross-patrol rebalance
-                rebal = try_cross_patrol_rebalance(candidate_tours, self.dist_matrix, max_steps)
+                rebal = try_cross_patrol_rebalance(
+                    candidate_tours,
+                    self.dist_matrix,
+                    max_steps,
+                    patrol_max_fuels=patrol_fuels,
+                )
                 if rebal is not None:
                     d_id, r_id, d_tour, r_tour = rebal
                     candidate_tours[d_id] = d_tour
@@ -453,4 +472,3 @@ class AnytimeLocalSearchOptimizer:
                     current_tours = candidate_tours
 
         return best_plan
-

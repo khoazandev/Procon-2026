@@ -104,7 +104,9 @@ def solve_mcmf_vrp_daily_plan(
 
     for p_idx, p in enumerate(patrols):
         for s_idx, s in enumerate(available_spots):
-            path = find_shortest_path_a_star(game_map, p.cell_id, s.cell_id)
+            path = find_shortest_path_a_star(
+                game_map, p.cell_id, s.cell_id, max_steps=max_steps, max_fuel=p.fuel
+            )
             if path and len(path) > 1:
                 p_steps = sum(game_map.get_movement_cost(c).steps for c in path[:-1])
                 p_fuel = sum(game_map.get_movement_cost(c).fuel for c in path[:-1])
@@ -195,7 +197,9 @@ def solve_mcmf_vrp_daily_plan(
             for s_idx, s in enumerate(available_spots):
                 if s_idx in assigned_spots_indices:
                     continue
-                path = find_shortest_path_a_star(game_map, curr_cell, s.cell_id)
+                path = find_shortest_path_a_star(
+                    game_map, curr_cell, s.cell_id, max_steps=rem_steps, max_fuel=rem_fuel
+                )
                 if path and len(path) > 1:
                     p_steps = sum(game_map.get_movement_cost(c).steps for c in path[:-1])
                     p_fuel = sum(game_map.get_movement_cost(c).fuel for c in path[:-1])

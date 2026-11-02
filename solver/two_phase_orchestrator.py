@@ -119,10 +119,11 @@ class TwoPhaseOrchestrator:
     def __init__(self, fast_solver: Optional[ApexChampionSolver] = None):
         self.fast_solver = fast_solver or ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ)
 
-    def run_phase_1(self, engine: SimulationEngine, max_stops_per_patrol: int = 1) -> Dict[int, List[AgentAction]]:
+    def run_phase_1(self, engine: SimulationEngine, max_stops_per_patrol: Optional[int] = None) -> Dict[int, List[AgentAction]]:
         """Instant sub-millisecond execution for Safety Lock."""
+        stops_limit = 3 if max_stops_per_patrol is None else max_stops_per_patrol
         try:
-            base_plan = self.fast_solver.plan_day(engine, max_stops_per_patrol=max_stops_per_patrol)
+            base_plan = self.fast_solver.plan_day(engine, max_stops_per_patrol=stops_limit)
         except TypeError:
             base_plan = self.fast_solver.plan_day(engine)
         return CrossDayPositioner.extend_daily_plans(
@@ -159,7 +160,8 @@ class TwoPhaseOrchestrator:
                 local_engine = copy.deepcopy(engine)
                 start_t = time.perf_counter()
                 best_cand = None
-                best_c_score = (base_chains, base_udons)
+                base_actions_count = sum(len(acts) for acts in base_plan.values())
+                best_c_score = (base_chains, base_udons, -base_actions_count)
 
                 while not stop_event.is_set():
                     if time.perf_counter() - start_t > time_budget_sec:
@@ -175,15 +177,17 @@ class TwoPhaseOrchestrator:
                             base_plans=cand,
                         )
                         _, c_chains, c_udons = DailyGoalEvaluator.evaluate(engine, cand)
-                        if (c_chains, c_udons) > best_c_score:
-                            best_c_score = (c_chains, c_udons)
+                        c_actions_count = sum(len(acts) for acts in cand.values())
+                        c_score = (c_chains, c_udons, -c_actions_count)
+                        if c_score > best_c_score:
+                            best_c_score = c_score
                             best_cand = cand
                             improved_plan_container[0] = cand
                     except Exception:
                         break
                     time.sleep(0.005)
 
-                if best_cand is not None and best_c_score > (base_chains, base_udons):
+                if best_cand is not None and best_c_score > (base_chains, base_udons, -base_actions_count):
                     improved_plan_container[0] = best_cand
             else:
                 from solver.anytime_local_search import (
@@ -209,8 +213,19 @@ class TwoPhaseOrchestrator:
                     stop_event=stop_event,
                 )
                 if improved is not None:
+                    from solver.dynamic_intercept_planner import plan_dynamic_intercepts
                     full_cand = dict(base_plan)
                     full_cand.update(improved)
+                    refuels = [a for a in engine.agents.values() if a.agent_type == AgentType.REFUEL]
+                    if refuels:
+                        refuel_plans = plan_dynamic_intercepts(
+                            game_map=engine.game_map,
+                            refuels=refuels,
+                            patrols=patrols,
+                            patrol_plans=full_cand,
+                            max_steps=max_steps,
+                        )
+                        full_cand.update(refuel_plans)
                     extended = CrossDayPositioner.extend_daily_plans(
                         game_map=engine.game_map,
                         agents=engine.agents,

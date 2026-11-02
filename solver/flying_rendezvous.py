@@ -51,7 +51,7 @@ def plan_multi_flying_rendezvous(
         team_claimed_spots.update(p.daily_collected_spots)
 
     # Memoized path cache for this planning step
-    path_cache: Dict[Tuple[int, int], Optional[List[int]]] = {}
+    path_cache: Dict[Tuple[int, int, int], Optional[List[int]]] = {}
 
     # 1. Multi-Stop Chained Hunting for Patrols
     for p in patrols:
@@ -70,11 +70,13 @@ def plan_multi_flying_rendezvous(
             candidates = []
 
             for s in game_map.spots.values():
-                if s.current_stock <= 0 or s.spot_id in visited_spots_this_day:
+                if s.current_stock <= 0 or s.spot_id in visited_spots_this_day or s.spot_id in team_claimed_spots:
                     continue
 
                 sx, sy = cell_id_to_xy(s.cell_id, w)
                 d = hex_distance(cx, cy, sx, sy)
+                if stops_count >= 1 and d > 2:
+                    continue
                 if curr_step + d > max_steps or d > curr_fuel:
                     continue
 
@@ -105,9 +107,15 @@ def plan_multi_flying_rendezvous(
 
             # Evaluate top candidate spots via A*
             for _, d, s in candidates[:2]:
-                pair_key = (curr_cell, s.cell_id)
+                pair_key = (curr_cell, s.cell_id, curr_fuel)
                 if pair_key not in path_cache:
-                    path_cache[pair_key] = find_shortest_path_a_star(game_map, curr_cell, s.cell_id)
+                    path_cache[pair_key] = find_shortest_path_a_star(
+                        game_map,
+                        curr_cell,
+                        s.cell_id,
+                        max_steps=max_steps - curr_step,
+                        max_fuel=curr_fuel,
+                    )
                 path = path_cache[pair_key]
 
                 if path and len(path) > 1:
