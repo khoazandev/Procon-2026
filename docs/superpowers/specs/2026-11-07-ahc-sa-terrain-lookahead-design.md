@@ -67,7 +67,12 @@ return contract (`Optional[Dict[int, List[AgentAction]]]`).
    Each lower tier is strictly smaller than one unit of the tier above, so
    `E` preserves the lexicographic order exactly (Python ints, no overflow).
    **Best-ever** is tracked by tuple comparison; `E` is used only for the
-   acceptance probability.
+   acceptance probability. Steps are **not** a ranking criterion in the
+   official rules: they are only an internal tie-break that frees budget
+   inside the search. `optimize` returns a plan only if
+   `(all_time, daily, udons)` strictly improves on the base plan; a
+   steps-only gain returns `None` (an overwrite would only add response
+   time, criterion 4). Already enforced in code since 2026-11-07.
 5. **Temperature.** SA should explore at the udon/steps tier, never trade
    chains. In `E` units, one udon = `S`, one daily chain = `U*S`.
    - `T0 = S` (losing 1 udon accepted with p = e^-1 ~ 0.37 at start;
