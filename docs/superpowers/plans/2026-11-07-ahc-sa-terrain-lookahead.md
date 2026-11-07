@@ -16,6 +16,7 @@
 - Official rules (statement `Đề thi Procon_Tiếng Việt.pdf`): udon stock is per team and refills daily; steps are NOT a ranking criterion; ranking = all-time chains > daily chain sum > udons > response time.
 - `optimize(patrols, base_plans, max_steps, deadline, stop_event=None)` keeps its signature and return contract `Optional[Dict[int, List[AgentAction]]]`; only optional keyword arguments may be added anywhere.
 - Phase 2 must never make a day worse: a candidate is sent only if the full-fleet score `(all_time, daily, udons)` strictly improves and `PreFlightValidator` passes.
+- One comparison everywhere: `is_rank_improvement(cand, base)` (`cand[:3] > base[:3]`) from `solver/anytime_local_search.py`, used by `optimize` and by the guard in `client.py`.
 - Phase 1 stays under 50 ms (`tests/test_client.py::test_client_compute_phase_1_fast`).
 - Benchmarks use 4-10 days and 3-8 agents; all comparisons are paired (same seeds).
 - Mark deliberate simplifications with a `ponytail:` comment naming the ceiling and upgrade path.
@@ -347,6 +348,16 @@ Append to `.gitignore`:
 Run: `python tools/bench_paired.py run .bench/phase1_base.json 60`
 Expected: prints `60 matches in ...s` and means close to chains 5.333 / daily 16.200 / udons 21.917 (commit `24b275c`).
 
+- [ ] **Step 5b: Record the arena baseline on the new 4-day `--mode 1000`**
+
+Run:
+```
+python run_arena.py --mode 1000 > .bench/arena_1000_base.txt
+python run_arena.py --mode 8team > .bench/arena_8team_base.txt
+python run_arena.py --mode 2map  > .bench/arena_2map_base.txt
+```
+Expected: each file ends with the summary block (`TỔNG KẾT` line for `1000`, the leaderboard for `8team`, two `Quán quân` lines for `2map`). These are the Step 0 baseline of the spec, measured after the 4-day change and before any solver change.
+
 - [ ] **Step 6: Smoke-run the Phase 2 bench (baseline vs itself)**
 
 Run: `python tools/bench_phase2.py --n 10 --budget 0.1 --rate-states 3 --out .bench/smoke.json`
@@ -366,11 +377,13 @@ git commit -m "bench: paired Phase 1/Phase 2 benchmarks; --mode 1000 uses 4 days
 **Files:**
 - Modify: `solver/two_phase_orchestrator.py` (`DailyGoalEvaluator`, `TwoPhaseOrchestrator.run_phase_2`)
 - Modify: `client.py` (`ProconClient.compute_phase_2`)
+- Modify: `solver/anytime_local_search.py` (add `is_rank_improvement`; use it in the existing final check of `optimize`)
 - Test: `tests/test_sa_and_lookahead.py` (create)
 
 **Interfaces:**
 - Produces: `DailyGoalEvaluator.score(engine, plan) -> Tuple[int, int, int]` = `(all_time_chains, daily_chains, udons)` after a full-fleet `simulate_day_discrete`.
 - Produces: `TwoPhaseOrchestrator.run_phase_2(engine, time_budget_sec, base_plan, post_proc_reserve_sec: Optional[float] = None)`.
+- Produces: `solver.anytime_local_search.is_rank_improvement(cand: Tuple, base: Tuple) -> bool` = `tuple(cand[:3]) > tuple(base[:3])` (official ranking tiers; anything after index 2, e.g. `-steps`, is ignored).
 
 - [ ] **Step 1: Write the failing test**
 
@@ -380,7 +393,7 @@ Create `tests/test_sa_and_lookahead.py`:
 import time
 from unittest.mock import MagicMock
 
-from core.terrain import TerrainType
+from core.terrain import TerrainType, RoadState
 from core.map import GameMap, UdonSpot
 from core.agent import AgentType, AgentState, AgentAction, AgentActionType
 
@@ -415,6 +428,22 @@ def test_guard_ranks_new_all_time_chain_above_extra_udons():
     assert plan2_json is not None
     assert meta["phase_2_improved"] is True
     assert client.orchestrator.run_phase_2.call_args.kwargs["post_proc_reserve_sec"] >= 0.015
+
+
+def test_guard_score_is_deterministic():
+    """Base and candidate must be judged on the same state: same plan -> same score."""
+    from core.simulator import SimulationEngine
+    from solver.two_phase_orchestrator import DailyGoalEvaluator
+    w, h = 8, 8
+    spots = {2: UdonSpot(spot_id=0, cell_id=2, chain_id=0, max_stock=2, current_stock=2)}
+    gm = GameMap(width=w, height=h, terrain_grid=[TerrainType.PLAIN] * (w * h), spots=spots)
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.REFUEL, cell_id=1, fuel=999, max_fuel=999),
+        1: AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12),
+    }
+    engine = SimulationEngine(gm, agents, match_days=2, steps_per_day=[20, 20])
+    plan = {0: [AgentAction(AgentActionType.WAIT, wait_steps=1)], 1: _move(1, 2)}
+    assert DailyGoalEvaluator.score(engine, plan) == DailyGoalEvaluator.score(engine, plan) == (1, 1, 1)
 ```
 
 - [ ] **Step 2: Run test to verify it fails**
@@ -471,6 +500,34 @@ class DailyGoalEvaluator:
         """(all_time_chains, daily_chains, udons) in official ranking order."""
         collected_chains, total_udons = DailyGoalEvaluator._simulate(engine, plan)
         return len(set(engine.all_collected_chains) | collected_chains), len(collected_chains), total_udons
+```
+
+- [ ] **Step 3b: Add the single ranking comparison**
+
+In `solver/anytime_local_search.py`, add directly after `is_strictly_better_score`:
+
+```python
+def is_rank_improvement(cand: Tuple, base: Tuple) -> bool:
+    """
+    The only comparison used to decide whether Phase 2 may overwrite Phase 1:
+    official ranking tiers (all_time_chains, daily_chain_sum, udons). Steps and
+    any further fields are ignored: they are not ranking criteria.
+    """
+    return tuple(cand[:3]) > tuple(base[:3])
+```
+
+and in `AnytimeLocalSearchOptimizer.optimize`, replace the final check
+
+```python
+        if best_plan is None or best_score[:3] <= base_score[:3]:
+            return None
+```
+
+with
+
+```python
+        if best_plan is None or not is_rank_improvement(best_score, base_score):
+            return None
 ```
 
 - [ ] **Step 4: Add `post_proc_reserve_sec` to `run_phase_2`**
@@ -544,7 +601,7 @@ with:
             )
 ```
 
-and replace:
+add `from solver.anytime_local_search import is_rank_improvement` to the imports of `client.py`, and replace:
 
 ```python
                     _, c_chains, c_udons = DailyGoalEvaluator.evaluate(self.engine, cand_plan_2)
@@ -558,7 +615,7 @@ with:
 
 ```python
                     c_score = DailyGoalEvaluator.score(self.engine, cand_plan_2)
-                    if c_score > base_score:
+                    if is_rank_improvement(c_score, base_score):
                         plan_2 = cand_plan_2
                         phase_2_improved = True
                         final_chains, final_udons = c_score[1], c_score[2]
@@ -571,7 +628,7 @@ Note on guard location: the spec places the full-fleet guard in `TwoPhaseOrchest
 - [ ] **Step 6: Run the test and the suite**
 
 Run: `python -m pytest tests/test_sa_and_lookahead.py -v` then `python -m pytest -q`
-Expected: new test PASS; suite `124 passed`.
+Expected: 2 new tests PASS; suite `125 passed`.
 
 - [ ] **Step 7: Re-run Task 1 Step 6 (bench smoke)**
 
@@ -581,8 +638,8 @@ Expected: prints `old:` / `new:` / `iterations/sec` / `guard ... ms` lines witho
 - [ ] **Step 8: Commit**
 
 ```bash
-git add solver/two_phase_orchestrator.py client.py tests/test_sa_and_lookahead.py
-git commit -m "fix(phase2): guard ranks by (all_time, daily, udons); reserve guard time"
+git add solver/two_phase_orchestrator.py solver/anytime_local_search.py client.py tests/test_sa_and_lookahead.py
+git commit -m "fix(phase2): one ranking comparison (all_time, daily, udons) for optimize and guard; reserve guard time"
 ```
 
 ---
@@ -724,7 +781,7 @@ def fast_team_score(
 - [ ] **Step 4: Run tests to verify they pass**
 
 Run: `python -m pytest tests/test_sa_and_lookahead.py -v`
-Expected: 3 passed.
+Expected: 4 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -743,7 +800,7 @@ git commit -m "feat(phase2): deepcopy-free tour evaluator matching the step simu
 - Test: `tests/test_sa_and_lookahead.py`
 
 **Interfaces:**
-- Consumes: `walk_tour`, `fast_team_score`, `INF_COST` (Task 3); existing `try_insert_spot`, `reconstruct_plan_from_tour`, `evaluate_team_score`, `_extract_tours_from_base_plans`.
+- Consumes: `is_rank_improvement` (Task 2); `walk_tour`, `fast_team_score`, `INF_COST` (Task 3); existing `try_insert_spot`, `reconstruct_plan_from_tour`, `evaluate_team_score`, `_extract_tours_from_base_plans`.
 - Produces:
   - Module constant `DEFAULT_T0_SCALE = 1.0` (read at construction; the benchmark overrides it).
   - `AnytimeLocalSearchOptimizer(game_map, all_collected_chains, dist_matrix, t0_scale: Optional[float] = None, seed: int = 42)`.
@@ -954,14 +1011,14 @@ class AnytimeLocalSearchOptimizer:
                     best, best_score = cand, sc
         self.last_iterations = it
 
-        if best_score[:3] <= start_score[:3]:
+        if not is_rank_improvement(best_score, start_score):
             return None
         cand_plans = {pid: reconstruct_plan_from_tour(pid, t, dm, gm, max_steps) for pid, t in best.items()}
         merged = {pid: list(base_plans.get(pid, [])) for pid in frozen}
         merged.update(cand_plans)
         exact_cand = evaluate_team_score(merged, patrols, gm, self.all_collected_chains)
         exact_base = evaluate_team_score(base_plans, patrols, gm, self.all_collected_chains)
-        if exact_cand[:3] <= exact_base[:3]:
+        if not is_rank_improvement(exact_cand, exact_base):
             return None
         return cand_plans
 
@@ -1021,7 +1078,7 @@ class AnytimeLocalSearchOptimizer:
 - [ ] **Step 5: Run the new tests and the suite**
 
 Run: `python -m pytest tests/test_sa_and_lookahead.py -v` then `python -m pytest -q`
-Expected: 5 passed in the new file; suite `126 passed` (running total: 123 at start, +1 Task 2, +2 Task 3, +2 new SA tests, -2 deleted operator tests). `test_rule_alignment_phase2_no_steps_only_overwrite_and_staging_refill` and `test_watchdog_cooperative_cutoff_real_latency` must still pass.
+Expected: 6 passed in the new file; suite `127 passed` (running total: 123 at start, +2 Task 2, +2 Task 3, +2 new SA tests, -2 deleted operator tests). `test_rule_alignment_phase2_no_steps_only_overwrite_and_staging_refill` and `test_watchdog_cooperative_cutoff_real_latency` must still pass.
 
 - [ ] **Step 6: Commit**
 
@@ -1102,7 +1159,7 @@ with:
 - [ ] **Step 4: Run tests**
 
 Run: `python -m pytest tests/test_sa_and_lookahead.py -v` then `python -m pytest -q`
-Expected: 6 passed; suite `127 passed`.
+Expected: 7 passed; suite `128 passed`.
 
 - [ ] **Step 5: Commit**
 
@@ -1142,12 +1199,16 @@ def _lookahead_map():
         8: UdonSpot(spot_id=0, cell_id=8, chain_id=0, max_stock=1, current_stock=1),
         48: UdonSpot(spot_id=1, cell_id=48, chain_id=1, max_stock=1, current_stock=1),
     }
-    return GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
+    # Day-1 state: every road SMOOTH (1 step), which d_now = 8 relies on.
+    road_states = {c: RoadState.SMOOTH for c in range(8)}
+    return GameMap(width=w, height=h, terrain_grid=grid, spots=spots, road_states=road_states)
 
 
 def test_road_deferral_delta_values():
     from solver.flying_rendezvous import road_deferral_delta
-    assert road_deferral_delta(_lookahead_map(), [0]) == {8: 24, 48: 3}
+    gm = _lookahead_map()
+    assert all(gm.get_movement_cost(c).steps == 1 for c in range(8))  # SMOOTH roads
+    assert road_deferral_delta(gm, [0]) == {8: 24, 48: 3}
 
 
 def test_lookahead_prefers_road_dependent_new_chain_early_and_nearest_on_final_day():
@@ -1274,7 +1335,7 @@ with:
 - [ ] **Step 5: Run tests**
 
 Run: `python -m pytest tests/test_sa_and_lookahead.py -v` then `python -m pytest -q`
-Expected: 8 passed; suite `129 passed` (including `test_client_compute_phase_1_fast`, Phase 1 < 50 ms).
+Expected: 9 passed; suite `130 passed` (including `test_client_compute_phase_1_fast`, Phase 1 < 50 ms).
 
 - [ ] **Step 6: Commit**
 
@@ -1294,6 +1355,7 @@ git commit -m "feat(phase1): multi-day terrain lookahead bonus for road-dependen
 
 Run each:
 ```
+python tools/bench_phase2.py --n 200 --budget 0.25 --t0-scale 0.0625 --out .bench/t0_00625.json
 python tools/bench_phase2.py --n 200 --budget 0.25 --t0-scale 0.25 --out .bench/t0_025.json
 python tools/bench_phase2.py --n 200 --budget 0.25 --t0-scale 1.0  --out .bench/t0_1.json
 python tools/bench_phase2.py --n 200 --budget 0.25 --t0-scale 4.0  --out .bench/t0_4.json
@@ -1315,12 +1377,12 @@ Run:
 python tools/bench_paired.py run .bench/phase1_after.json 60
 python tools/bench_paired.py diff .bench/phase1_base.json .bench/phase1_after.json
 ```
-Expected: no metric flagged `REGRESSION`; `planning ms/match after` stays far below `50 ms * days` (Phase 1 < 50 ms/day). Also run `python run_arena.py --mode 2map` and `python run_arena.py --mode 8team` and note the APEX rows.
+Expected: no metric flagged `REGRESSION`; `planning ms/match after` stays far below `50 ms * days` (Phase 1 < 50 ms/day). Also re-run the three arena modes into `.bench/arena_*_after.txt` (same commands as Task 1 Step 5b) and compare with the `_base` files.
 
 - [ ] **Step 4: Full suite and client smoke**
 
 Run: `python -m pytest -q` and `python http_client.py --dry-run --timeout 0.25`
-Expected: `129 passed`; dry-run prints `Dry-Run Complete!`.
+Expected: `130 passed`; dry-run prints `Dry-Run Complete!`.
 
 - [ ] **Step 5: Commit and report**
 

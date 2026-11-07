@@ -39,7 +39,7 @@ return contract (`Optional[Dict[int, List[AgentAction]]]`).
    the same 4-tuple `(all_time_chains, daily_chain_sum, udons, -steps)`.
    Each tour is feasible only if its summed steps <= `max_steps` and summed
    fuel <= the patrol's current fuel. Per-spot visits across tours must not
-   exceed `current_stock` (per-team stock, see open rule question); a patrol
+   exceed `current_stock` (per-team stock, official statement p.4); a patrol
    cannot visit the same spot twice.
    - `ponytail:` mid-day refueling is ignored inside the SA loop
      (conservative: anything accepted is executable without a tanker).
@@ -73,6 +73,10 @@ return contract (`Optional[Dict[int, List[AgentAction]]]`).
    `(all_time, daily, udons)` strictly improves on the base plan; a
    steps-only gain returns `None` (an overwrite would only add response
    time, criterion 4). Already enforced in code since 2026-11-07.
+   **One comparison everywhere:** `is_rank_improvement(cand, base)` =
+   `cand[:3] > base[:3]` on `(all_time, daily, udons, ...)` tuples, defined
+   once in `solver/anytime_local_search.py` and used by both `optimize`
+   and the guard (item 6).
 5. **Temperature.** SA should explore at the udon/steps tier, never trade
    chains. In `E` units, one udon = `S`, one daily chain = `U*S`.
    - `T0 = S` (losing 1 udon accepted with p = e^-1 ~ 0.37 at start;
@@ -80,7 +84,8 @@ return contract (`Optional[Dict[int, List[AgentAction]]]`).
    - `T1 = 1` (end: losing 1 step accepted with p = e^-1, near-greedy).
    - Cooling `T(t) = T0 * (T1/T0)^(t/t_max)` on wall-clock progress to the
      SA deadline.
-   - Tuning: on a fixed set of seeded states, try `T0` in `{S/4, S, 4S}`,
+   - Tuning: on a fixed set of seeded states, try `T0` in
+     `{S/16, S/4, S, 4S}` (S/16 for small maps that may need a colder start),
      pick by paired mean final score, report the table. No other knobs.
    - Known limit: chain-tier local optima are only escaped through
      zero-cost chain-neutral moves (`Replace`, `Swap`), not by temperature.
@@ -92,8 +97,18 @@ return contract (`Optional[Dict[int, List[AgentAction]]]`).
    `plan_dynamic_intercepts` refuel plans + `CrossDayPositioner`), score it
    and the base plan with `DailyGoalEvaluator.evaluate` (full
    `simulate_day_discrete` incl. refueling), run `PreFlightValidator`, and
-   keep the candidate only if its `(chains, udons)` is strictly better and
+   keep the candidate only if `is_rank_improvement(score(cand), score(base))`
+   on `DailyGoalEvaluator.score` = `(all_time, daily, udons)` and the plan is
    valid. Otherwise return `None`.
+   - Location: `ProconClient.compute_phase_2` is the only production caller
+     of `run_phase_2` and already runs this guard after it, so the guard
+     lives there (one guard, one extra simulation).
+   - Determinism: `DailyGoalEvaluator` simulates only our own fleet (no
+     opponents; road states are fixed for the day) and uses no randomness
+     (checked: no `random`/seed/time in `core/simulator.py`,
+     `core/match_cache.py`, `solver/two_phase_orchestrator.py`). Base and
+     candidate are therefore scored on the same deterministic state; a test
+     asserts that scoring the same plan twice gives the same tuple.
 
 ## Part 2 — Phase 1 multi-day terrain lookahead (`solver/flying_rendezvous.py`)
 
@@ -114,7 +129,8 @@ Inside `plan_multi_flying_rendezvous`, before patrol hunting:
 The bonus applies only to spots of all-time-new chains. For all such spots
 `is_all_time`, `is_team` and `is_p_daily` are all 1, so the remaining
 `h_score` terms that differ between them are `is_unclaimed` (2000),
-`50*rem_s`, `-50*d`, and (shared-stock mode only) the opponent terms.
+`50*rem_s` and `-50*d`. (The shared-stock mode and the opponent terms were
+removed from the code in commit `24b275c`; they model a rule that does not exist.)
 Cap 1500 < 2000, so the bonus never makes a claimed spot beat an unclaimed
 one, and it cannot cross the chain tiers (10000 / 5000). It is intended to
 outweigh the distance term; that is the point of the feature.
@@ -146,7 +162,7 @@ All comparisons are **paired**: same seeds, same states, old vs new code.
 
 | Step | Measure | Pass condition |
 | :--- | :--- | :--- |
-| 0. Baseline | `--mode 1000`, `8team`, `2map` results; Phase 2 iterations/sec; guard time | Recorded before changes |
+| 0. Baseline | First move `--mode 1000` to 4 days (official 4-10), then record `--mode 1000`, `8team`, `2map`, `tools/bench_paired.py`; Phase 2 iterations/sec; guard time | Recorded before any solver change, on the new configuration |
 | 1. Correct | `pytest` + 2 new tests | All pass |
 | 2. Fast | SA iterations/sec | >= 10x baseline (expected; not a quality claim) |
 | 3. Quality at equal budget | On a fixed set of 200 seeded day-states, old optimizer vs new, same `time_budget_sec`: (a) guard acceptance rate, (b) mean lexicographic gain over the Phase 1 plan | New >= old on both (a) and (b) |
@@ -166,6 +182,8 @@ New tests (one small test file):
   PLAIN (`delta = 0`). Distance-term gap = `50*(8-3) = 250`, so the bonus
   wins by ~3.8x margin (not sensitive to small constant changes). Day 1
   picks A first; on day 3 (final, bonus 0) the nearest spot is picked.
+  The test map sets every ROAD cell explicitly to `RoadState.SMOOTH`
+  (`d_now` relies on 1 step per road cell) and asserts it.
 
 If step 4 fails, report the numbers instead of retuning weights until it
 passes.
@@ -173,5 +191,6 @@ passes.
 ## Out of scope
 
 - Chokudai / beam search for joint patrol-refuel scheduling.
-- Changes to the shared-stock / opponent-aware logic.
+- Shared-stock / opponent-aware logic: already removed (commit `24b275c`),
+  not reintroduced.
 - Neural network or genome retraining.
