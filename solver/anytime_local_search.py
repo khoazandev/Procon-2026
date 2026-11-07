@@ -6,6 +6,9 @@ and cross-patrol load rebalancing with strict lexicographical monotonicity.
 """
 
 import heapq
+import math
+import random
+import time
 from dataclasses import dataclass
 from typing import Dict, List, Tuple, Set, Optional, Any
 from core.map import GameMap
@@ -240,6 +243,7 @@ def evaluate_team_score(
 
 
 INF_COST = 999999
+DEFAULT_T0_SCALE = 1.0  # T0 = S * scale; tuned in Task 7 with tools/bench_phase2.py
 
 
 def walk_tour(
@@ -335,102 +339,32 @@ def try_insert_spot(
     return best_tour
 
 
-def try_two_opt_swap(
-    tour: List[int],
-    dist_matrix: Dict[Tuple[int, int], PathEntry],
-    max_fuel: int = 12,
-) -> Optional[List[int]]:
-    """
-    Operator 2: 2-Opt Edge Swap on tour [S_0, S_1, ..., S_m].
-    Tries reversing sub-tour tour[i:j+1] for 1 <= i < j < len(tour).
-    Returns the untangled tour if total steps are strictly reduced and fuel <= max_fuel.
-    """
-    if len(tour) < 4:
-        return None
-
-    current_steps, current_fuel = evaluate_tour_cost(tour, dist_matrix)
-    best_tour: Optional[List[int]] = None
-    best_steps = current_steps
-
-    n = len(tour)
-    for i in range(1, n - 1):
-        for j in range(i + 1, n):
-            cand_tour = tour[:i] + tour[i:j+1][::-1] + tour[j+1:]
-            steps, fuel = evaluate_tour_cost(cand_tour, dist_matrix)
-            if steps < best_steps and fuel <= max_fuel:
-                best_steps = steps
-                best_tour = cand_tour
-
-    return best_tour
-
-
-def try_cross_patrol_rebalance(
-    tours: Dict[int, List[int]],
-    dist_matrix: Dict[Tuple[int, int], PathEntry],
-    max_steps: int,
-    max_fuel: int = 12,
-    patrol_max_fuels: Optional[Dict[int, int]] = None,
-) -> Optional[Tuple[int, int, List[int], List[int]]]:
-    """
-    Operator 3: Cross-Patrol Load Rebalancing.
-    Transfers a spot from a busy patrol A to an idle/underloaded patrol B
-    such that both patrols remain within step and fuel limits, and total steps
-    across the two patrols are reduced.
-    Returns (donor_id, receiver_id, new_donor_tour, new_receiver_tour) or None.
-    """
-    pids = list(tours.keys())
-    if len(pids) < 2:
-        return None
-
-    for donor_id in pids:
-        donor_tour = tours[donor_id]
-        if len(donor_tour) < 3:
-            continue
-        donor_steps_old, _ = evaluate_tour_cost(donor_tour, dist_matrix)
-        d_max_fuel = patrol_max_fuels.get(donor_id, max_fuel) if patrol_max_fuels else max_fuel
-
-        for receiver_id in pids:
-            if receiver_id == donor_id:
-                continue
-            receiver_tour = tours[receiver_id]
-            receiver_steps_old, _ = evaluate_tour_cost(receiver_tour, dist_matrix)
-            old_combined_steps = donor_steps_old + receiver_steps_old
-            r_max_fuel = patrol_max_fuels.get(receiver_id, max_fuel) if patrol_max_fuels else max_fuel
-
-            for idx in range(1, len(donor_tour)):
-                spot_to_move = donor_tour[idx]
-                new_donor_tour = donor_tour[:idx] + donor_tour[idx + 1:]
-                donor_steps, donor_fuel = evaluate_tour_cost(new_donor_tour, dist_matrix)
-                if donor_fuel > d_max_fuel or donor_steps > max_steps:
-                    continue
-
-                new_receiver_tour = try_insert_spot(
-                    receiver_tour, spot_to_move, dist_matrix, max_steps, r_max_fuel
-                )
-                if new_receiver_tour is not None:
-                    receiver_steps, receiver_fuel = evaluate_tour_cost(new_receiver_tour, dist_matrix)
-                    if receiver_steps + donor_steps < old_combined_steps:
-                        return (donor_id, receiver_id, new_donor_tour, new_receiver_tour)
-
-    return None
-
-
 class AnytimeLocalSearchOptimizer:
     """
-    Cooperative anytime optimization engine that refines fleet plans
-    within the remaining server time budget (~1.6s).
-    Precomputes an all-pairs distance matrix, checks deadline directly in the inner loop,
-    yields GIL every ~1ms via time.sleep(0), and enforces strict lexicographical monotonicity.
+    Phase 2 Simulated Annealing over patrol tours (spec Part 1).
+    - Deepcopy-free scoring via fast_team_score.
+    - Patrols whose base tour needs mid-day refuel are frozen (kept verbatim).
+    - Moves: insert, remove, replace 1-1, 2-opt segment reversal, relocate, cross 2-swap.
+    - Exact lexicographic energy; best-ever tracked by tuple comparison.
+    - Returns a plan only if the exact patrol simulation strictly improves
+      (all_time, daily, udons); steps alone never justify an overwrite.
     """
+
     def __init__(
         self,
         game_map: GameMap,
         all_collected_chains: Set[int],
         dist_matrix: Dict[Tuple[int, int], PathEntry],
+        t0_scale: Optional[float] = None,
+        seed: int = 42,
     ):
         self.game_map = game_map
         self.all_collected_chains = set(all_collected_chains)
         self.dist_matrix = dist_matrix
+        self.t0_scale = DEFAULT_T0_SCALE if t0_scale is None else t0_scale
+        self.seed = seed
+        self.last_iterations = 0
+        self.last_frozen_ids: Set[int] = set()
 
     def _extract_tours_from_base_plans(
         self,
@@ -457,116 +391,150 @@ class AnytimeLocalSearchOptimizer:
         deadline: float,
         stop_event: Optional[Any] = None,
     ) -> Optional[Dict[int, List[Any]]]:
-        """
-        Runs anytime local search until time.perf_counter() >= deadline or stop_event is set.
-        Guarantees sub-millisecond exit and strict lexicographical monotonicity.
-        """
-        import copy
-        import random
-        import time
-
-        local_patrols = [copy.deepcopy(p) for p in patrols]
-        local_base_plans = {k: list(v) for k, v in base_plans.items()}
-
-        base_score = evaluate_team_score(local_base_plans, local_patrols, self.game_map, self.all_collected_chains)
-        best_score = base_score
-        best_plan: Optional[Dict[int, List[Any]]] = None
-
-        current_tours = self._extract_tours_from_base_plans(local_patrols, local_base_plans)
-        patrol_fuels = {p.agent_id: p.fuel for p in local_patrols}
-        all_spots = [cid for cid, s in self.game_map.spots.items() if s.current_stock > 0]
-
-        rng = random.Random(42)
-        last_yield = time.perf_counter()
-        iteration = 0
-
-        while True:
-            # 1. Direct timestamp cutoff guard
-            now = time.perf_counter()
-            if now >= deadline:
-                break
-            if stop_event is not None and stop_event.is_set():
-                break
-
-            # 2. Time-paced GIL yielding every ~1.0 ms or 100 iterations
-            iteration += 1
-            if iteration % 100 == 0 or (now - last_yield >= 0.001):
-                time.sleep(0)
-                last_yield = time.perf_counter()
-
-            # 3. Local search mutation
-            candidate_tours = {k: list(v) for k, v in current_tours.items()}
-            mutated = False
-
-            op_choice = rng.randint(0, 2)
-            if op_choice == 0:
-                # 2-Opt
-                eligible_pids = [pid for pid, t in candidate_tours.items() if len(t) >= 4]
-                if eligible_pids:
-                    chosen_pid = rng.choice(eligible_pids)
-                    untangled = try_two_opt_swap(
-                        candidate_tours[chosen_pid],
-                        self.dist_matrix,
-                        max_fuel=patrol_fuels.get(chosen_pid, 12),
-                    )
-                    if untangled is not None:
-                        candidate_tours[chosen_pid] = untangled
-                        mutated = True
-            elif op_choice == 1:
-                # Spot insertion (respecting multi-stock spots per official rules)
-                visit_counts: Dict[int, int] = {}
-                for t in candidate_tours.values():
-                    for spot in t[1:]:
-                        visit_counts[spot] = visit_counts.get(spot, 0) + 1
-                available_spots = [
-                    s for s in all_spots
-                    if visit_counts.get(s, 0) < self.game_map.spots[s].current_stock
-                ]
-                if available_spots and local_patrols:
-                    chosen_spot = rng.choice(available_spots)
-                    eligible_pids = [
-                        p.agent_id for p in local_patrols
-                        if chosen_spot not in candidate_tours[p.agent_id][1:]
-                    ]
-                    if eligible_pids:
-                        chosen_pid = rng.choice(eligible_pids)
-                        new_tour = try_insert_spot(
-                            candidate_tours[chosen_pid],
-                            chosen_spot,
-                            self.dist_matrix,
-                            max_steps,
-                            max_fuel=patrol_fuels.get(chosen_pid, 12),
-                        )
-                        if new_tour is not None:
-                            candidate_tours[chosen_pid] = new_tour
-                            mutated = True
-            else:
-                # Cross-patrol rebalance
-                rebal = try_cross_patrol_rebalance(
-                    candidate_tours,
-                    self.dist_matrix,
-                    max_steps,
-                    patrol_max_fuels=patrol_fuels,
-                )
-                if rebal is not None:
-                    d_id, r_id, d_tour, r_tour = rebal
-                    candidate_tours[d_id] = d_tour
-                    candidate_tours[r_id] = r_tour
-                    mutated = True
-
-            if mutated:
-                cand_plans: Dict[int, List[Any]] = {}
-                for pid, t in candidate_tours.items():
-                    cand_plans[pid] = reconstruct_plan_from_tour(pid, t, self.dist_matrix, self.game_map, max_steps)
-
-                cand_score = evaluate_team_score(cand_plans, local_patrols, self.game_map, self.all_collected_chains)
-                if is_strictly_better_score(cand_score, best_score):
-                    best_score = cand_score
-                    best_plan = cand_plans
-                    current_tours = candidate_tours
-
-        # Steps are not a ranking criterion (official rules): a steps-only gain must not
-        # trigger an overwrite, which would only add response time (criterion 4).
-        if best_plan is None or not is_rank_improvement(best_score, base_score):
+        self.last_iterations = 0
+        self.last_frozen_ids = set()
+        try:
+            return self._anneal(patrols, base_plans, max_steps, deadline, stop_event)
+        except Exception:
             return None
-        return best_plan
+
+    def _anneal(self, patrols, base_plans, max_steps, deadline, stop_event):
+        gm = self.game_map
+        dm = self.dist_matrix
+        spot_chain = {c: s.chain_id for c, s in gm.spots.items() if s.current_stock > 0}
+        stock0 = {c: gm.spots[c].current_stock for c in spot_chain}
+        cell_of_spot = {s.spot_id: c for c, s in gm.spots.items()}
+        fuels = {p.agent_id: p.fuel for p in patrols}
+        pre = {
+            p.agent_id: {cell_of_spot[sid] for sid in p.daily_collected_spots if sid in cell_of_spot}
+            for p in patrols
+        }
+        tours = self._extract_tours_from_base_plans(patrols, base_plans)
+
+        # Seeding: a patrol whose base tour is infeasible without mid-day refuel is frozen.
+        frozen: Set[int] = set()
+        for pid, t in tours.items():
+            steps, fuel, _ = walk_tour(t, dm, spot_chain, dict(stock0), set(pre[pid]))
+            if steps > max_steps or fuel > fuels[pid]:
+                frozen.add(pid)
+        self.last_frozen_ids = frozen
+        left = dict(stock0)
+        base_chains: Set[int] = set()
+        base_udons = 0
+        for pid in sorted(frozen):
+            base_udons += walk_tour(tours[pid], dm, spot_chain, left, set(pre[pid]), base_chains)[2]
+        cur = {pid: list(t) for pid, t in tours.items() if pid not in frozen}
+        if not cur:
+            return None
+
+        def score(ts):
+            return fast_team_score(ts, fuels, pre, dm, spot_chain, left, base_chains, base_udons,
+                                   self.all_collected_chains, max_steps)
+
+        cur_score = score(cur)
+        if cur_score is None:
+            return None
+        start_score = cur_score
+
+        # Exact lexicographic energy: each lower tier < one unit of the tier above.
+        C = len({s.chain_id for s in gm.spots.values()}) + 1
+        U = sum(stock0.values()) + 1
+        S = len(cur) * max_steps + 1
+
+        def energy(sc):
+            a, d, u, neg_steps = sc
+            return ((a * C + d) * U + u) * S + neg_steps
+
+        cur_E = energy(cur_score)
+        best, best_score = cur, cur_score
+        t0 = max(1.0, S * self.t0_scale)
+        t1 = 1.0
+        rng = random.Random(self.seed)
+        pool = list(spot_chain)
+        pids = sorted(cur)
+        t_start = time.perf_counter()
+        span = max(1e-6, deadline - t_start)
+        it = 0
+        while True:
+            now = time.perf_counter()
+            if now >= deadline or (stop_event is not None and stop_event.is_set()):
+                break
+            it += 1
+            if it % 256 == 0:
+                time.sleep(0)  # yield the GIL to the HTTP thread
+            cand = self._neighbor(cur, pids, pool, rng, max_steps, fuels)
+            if cand is None:
+                continue
+            sc = score(cand)
+            if sc is None:
+                continue
+            d_e = energy(sc) - cur_E
+            temp = t0 * (t1 / t0) ** ((now - t_start) / span)
+            if d_e >= 0 or rng.random() < math.exp(d_e / temp):
+                cur, cur_score, cur_E = cand, sc, cur_E + d_e
+                if sc > best_score:
+                    best, best_score = cand, sc
+        self.last_iterations = it
+
+        if not is_rank_improvement(best_score, start_score):
+            return None
+        cand_plans = {pid: reconstruct_plan_from_tour(pid, t, dm, gm, max_steps) for pid, t in best.items()}
+        merged = {pid: list(base_plans.get(pid, [])) for pid in frozen}
+        merged.update(cand_plans)
+        exact_cand = evaluate_team_score(merged, patrols, gm, self.all_collected_chains)
+        exact_base = evaluate_team_score(base_plans, patrols, gm, self.all_collected_chains)
+        if not is_rank_improvement(exact_cand, exact_base):
+            return None
+        return cand_plans
+
+    def _neighbor(self, cur, pids, pool, rng, max_steps, fuels):
+        dm = self.dist_matrix
+        ts = {pid: list(t) for pid, t in cur.items()}
+        pid = rng.choice(pids)
+        t = ts[pid]
+        op = rng.randrange(6)
+        if op == 0:  # insert
+            free = [c for c in pool if c not in t]
+            if not free:
+                return None
+            new = try_insert_spot(t, rng.choice(free), dm, max_steps, fuels[pid])
+            if new is None:
+                return None
+            ts[pid] = new
+        elif op == 1:  # remove
+            if len(t) < 2:
+                return None
+            del t[rng.randrange(1, len(t))]
+        elif op == 2:  # replace 1-1
+            free = [c for c in pool if c not in t]
+            if len(t) < 2 or not free:
+                return None
+            t[rng.randrange(1, len(t))] = rng.choice(free)
+        elif op == 3:  # 2-opt segment reversal
+            if len(t) < 4:
+                return None
+            i, j = sorted(rng.sample(range(1, len(t)), 2))
+            t[i:j + 1] = t[i:j + 1][::-1]
+        elif op == 4:  # relocate one spot to another patrol
+            if len(pids) < 2 or len(t) < 2:
+                return None
+            other = rng.choice([q for q in pids if q != pid])
+            c = t.pop(rng.randrange(1, len(t)))
+            if c in ts[other]:
+                return None
+            new = try_insert_spot(ts[other], c, dm, max_steps, fuels[other])
+            if new is None:
+                return None
+            ts[other] = new
+        else:  # cross 2-swap
+            if len(pids) < 2:
+                return None
+            other = rng.choice([q for q in pids if q != pid])
+            u = ts[other]
+            if len(t) < 2 or len(u) < 2:
+                return None
+            i, j = rng.randrange(1, len(t)), rng.randrange(1, len(u))
+            if t[i] in u or u[j] in t:
+                return None
+            t[i], u[j] = u[j], t[i]
+        return ts

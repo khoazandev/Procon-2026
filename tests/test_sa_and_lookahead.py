@@ -92,3 +92,44 @@ def test_fast_team_score_rejects_tour_over_fuel():
     score = fast_team_score({1: [0, 4]}, {1: 1}, {1: set()}, dm, {4: 0}, {4: 1}, set(), 0, set(), 30)
     assert score is None
 
+
+def test_sa_replace_move_swaps_in_new_chain_when_tour_is_full():
+    """Fuel 2 only reaches one spot. Base visits chain 0 (already collected on an earlier
+    day); swapping it for chain 1 raises all-time chains. Insert cannot help (no fuel)."""
+    from solver.anytime_local_search import AnytimeLocalSearchOptimizer, precompute_distance_matrix
+    spots = {
+        2: UdonSpot(spot_id=0, cell_id=2, chain_id=0, max_stock=1, current_stock=1),
+        32: UdonSpot(spot_id=1, cell_id=32, chain_id=1, max_stock=1, current_stock=1),
+    }
+    gm = _plain_map(16, 8, spots)
+    patrol = AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=0, fuel=2, max_fuel=12)
+    dm = precompute_distance_matrix(gm, [0, 2, 32])
+    opt = AnytimeLocalSearchOptimizer(gm, {0}, dm)
+
+    improved = opt.optimize([patrol], {1: _move(1, 2)}, max_steps=20, deadline=time.perf_counter() + 0.2)
+
+    assert improved is not None
+    assert 32 in [a.target_cell_id for a in improved[1]]
+    assert opt.last_iterations > 0
+
+
+def test_sa_freezes_refuel_dependent_patrol_and_keeps_others_mutable():
+    from solver.anytime_local_search import AnytimeLocalSearchOptimizer, precompute_distance_matrix
+    spots = {
+        6: UdonSpot(spot_id=0, cell_id=6, chain_id=0, max_stock=1, current_stock=1),
+        66: UdonSpot(spot_id=1, cell_id=66, chain_id=1, max_stock=1, current_stock=1),
+    }
+    gm = _plain_map(16, 8, spots)
+    needs_refuel = AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=0, fuel=2, max_fuel=12)
+    healthy = AgentState(agent_id=2, agent_type=AgentType.PATROL, cell_id=64, fuel=12, max_fuel=12)
+    dm = precompute_distance_matrix(gm, [0, 64, 6, 66])
+    opt = AnytimeLocalSearchOptimizer(gm, set(), dm)
+    base = {1: _move(1, 2, 3, 4, 5, 6), 2: [AgentAction(AgentActionType.WAIT, wait_steps=1)]}
+
+    improved = opt.optimize([needs_refuel, healthy], base, max_steps=30, deadline=time.perf_counter() + 0.2)
+
+    assert opt.last_frozen_ids == {1}
+    assert improved is not None and 1 not in improved
+    assert 66 in [a.target_cell_id for a in improved[2]]
+
+
