@@ -243,7 +243,7 @@ def evaluate_team_score(
 
 
 INF_COST = 999999
-DEFAULT_T0_SCALE = 1.0  # T0 = S * scale; tuned in Task 7 with tools/bench_phase2.py
+DEFAULT_T0_SCALE = 4.0  # T0 = S * scale; tuned in Task 7 with tools/bench_phase2.py
 
 
 def walk_tour(
