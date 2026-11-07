@@ -16,20 +16,16 @@ let selectedCellId = null;
 // Bot pool definition matching server
 const AVAILABLE_BOTS = {
   "apex_alpha_blitz": "⚡ APEX Plan Alpha (Tấn Công Tiếp Tế Lướt)",
-  "apex_bravo_sabotage": "💣 APEX Plan Bravo (Gài Bẫy Kẹt Xe Đối Thủ)",
-  "apex_charlie_range": "🛡️ APEX Plan Charlie (Phòng Thủ Siêu Tầm Xa)",
-  "apex_omega_mcts": "🧠 APEX Plan Omega (Tư Duy Sâu AlphaZero MCTS)",
+  "apex_auto_adaptive": "🎯 APEX Auto-Adaptive (Chế độ thi đấu thật)",
   "greedy_collector": "⚡ Đối Thủ Tham Lam Udon (Greedy Bot)",
-  "saboteur": "💣 Đối Thủ Gài Bẫy Tắc Đường (Saboteur Bot)",
   "astar_heuristic": "📐 Đối Thủ Heuristic A* (AStar Bot)",
   "random_walk": "🎲 Đối Thủ Nhiễu Loạn (Random Walk Bot)",
-  "neural_guided": "🔬 AI Deep ResNet Heuristic (PyTorch)",
   "greedy_baseline": "⚡ Đối Thủ Tham Lam Cơ Bản",
 };
 
 let teamsList = [
   { name: "Team 1 (👑 APEX Alpha Blitz)", bot_key: "apex_alpha_blitz" },
-  { name: "Team 2 (💣 Saboteur Trap)", bot_key: "saboteur" },
+  { name: "Team 2 (🎯 Auto-Adaptive)", bot_key: "apex_auto_adaptive" },
   { name: "Team 3 (📐 AStar Heuristic)", bot_key: "astar_heuristic" },
   { name: "Team 4 (⚡ Greedy Collector)", bot_key: "greedy_collector" },
 ];
@@ -196,6 +192,9 @@ function loadReplay(replayData) {
 
   currentReplay = replayData;
   const meta = replayData.meta;
+  if (renderer.setTeams) {
+    renderer.setTeams(replayData.teams || []);
+  }
   renderer.resize(meta.width, meta.height);
   renderer.renderStatic(replayData.board);
 
@@ -288,6 +287,7 @@ function renderLeaderboard(rankings) {
           <th>Hạng</th>
           <th>Đội thi</th>
           <th>Chuỗi</th>
+          <th>Điểm Ngày</th>
           <th>Tô Mì</th>
           <th>Thời Gian</th>
         </tr>
@@ -297,8 +297,9 @@ function renderLeaderboard(rankings) {
           <tr>
             <td><span class="rank-badge">${medals[i] || r.rank}</span></td>
             <td><strong>${r.team_id}</strong></td>
-            <td style="color:#38bdf8; font-weight:700;">${r.total_unique_chains}</td>
-            <td style="color:#f59e0b;">${r.total_udons}</td>
+            <td style="color:#38bdf8; font-weight:700;">${r.total_unique_chains ?? r.unique_chains ?? 0}</td>
+            <td style="color:#10b981; font-weight:600;">${r.daily_chains_sum ?? r.daily_sum ?? 0}</td>
+            <td style="color:#f59e0b;">${r.total_udons ?? 0}</td>
             <td style="color:#94a3b8; font-size:11px;">${r.total_response_time_ms ? r.total_response_time_ms.toFixed(1) + 'ms' : '0ms'}</td>
           </tr>
         `).join("")}

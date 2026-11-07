@@ -8,7 +8,7 @@ class TrafficTracker:
         # day -> cell_id -> total_stop_steps
         self.daily_cell_stops: dict[int, dict[int, int]] = defaultdict(lambda: defaultdict(int))
 
-    def record_stop(self, day: int, team_id: str, cell_id: int, steps: int = 1):
+    def record_stop(self, day: int, cell_id: int, steps: int = 1):
         self.daily_cell_stops[day][cell_id] += steps
 
     def get_traffic_flow(self, day: int, cell_id: int, num_teams: int) -> float:

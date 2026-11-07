@@ -17,25 +17,19 @@ from mock_server.bots import (
     RandomWalkBot,
     GreedyCollectorBot,
     AStarHeuristicBot,
-    SaboteurBot,
     ApexCloneBot,
 )
 from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
-from solver.neural_solver import NeuralGuidedSolver
 from solver.baseline_solver import BaselineSolver
 
 app = FastAPI(title="HEXUDON Grandmaster Tournament Arena Studio Server")
 
 AVAILABLE_BOTS = {
     "apex_alpha_blitz": ("⚡ APEX Plan Alpha (Tấn Công Tiếp Tế Lướt)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ)),
-    "apex_bravo_sabotage": ("💣 APEX Plan Bravo (Gài Bẫy Kẹt Xe Đối Thủ)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_BRAVO_SABOTAGE)),
-    "apex_charlie_range": ("🛡️ APEX Plan Charlie (Phòng Thủ Siêu Tầm Xa)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_CHARLIE_RANGE)),
-    "apex_omega_mcts": ("🧠 APEX Plan Omega (Tư Duy Sâu AlphaZero MCTS)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_OMEGA_MCTS)),
+    "apex_auto_adaptive": ("🎯 APEX Auto-Adaptive (Chế độ thi đấu thật)", lambda: ApexChampionSolver(TacticalPlanMode.PLAN_AUTO_ADAPTIVE)),
     "greedy_collector": ("⚡ Đối Thủ Tham Lam Udon (Greedy Bot)", lambda: GreedyCollectorBot("GreedyBot")),
-    "saboteur": ("💣 Đối Thủ Gài Bẫy Tắc Đường (Saboteur Bot)", lambda: SaboteurBot("SaboteurBot")),
     "astar_heuristic": ("📐 Đối Thủ Heuristic A* (AStar Bot)", lambda: AStarHeuristicBot("AStarBot")),
     "random_walk": ("🎲 Đối Thủ Nhiễu Loạn (Random Walk Bot)", lambda: RandomWalkBot("RandomBot")),
-    "neural_guided": ("🔬 AI Deep ResNet Heuristic (PyTorch)", lambda: NeuralGuidedSolver()),
     "greedy_baseline": ("⚡ Đối Thủ Tham Lam Cơ Bản", BaselineSolver),
 }
 
@@ -151,6 +145,7 @@ def api_create_match(req: CreateMatchRequest):
     active_matches[match_id] = {
         "engine": engine,
         "solvers": solvers,
+        "results": results,
         "current_day": req.num_days,
         "total_days": req.num_days,
         "initial_map": {
@@ -208,7 +203,8 @@ def api_run_all_match(match_id: str):
     engine: MultiTeamSimulationEngine = m_data["engine"]
     solvers = m_data["solvers"]
 
-    leaderboard = engine.run_match(solvers)
+    # Reuse already-computed match results from api_create_match to avoid double-running on depleted spots
+    leaderboard = m_data.get("results") or engine.run_match(solvers)
 
     road_states = {
         str(k): int(v)

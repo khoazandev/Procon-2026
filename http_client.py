@@ -9,12 +9,7 @@ from dataclasses import dataclass
 from typing import Optional, Dict, Any, Union, List
 import httpx
 from client import ProconClient
-from core.terrain import TerrainType, RoadState
-from core.map import GameMap, UdonSpot
-from core.agent import AgentType, AgentState, AgentActionType
-from core.simulator import SimulationEngine
 from core.match_cache import MatchStateCache
-from solver.apex_champion_solver import ApexChampionSolver
 
 @dataclass
 class MatchConnectionConfig:
@@ -41,9 +36,7 @@ class ProconHTTPClient:
             server_timeout_sec=self.config.timeout_sec,
             cache_dir=cache_dir,
         )
-        self.solver = self.procon_client.solver
         self.cache = self.procon_client.cache
-        self.logical_submissions_count = 0
         self.daily_logical_submissions: Dict[int, int] = {}
         self.session = httpx.Client(timeout=self.config.timeout_sec)
 
@@ -130,7 +123,6 @@ class ProconHTTPClient:
                 self.daily_logical_submissions[day] = (
                     self.daily_logical_submissions.get(day, 0) + 1
                 )
-                self.logical_submissions_count = self.daily_logical_submissions[day]
 
                 # Record RTT sample into TimeBudgetManager
                 self.procon_client.time_budget.record_rtt_sample(latency_ms)
@@ -200,7 +192,6 @@ class ProconHTTPClient:
                 self.daily_logical_submissions[day] = (
                     self.daily_logical_submissions.get(day, 0) + 1
                 )
-                self.logical_submissions_count = self.daily_logical_submissions[day]
                 self.procon_client.time_budget.record_rtt_sample(latency_ms)
 
                 return {
@@ -227,7 +218,7 @@ class ProconHTTPClient:
                  with fallback to generate_emergency_fallback_plan().
         Stage 2: Instant Safety Lock dispatch with dynamic socket timeout clamping (<= 200ms).
         Stage 3: Phase 2 Anytime Local Search execution during remaining match window.
-        Stage 4: Single Overwrite (or Emergency Rescue) dispatch at deadline.
+        Stage 4: Single Overwrite (or Emergency Rescue) dispatch immediately after Phase 2.
         """
         # Stage 1: Snapshot state to MatchStateCache & ingest payload
         state_payload = match_state or self.procon_client.latest_payload
@@ -244,43 +235,30 @@ class ProconHTTPClient:
         else:
             self.cache.save_state(self.config.match_id, day, {"day": day, "match_id": self.config.match_id})
 
-        # Check if compute_day_two_phase has been mocked or overridden (e.g. in test fixtures)
-        is_mocked = hasattr(self.procon_client.compute_day_two_phase, "assert_called")
-        if is_mocked:
-            plan1_json, plan2_json, meta_mock = self.procon_client.compute_day_two_phase()
-            base_plan = {}
-            meta1 = meta_mock
-            meta2 = meta_mock
-        else:
-            try:
-                plan1_json, base_plan, meta1 = self.procon_client.compute_phase_1()
-            except Exception:
-                plan1_json, base_plan = self.procon_client.generate_emergency_fallback_plan()
-                meta1 = {"phase_1_latency_ms": 0.0, "day": day, "fallback": True}
+        improved_plan = None
+        try:
+            plan1_json, base_plan, meta1 = self.procon_client.compute_phase_1()
+        except Exception:
+            plan1_json, base_plan = self.procon_client.generate_emergency_fallback_plan()
+            meta1 = {"phase_1_latency_ms": 0.0, "day": day, "fallback": True}
 
         # Stage 2: Time-Bounded Safety Lock Dispatch (<= 200ms)
         plan1_res = self.submit_day_action_safety_lock(day, plan1_json, max_retry_budget_ms=200.0)
 
         # Stage 3: Phase 2 Anytime Local Search Execution
-        if not is_mocked:
-            remaining_budget = self.procon_client.time_budget.get_remaining_budget()
-            plan2_json = None
-            meta2 = {}
-            if remaining_budget >= 0.15:
-                plan2_json, _, meta2 = self.procon_client.compute_phase_2(
-                    base_plan=base_plan,
-                    time_budget_sec=remaining_budget,
-                    min_budget_sec=0.15,
-                )
+        remaining_budget = self.procon_client.time_budget.get_remaining_budget()
+        plan2_json = None
+        meta2 = {}
+        if remaining_budget >= 0.15:
+            plan2_json, improved_plan, meta2 = self.procon_client.compute_phase_2(
+                base_plan=base_plan,
+                time_budget_sec=remaining_budget,
+                min_budget_sec=0.15,
+            )
 
-        # Stage 4: Single Overwrite / Emergency Rescue Dispatch at Deadline
+        # Stage 4: Single Overwrite / Emergency Rescue Dispatch immediately upon Phase 2 completion
         plan2_res = None
         is_rescue = False
-        deadline = self.procon_client.time_budget.get_safe_deadline()
-        wait_sec = deadline - time.perf_counter()
-        if wait_sec > 0 and not is_mocked:
-            time.sleep(wait_sec)
-
         safety_buffer_sec = self.procon_client.time_budget.safety_buffer_ms / 1000.0
 
         if self.daily_logical_submissions.get(day, 0) > 0:
@@ -301,6 +279,12 @@ class ProconHTTPClient:
             plan1_res.get("status") == "SUCCESS" or (plan2_res and plan2_res.get("status") == "SUCCESS")
         ) else "ERROR"
 
+        committed_plan: Union[Dict[int, Any], str, None] = None
+        if plan2_res and plan2_res.get("status") == "SUCCESS" and (improved_plan or plan2_json):
+            committed_plan = improved_plan if improved_plan else plan2_json
+        elif overall_status == "SUCCESS":
+            committed_plan = base_plan if base_plan else plan1_json
+
         return {
             "status": overall_status,
             "day": day,
@@ -308,6 +292,7 @@ class ProconHTTPClient:
             "plan1_result": plan1_res,
             "plan2_result": plan2_res,
             "is_rescue": is_rescue,
+            "committed_plan": committed_plan,
             "meta": {**meta1, **meta2},
         }
 
@@ -359,6 +344,8 @@ class ProconHTTPClient:
                 self.procon_client.engine.current_day = day
 
             res = self.play_turn_two_phase(day=day, match_state=day_state)
+            if res.get("status") == "SUCCESS" and res.get("committed_plan") is not None:
+                self.procon_client.commit_day_plan(res["committed_plan"])
             daily_results.append(res)
 
         return {
@@ -369,5 +356,71 @@ class ProconHTTPClient:
         }
 
 if __name__ == "__main__":
-    print("🚀 Procon-2026 Production HTTP REST Client initialized.")
+    import argparse
+    import sys
 
+    if hasattr(sys.stdout, "reconfigure"):
+        try:
+            sys.stdout.reconfigure(encoding="utf-8")
+        except Exception:
+            pass
+
+    parser = argparse.ArgumentParser(description="Procon-2026 HEXUDON Official Live Tournament HTTP Client")
+    parser.add_argument("--server-url", type=str, default="http://127.0.0.1:8080", help="Official match server URL")
+    parser.add_argument("--token", type=str, default="your_team_token", help="Team authentication Bearer token")
+    parser.add_argument("--match-id", type=int, default=1, help="Match ID to join")
+    parser.add_argument("--timeout", type=float, default=2.0, help="Server turn response timeout (seconds)")
+    parser.add_argument("--dry-run", action="store_true", help="Run a local self-test dry run of the 2-phase HTTP pipeline")
+    args = parser.parse_args()
+
+    cfg = MatchConnectionConfig(
+        server_url=args.server_url,
+        token=args.token,
+        match_id=args.match_id,
+        timeout_sec=args.timeout,
+    )
+    if args.dry_run:
+        from unittest.mock import patch, MagicMock
+        from mock_server.map_generator import generate_benchmark_map
+
+        gmap, pos = generate_benchmark_map(width=16, height=16, num_agents=4, num_chains=4, num_spots=8, seed=42)
+        mock_payload = {
+            "match_id": args.match_id,
+            "width": 16,
+            "height": 16,
+            "terrain_grid": [int(t) for t in gmap.terrain_grid],
+            "spots": [
+                {
+                    "spot_id": s.spot_id,
+                    "cell_id": s.cell_id,
+                    "chain_id": s.chain_id,
+                    "max_stock": s.max_stock,
+                    "current_stock": s.current_stock,
+                }
+                for s in gmap.spots.values()
+            ],
+            "agents": [{"agent_id": i, "cell_id": p} for i, p in enumerate(pos)],
+            "match_days": 3,
+            "steps_per_day": [25, 25, 25],
+            "response_time_sec": args.timeout,
+        }
+        mock_get = MagicMock(spec=httpx.Response, status_code=200)
+        mock_get.json.return_value = mock_payload
+        mock_get.raise_for_status.return_value = None
+        mock_post = MagicMock(spec=httpx.Response, status_code=200)
+        mock_post.json.return_value = {"status": "ok"}
+        mock_post.raise_for_status.return_value = None
+
+        with ProconHTTPClient(config=cfg) as client:
+            with patch.object(client.session, "get", return_value=mock_get), \
+                 patch.object(client.session, "post", return_value=mock_post):
+                summary = client.play_live_match()
+                print(
+                    f"🏆 Dry-Run Complete! Days played: {summary['match_days']} | "
+                    f"Chains memorized: {len(client.procon_client.engine.all_collected_chains)} | "
+                    f"Daily Sum: {client.procon_client.engine.daily_unique_chains_sum}"
+                )
+    else:
+        with ProconHTTPClient(config=cfg) as client:
+            summary = client.play_live_match()
+            print(f"🏆 Live Match {summary['match_id']} Finished ({summary['match_days']} days).")

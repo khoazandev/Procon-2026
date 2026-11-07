@@ -1,43 +1,7 @@
 import pytest
 from core.map import GameMap, TerrainType, UdonSpot
 from core.agent import AgentState, AgentType, AgentAction, AgentActionType
-from solver.multi_day_planner import MultiDayChainPartitioner
 from solver.cross_day_positioner import CrossDayPositioner, AgentTerminalState
-
-
-def test_multi_day_chain_partitioner_even_distribution():
-    terrain = [TerrainType.PLAIN] * 64
-    spots = {
-        10: UdonSpot(spot_id=1, cell_id=10, chain_id=101, max_stock=5, current_stock=5),
-        20: UdonSpot(spot_id=2, cell_id=20, chain_id=102, max_stock=5, current_stock=5),
-        30: UdonSpot(spot_id=3, cell_id=30, chain_id=103, max_stock=5, current_stock=5),
-        40: UdonSpot(spot_id=4, cell_id=40, chain_id=104, max_stock=5, current_stock=5),
-        50: UdonSpot(spot_id=5, cell_id=50, chain_id=105, max_stock=5, current_stock=5),
-        60: UdonSpot(spot_id=6, cell_id=60, chain_id=106, max_stock=5, current_stock=5),
-    }
-    game_map = GameMap(width=8, height=8, terrain_grid=terrain, spots=spots)
-
-    partition = MultiDayChainPartitioner.partition_chains(game_map, match_days=3)
-    assert len(partition) == 3
-    assert all(d in partition for d in [1, 2, 3])
-
-    all_assigned = set()
-    for d, chains in partition.items():
-        assert len(chains) == 2  # 6 chains / 3 days = 2 per day
-        all_assigned.update(chains)
-
-    assert all_assigned == {101, 102, 103, 104, 105, 106}
-
-
-def test_multi_day_chain_partitioner_single_day():
-    terrain = [TerrainType.PLAIN] * 64
-    spots = {
-        10: UdonSpot(spot_id=1, cell_id=10, chain_id=101, max_stock=5, current_stock=5),
-        20: UdonSpot(spot_id=2, cell_id=20, chain_id=102, max_stock=5, current_stock=5),
-    }
-    game_map = GameMap(width=8, height=8, terrain_grid=terrain, spots=spots)
-    partition = MultiDayChainPartitioner.partition_chains(game_map, match_days=1)
-    assert partition == {1: {101, 102}}
 
 
 def test_cross_day_positioner_simulate_trajectory():
@@ -88,7 +52,7 @@ def test_cross_day_rendezvous_low_fuel_patrol():
     p_term = AgentTerminalState(end_cell=10, rem_fuel=2, used_steps=10, rem_steps=10, visited_spots=set())
     r_term = AgentTerminalState(end_cell=13, rem_fuel=999, used_steps=10, rem_steps=10, visited_spots=set())
 
-    p_moves, r_moves = CrossDayPositioner._plan_end_of_day_rendezvous(game_map, p_term, r_term)
+    p_moves, r_moves = CrossDayPositioner._plan_refuel_rendezvous(game_map, p_term, r_term)
     # Refuel should navigate towards Patrol to meet
     assert len(r_moves) > 0 or len(p_moves) > 0
 
@@ -108,21 +72,6 @@ def test_cross_day_forward_staging_high_fuel_patrol():
     assert len(moves) > 0
     # Last action moves closer or to cell 25
     assert moves[-1].action_type == AgentActionType.MOVE
-
-
-def test_cross_day_refuel_centroid_staging():
-    terrain = [TerrainType.PLAIN] * 64
-    game_map = GameMap(width=8, height=8, terrain_grid=terrain, spots={})
-
-    # Refuel at cell 0 with 10 steps remaining
-    r_term = AgentTerminalState(end_cell=0, rem_fuel=999, used_steps=10, rem_steps=10, visited_spots=set())
-    # 2 patrols at cell 18 and cell 34
-    p1_term = AgentTerminalState(end_cell=18, rem_fuel=8, used_steps=10, rem_steps=10, visited_spots=set())
-    p2_term = AgentTerminalState(end_cell=34, rem_fuel=8, used_steps=10, rem_steps=10, visited_spots=set())
-
-    moves = CrossDayPositioner._plan_refuel_centroid_staging(game_map, r_term, [p1_term, p2_term])
-    assert len(moves) > 0
-    assert moves[0].action_type == AgentActionType.MOVE
 
 
 def test_cross_day_final_day_scavenger():

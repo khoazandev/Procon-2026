@@ -1,14 +1,19 @@
 """
-Cross-Day Strategic Positioning & End-of-Day Rendezvous Engine.
+Cross-Day Lookahead & Fleet Positioning Engine for HEXUDON.
+Converts end-of-day idle steps into strategic multi-day advantages:
+- Days 1..N-1: Forward staging toward next day's target chain centroid,
+  coupled with proactive refueling rendezvous when terminal fuel is low.
+- Final Day (Day N): Greedy multi-spot stock scavenging to maximize Criterion 3 (Total Udons).
 """
-from dataclasses import dataclass
-from typing import Dict, List, Set, Optional, Tuple
-from core.map import GameMap, UdonSpot, cell_id_to_xy, get_distance_cube
-from core.coordinates import offset_to_cube, cube_to_offset, HexCoord
-from core.agent import AgentState, AgentAction, AgentActionType, AgentType
-from solver.pathfinding import find_shortest_path_a_star
-from solver.multi_day_planner import MultiDayChainPartitioner
+
+from dataclasses import dataclass, field
+from typing import Dict, List, Set, Tuple, Optional
+from core.map import GameMap, UdonSpot
+from core.agent import AgentState, AgentType, AgentAction, AgentActionType
+from core.coordinates import HexCoord, cell_id_to_xy, offset_to_cube, cube_to_offset, hex_distance, get_neighbors
+from core.terrain import TerrainType
 from core.match_cache import PreFlightValidator
+from solver.pathfinding import find_shortest_path_a_star
 
 
 @dataclass
@@ -17,10 +22,15 @@ class AgentTerminalState:
     rem_fuel: int
     used_steps: int
     rem_steps: int
-    visited_spots: Set[int]
+    visited_spots: Set[int] = field(default_factory=set)
 
 
 class CrossDayPositioner:
+    """
+    Post-processing fleet trajectory extender that utilizes remaining step budget
+    at the end of each day without mutating or degrading the primary solver's plan.
+    """
+
     @staticmethod
     def _simulate_agent_trajectory(
         game_map: GameMap,
@@ -31,36 +41,113 @@ class CrossDayPositioner:
         curr_cell = agent.cell_id
         curr_fuel = agent.fuel
         used_steps = 0
-        visited_spots = set()
+        visited_spots = set(agent.daily_collected_spots)
 
         for act in actions:
             if used_steps >= max_steps:
                 break
             if act.action_type == AgentActionType.WAIT:
-                used_steps += act.wait_steps if act.wait_steps > 0 else 1
-            elif act.action_type == AgentActionType.MOVE:
-                if act.target_cell_id is None:
-                    continue
+                w = act.wait_steps if act.wait_steps and act.wait_steps > 0 else 1
+                if used_steps + w > max_steps:
+                    break
+                used_steps += w
+            elif act.action_type == AgentActionType.MOVE and act.target_cell_id is not None:
                 cost = game_map.get_movement_cost(curr_cell)
                 if used_steps + cost.steps > max_steps:
                     break
-                if agent.agent_type == AgentType.PATROL:
-                    if curr_fuel < cost.fuel:
-                        break
-                    curr_fuel -= cost.fuel
+                if agent.agent_type == AgentType.PATROL and curr_fuel < cost.fuel:
+                    break
                 used_steps += cost.steps
+                if agent.agent_type == AgentType.PATROL:
+                    curr_fuel -= cost.fuel
                 curr_cell = act.target_cell_id
                 if curr_cell in game_map.spots:
                     visited_spots.add(game_map.spots[curr_cell].spot_id)
 
-        rem_steps = max(0, max_steps - used_steps)
         return AgentTerminalState(
             end_cell=curr_cell,
             rem_fuel=curr_fuel,
             used_steps=used_steps,
-            rem_steps=rem_steps,
+            rem_steps=max(0, max_steps - used_steps),
             visited_spots=visited_spots,
         )
+
+    @staticmethod
+    def _simulate_fleet_terminal_states(
+        game_map: GameMap,
+        agents: Dict[int, AgentState],
+        base_plans: Dict[int, List[AgentAction]],
+        max_steps: int,
+    ) -> Dict[int, AgentTerminalState]:
+        """
+        Simulates all fleet agents in lockstep across t=0..max_steps so mid-day co-location
+        refueling is accurately reflected in terminal fuel and step counts.
+        """
+        fleet_st = {
+            aid: {
+                "cell_id": a.cell_id,
+                "fuel": a.fuel,
+                "max_fuel": a.max_fuel,
+                "agent_type": a.agent_type,
+                "busy_until": 0,
+                "pending_target": None,
+                "act_idx": 0,
+                "used_steps": 0,
+                "visited_spots": set(a.daily_collected_spots),
+            }
+            for aid, a in agents.items()
+        }
+        refuel_sts = [st for st in fleet_st.values() if st["agent_type"] == AgentType.REFUEL]
+        patrol_sts = [st for st in fleet_st.values() if st["agent_type"] == AgentType.PATROL]
+
+        for t in range(max_steps + 1):
+            for st in fleet_st.values():
+                if st["pending_target"] is not None and st["busy_until"] <= t:
+                    st["cell_id"] = st["pending_target"]
+                    st["pending_target"] = None
+                    if st["cell_id"] in game_map.spots:
+                        st["visited_spots"].add(game_map.spots[st["cell_id"]].spot_id)
+
+            if refuel_sts:
+                r_cells = {st["cell_id"] for st in refuel_sts}
+                for st in patrol_sts:
+                    if st["cell_id"] in r_cells:
+                        st["fuel"] = st["max_fuel"]
+
+            if t == max_steps:
+                break
+
+            for aid, st in fleet_st.items():
+                acts = base_plans.get(aid, [])
+                if st["act_idx"] < len(acts) and st["busy_until"] <= t:
+                    act = acts[st["act_idx"]]
+                    st["act_idx"] += 1
+                    if act.action_type == AgentActionType.WAIT:
+                        w = act.wait_steps if act.wait_steps and act.wait_steps > 0 else 1
+                        if t + w <= max_steps:
+                            st["busy_until"] = t + w
+                            st["used_steps"] = t + w
+                    elif act.action_type == AgentActionType.MOVE and act.target_cell_id is not None:
+                        cost = game_map.get_movement_cost(st["cell_id"])
+                        if t + cost.steps <= max_steps and (
+                            st["agent_type"] != AgentType.PATROL or st["fuel"] >= cost.fuel
+                        ):
+                            if st["agent_type"] == AgentType.PATROL:
+                                st["fuel"] -= cost.fuel
+                            st["pending_target"] = act.target_cell_id
+                            st["busy_until"] = t + cost.steps
+                            st["used_steps"] = t + cost.steps
+
+        return {
+            aid: AgentTerminalState(
+                end_cell=st["cell_id"],
+                rem_fuel=st["fuel"],
+                used_steps=st["used_steps"],
+                rem_steps=max(0, max_steps - st["used_steps"]),
+                visited_spots=st["visited_spots"],
+            )
+            for aid, st in fleet_st.items()
+        }
 
     @staticmethod
     def _cluster_patrols_to_refuels(
@@ -68,125 +155,128 @@ class CrossDayPositioner:
         patrol_terms: Dict[int, AgentTerminalState],
         refuel_terms: Dict[int, AgentTerminalState],
     ) -> Dict[int, List[int]]:
-        """Partitions each patrol to the nearest refuel car based on terminal cell distance."""
-        clustering: Dict[int, List[int]] = {r_id: [] for r_id in refuel_terms}
+        """
+        Assigns each Patrol car to its nearest Refuel car in hex distance
+        to prevent cross-map tanker zig-zagging.
+        """
         if not refuel_terms:
-            return clustering
+            return {}
+        w = game_map.width
+        clusters: Dict[int, List[int]] = {rid: [] for rid in refuel_terms}
 
-        for p_id, p_term in patrol_terms.items():
-            best_r_id = None
-            best_dist = float("inf")
-            px, py = cell_id_to_xy(p_term.end_cell, game_map.width)
-            for r_id, r_term in refuel_terms.items():
-                rx, ry = cell_id_to_xy(r_term.end_cell, game_map.width)
-                d = get_distance_cube(px, py, rx, ry)
+        for pid, p_term in patrol_terms.items():
+            px, py = cell_id_to_xy(p_term.end_cell, w)
+            best_rid = None
+            best_dist = 999999
+            for rid, r_term in refuel_terms.items():
+                rx, ry = cell_id_to_xy(r_term.end_cell, w)
+                d = hex_distance(px, py, rx, ry)
                 if d < best_dist:
                     best_dist = d
-                    best_r_id = r_id
-            if best_r_id is not None:
-                clustering[best_r_id].append(p_id)
+                    best_rid = rid
+            if best_rid is not None:
+                clusters[best_rid].append(pid)
 
-        return clustering
+        return clusters
 
     @staticmethod
-    def _plan_end_of_day_rendezvous(
+    def _plan_refuel_rendezvous(
         game_map: GameMap,
         p_term: AgentTerminalState,
         r_term: AgentTerminalState,
+        max_steps: int = 30,
     ) -> Tuple[List[AgentAction], List[AgentAction]]:
         """
-        Coordinates an end-of-day rendezvous between a low-fuel patrol and its assigned refuel car.
-        Refuel moves towards patrol along shortest path.
-        If refuel cannot reach patrol, patrol can advance towards refuel if safety permits.
+        Plans a mutual rendezvous between a low-fuel Patrol car and its assigned Refuel car
+        so they end the day co-located (triggering automatic refueling for the next day).
         """
         if p_term.end_cell == r_term.end_cell:
-            return ([], [])
+            return [], []
 
-        path = find_shortest_path_a_star(
-            game_map, r_term.end_cell, p_term.end_cell, max_steps=r_term.rem_steps + p_term.rem_steps
-        )
-        if not path or len(path) <= 1:
-            return ([], [])
+        w = game_map.width
+        px, py = cell_id_to_xy(p_term.end_cell, w)
+        rx, ry = cell_id_to_xy(r_term.end_cell, w)
+        dist = hex_distance(px, py, rx, ry)
 
-        r_actions: List[AgentAction] = []
-        curr_r_cell = r_term.end_cell
-        r_used_steps = 0
-        r_reached_idx = 0
+        # Case 1: Refuel car moves directly to Patrol's end cell while Patrol waits or makes 1 step
+        if r_term.rem_steps >= dist:
+            r_path = find_shortest_path_a_star(
+                game_map, r_term.end_cell, p_term.end_cell, max_steps=r_term.rem_steps
+            )
+            if r_path and len(r_path) > 1:
+                r_steps = sum(game_map.get_movement_cost(c).steps for c in r_path[:-1])
+                if r_steps <= r_term.rem_steps:
+                    r_actions = [
+                        AgentAction(action_type=AgentActionType.MOVE, target_cell_id=c)
+                        for c in r_path[1:]
+                    ]
+                    return [], r_actions
 
-        for idx in range(1, len(path)):
-            next_cell = path[idx]
-            cost = game_map.get_movement_cost(curr_r_cell)
-            if r_used_steps + cost.steps <= r_term.rem_steps:
-                r_actions.append(AgentAction(AgentActionType.MOVE, target_cell_id=next_cell))
-                r_used_steps += cost.steps
-                curr_r_cell = next_cell
-                r_reached_idx = idx
-            else:
-                break
+        # Case 2: Meet at an intermediate cell along the shortest path between Patrol and Refuel
+        full_path = find_shortest_path_a_star(game_map, p_term.end_cell, r_term.end_cell)
+        if not full_path or len(full_path) <= 1:
+            return [], []
 
+        p_curr = p_term.end_cell
+        p_fuel = p_term.rem_fuel
+        p_rem_steps = p_term.rem_steps
         p_actions: List[AgentAction] = []
-        if curr_r_cell == p_term.end_cell:
-            return (p_actions, r_actions)
 
-        # Refuel could not reach patrol. Patrol walks backwards along path towards Refuel.
-        curr_p_cell = p_term.end_cell
-        curr_p_fuel = p_term.rem_fuel
-        p_used_steps = 0
-
-        for idx in range(len(path) - 2, r_reached_idx - 1, -1):
-            next_cell = path[idx]
-            cost = game_map.get_movement_cost(curr_p_cell)
-            can_meet = (next_cell == curr_r_cell)
-            if p_used_steps + cost.steps <= p_term.rem_steps and curr_p_fuel >= cost.fuel:
-                if can_meet or (curr_p_fuel - cost.fuel >= 2):
-                    p_actions.append(AgentAction(AgentActionType.MOVE, target_cell_id=next_cell))
-                    p_used_steps += cost.steps
-                    curr_p_fuel -= cost.fuel
-                    curr_p_cell = next_cell
-                    if can_meet:
-                        break
-                else:
-                    break
-            else:
+        for idx in range(1, len(full_path)):
+            next_c = full_path[idx]
+            cost = game_map.get_movement_cost(p_curr)
+            if p_rem_steps < cost.steps or p_fuel < cost.fuel:
                 break
+            p_rem_steps -= cost.steps
+            p_fuel -= cost.fuel
+            p_curr = next_c
+            p_actions.append(AgentAction(action_type=AgentActionType.MOVE, target_cell_id=next_c))
 
-        return (p_actions, r_actions)
+            # Check if Refuel can reach p_curr within r_term.rem_steps
+            r_subpath = full_path[idx:][::-1]  # From r_term.end_cell to p_curr
+            r_steps = sum(game_map.get_movement_cost(c).steps for c in r_subpath[:-1])
+            if r_steps <= r_term.rem_steps:
+                r_actions = [
+                    AgentAction(action_type=AgentActionType.MOVE, target_cell_id=c)
+                    for c in r_subpath[1:]
+                ]
+                return p_actions, r_actions
+
+        return [], []
 
     @staticmethod
     def _plan_forward_staging(
         game_map: GameMap,
         p_term: AgentTerminalState,
-        target_chains: Set[int],
+        next_day_chains: Set[int],
     ) -> List[AgentAction]:
         """
-        Positions a high-fuel patrol adjacent to or on a target chain spot for day d+1.
-        Preserves safety fuel margin >= 2.
+        Moves Patrol car with remaining steps/fuel toward the closest unvisited spot
+        belonging to next_day_chains, keeping a safety reserve of >= 2 fuel.
         """
-        if not target_chains or p_term.rem_steps <= 1 or p_term.rem_fuel < 3:
+        if p_term.rem_steps < 2 or p_term.rem_fuel <= 2:
             return []
 
-        candidate_spots = [
+        w = game_map.width
+        px, py = cell_id_to_xy(p_term.end_cell, w)
+
+        # Stock refills to max_stock at the start of every day (official rules),
+        # so today's current_stock and visited spots do not matter for tomorrow.
+        target_spots = [
             s for s in game_map.spots.values()
-            if s.chain_id in target_chains and s.spot_id not in p_term.visited_spots
+            if s.max_stock > 0 and s.chain_id in next_day_chains
         ]
-        if not candidate_spots:
-            candidate_spots = [
-                s for s in game_map.spots.values()
-                if s.chain_id in target_chains
-            ]
-        if not candidate_spots:
+        if not target_spots:
+            target_spots = [s for s in game_map.spots.values() if s.max_stock > 0]
+        if not target_spots:
             return []
 
-        px, py = cell_id_to_xy(p_term.end_cell, game_map.width)
-        max_dist = min(p_term.rem_steps, p_term.rem_fuel - 2)
-        if max_dist <= 0:
-            return []
-
+        # Pick closest target spot by hex distance
         reachable_spots = []
-        for s in candidate_spots:
-            sx, sy = cell_id_to_xy(s.cell_id, game_map.width)
-            d = get_distance_cube(px, py, sx, sy)
-            if d <= max_dist:
+        for s in target_spots:
+            sx, sy = cell_id_to_xy(s.cell_id, w)
+            d = hex_distance(px, py, sx, sy)
+            if d > 0:
                 reachable_spots.append((d, s))
 
         if not reachable_spots:
@@ -196,113 +286,135 @@ class CrossDayPositioner:
 
         best_path = None
         for d, spot in reachable_spots[:1]:
-            path = find_shortest_path_a_star(game_map, p_term.end_cell, spot.cell_id, max_steps=p_term.rem_steps)
+            path = find_shortest_path_a_star(
+                game_map, p_term.end_cell, spot.cell_id, max_steps=p_term.rem_steps
+            )
             if path and len(path) > 1:
                 best_path = path
                 break
 
         if not best_path:
+            # Partial path toward closest spot even if full spot is beyond rem_steps
+            _, closest_spot = reachable_spots[0]
+            best_path = find_shortest_path_a_star(game_map, p_term.end_cell, closest_spot.cell_id)
+
+        if not best_path or len(best_path) <= 1:
             return []
 
         actions: List[AgentAction] = []
         curr_cell = p_term.end_cell
-        curr_fuel = p_term.rem_fuel
-        used_steps = 0
+        rem_steps = p_term.rem_steps
+        rem_fuel = p_term.rem_fuel
 
-        for next_cell in best_path[1:]:
+        for next_c in best_path[1:]:
             cost = game_map.get_movement_cost(curr_cell)
-            if used_steps + cost.steps > p_term.rem_steps:
+            if rem_steps < cost.steps or (rem_fuel - cost.fuel) < 2:
                 break
-            if curr_fuel - cost.fuel < 2:
-                break
-            actions.append(AgentAction(AgentActionType.MOVE, target_cell_id=next_cell))
-            used_steps += cost.steps
-            curr_fuel -= cost.fuel
-            curr_cell = next_cell
+            rem_steps -= cost.steps
+            rem_fuel -= cost.fuel
+            curr_cell = next_c
+            actions.append(AgentAction(action_type=AgentActionType.MOVE, target_cell_id=next_c))
+
+        from core.terrain import RoadState
+        while (
+            actions
+            and curr_cell != best_path[-1]
+            and game_map.terrain_grid[curr_cell] == TerrainType.ROAD
+            and game_map.road_states.get(curr_cell, RoadState.SMOOTH) in (RoadState.CONGESTED, RoadState.JAM)
+        ):
+            actions.pop()
+            curr_cell = best_path[len(actions)]
 
         return actions
 
     @staticmethod
-    def _plan_refuel_centroid_staging(
+    def _compute_hex_centroid_cell(
         game_map: GameMap,
-        r_term: AgentTerminalState,
-        assigned_patrol_terms: List[AgentTerminalState],
-    ) -> List[AgentAction]:
+        cell_ids: List[int],
+    ) -> Optional[int]:
         """
-        Repositions a refuel car towards the geometric centroid of its assigned patrol cluster.
+        Computes the rounded cube-coordinate centroid of a set of cells,
+        and snaps to the nearest passable non-POND cell via BFS if needed.
         """
-        if not assigned_patrol_terms or r_term.rem_steps <= 1:
-            return []
-
-        total_q = 0.0
-        total_r = 0.0
-        total_s = 0.0
-        for p in assigned_patrol_terms:
-            px, py = cell_id_to_xy(p.end_cell, game_map.width)
-            c = offset_to_cube(px, py)
+        if not cell_ids:
+            return None
+        w, h = game_map.width, game_map.height
+        total_q, total_r, total_s = 0.0, 0.0, 0.0
+        for cid in cell_ids:
+            x, y = cell_id_to_xy(cid, w)
+            c = offset_to_cube(x, y)
             total_q += c.q
             total_r += c.r
             total_s += c.s
 
-        n = len(assigned_patrol_terms)
+        n = len(cell_ids)
         avg_q = total_q / n
         avg_r = total_r / n
         avg_s = total_s / n
 
-        # Find closest passable cell
         def cube_round(fq: float, fr: float, fs: float) -> Tuple[int, int, int]:
             q = round(fq)
             r = round(fr)
             s = round(fs)
-            qd = abs(q - fq)
-            rd = abs(r - fr)
-            sd = abs(s - fs)
-            if qd > rd and qd > sd:
+            q_diff = abs(q - fq)
+            r_diff = abs(r - fr)
+            s_diff = abs(s - fs)
+            if q_diff > r_diff and q_diff > s_diff:
                 q = -r - s
-            elif rd > sd:
+            elif r_diff > s_diff:
                 r = -q - s
             else:
                 s = -q - r
-            return (q, r, s)
+            return int(q), int(r), int(s)
 
         rq, rr, rs = cube_round(avg_q, avg_r, avg_s)
-        col, row = cube_to_offset(HexCoord(rq, rr, rs))
-        best_cell = None
-        if 0 <= col < game_map.width and 0 <= row < game_map.height:
-            cid = row * game_map.width + col
-            if game_map.is_passable(cid):
-                best_cell = cid
+        cx, cy = cube_to_offset(HexCoord(rq, rr, rs))
+        cx = max(0, min(w - 1, cx))
+        cy = max(0, min(h - 1, cy))
+        center_cid = cy * w + cx
 
-        if best_cell is None:
-            min_dist = float("inf")
-            for cid in range(game_map.width * game_map.height):
-                if not game_map.is_passable(cid):
-                    continue
-                cx, cy = cell_id_to_xy(cid, game_map.width)
-                c = offset_to_cube(cx, cy)
-                d = (abs(c.q - avg_q) + abs(c.r - avg_r) + abs(c.s - avg_s)) / 2.0
-                if d < min_dist:
-                    min_dist = d
-                    best_cell = cid
+        if game_map.terrain_grid[center_cid] != TerrainType.POND:
+            return center_cid
 
-        if best_cell is None or best_cell == r_term.end_cell:
+        # BFS to nearest passable cell
+        visited = {center_cid}
+        queue = [center_cid]
+        while queue:
+            curr = queue.pop(0)
+            if game_map.terrain_grid[curr] != TerrainType.POND:
+                return curr
+            ux, uy = cell_id_to_xy(curr, w)
+            for nx, ny in get_neighbors(ux, uy, w, h):
+                nid = ny * w + nx
+                if nid not in visited:
+                    visited.add(nid)
+                    queue.append(nid)
+        return None
+
+    @staticmethod
+    def _plan_refuel_centroid_follow(
+        game_map: GameMap,
+        r_term: AgentTerminalState,
+        target_cell: int,
+    ) -> List[AgentAction]:
+        if r_term.rem_steps < 1 or r_term.end_cell == target_cell:
             return []
 
-        path = find_shortest_path_a_star(game_map, r_term.end_cell, best_cell, max_steps=r_term.rem_steps)
+        path = find_shortest_path_a_star(game_map, r_term.end_cell, target_cell)
         if not path or len(path) <= 1:
             return []
 
         actions: List[AgentAction] = []
         curr_cell = r_term.end_cell
-        used_steps = 0
+        rem_steps = r_term.rem_steps
 
-        for next_cell in path[1:]:
+        for next_c in path[1:]:
             cost = game_map.get_movement_cost(curr_cell)
-            if used_steps + cost.steps > r_term.rem_steps:
+            if rem_steps < cost.steps:
                 break
-            actions.append(AgentAction(AgentActionType.MOVE, target_cell_id=next_cell))
-            used_steps += cost.steps
-            curr_cell = next_cell
+            rem_steps -= cost.steps
+            curr_cell = next_c
+            actions.append(AgentAction(action_type=AgentActionType.MOVE, target_cell_id=next_c))
 
         return actions
 
@@ -310,39 +422,39 @@ class CrossDayPositioner:
     def _plan_final_day_scavenger(
         game_map: GameMap,
         p_term: AgentTerminalState,
+        remaining_stock: Optional[Dict[int, int]] = None,
     ) -> List[AgentAction]:
         """
         Final day greedy scavenger: Uses remaining steps and fuel to harvest any remaining udon stock.
         """
-        if p_term.rem_steps <= 1 or p_term.rem_fuel < 1:
+        if p_term.rem_steps < 1 or p_term.rem_fuel < 1:
             return []
 
+        w = game_map.width
         curr_cell = p_term.end_cell
         curr_fuel = p_term.rem_fuel
         used_steps = 0
         actions: List[AgentAction] = []
         visited_spots = set(p_term.visited_spots)
 
-        while (p_term.rem_steps - used_steps) >= 2 and curr_fuel >= 1:
+        while (p_term.rem_steps - used_steps) >= 1 and curr_fuel >= 1:
             candidate_spots = [
                 s for s in game_map.spots.values()
-                if s.current_stock > 0 and s.spot_id not in visited_spots
+                if (remaining_stock.get(s.spot_id, s.current_stock) if remaining_stock is not None else s.current_stock) > 0
+                and s.spot_id not in visited_spots
             ]
-            if not candidate_spots:
-                candidate_spots = [
-                    s for s in game_map.spots.values()
-                    if s.current_stock > 0 and s.cell_id != curr_cell
-                ]
             if not candidate_spots:
                 break
 
+            cx, cy = cell_id_to_xy(curr_cell, w)
             rem_s = p_term.rem_steps - used_steps
-            px, py = cell_id_to_xy(curr_cell, game_map.width)
+
+            # Filter by hex_distance lower bound (1 step, 1 fuel per hex)
             reachable_candidates = []
             for s in candidate_spots:
-                sx, sy = cell_id_to_xy(s.cell_id, game_map.width)
-                d = get_distance_cube(px, py, sx, sy)
-                if d <= rem_s and d <= curr_fuel:
+                sx, sy = cell_id_to_xy(s.cell_id, w)
+                d = hex_distance(cx, cy, sx, sy)
+                if 0 < d <= rem_s and d <= curr_fuel:
                     reachable_candidates.append((d, s))
 
             if not reachable_candidates:
@@ -351,34 +463,33 @@ class CrossDayPositioner:
             reachable_candidates.sort(key=lambda item: item[0])
 
             found_target = False
-            for d, target_spot in reachable_candidates[:3]:
-                path = find_shortest_path_a_star(game_map, curr_cell, target_spot.cell_id, max_steps=rem_s)
+            for d, target_spot in reachable_candidates[:2]:
+                path = find_shortest_path_a_star(
+                    game_map, curr_cell, target_spot.cell_id, max_steps=rem_s, max_fuel=curr_fuel
+                )
                 if not path or len(path) <= 1:
                     continue
 
-                path_steps = 0
-                path_fuel = 0
-                temp_c = curr_cell
-                possible = True
-
+                leg_steps = 0
+                leg_fuel = 0
+                temp_cell = curr_cell
                 for step_cell in path[1:]:
-                    cost = game_map.get_movement_cost(temp_c)
-                    if (used_steps + path_steps + cost.steps > p_term.rem_steps) or (curr_fuel < path_fuel + cost.fuel):
-                        possible = False
-                        break
-                    path_steps += cost.steps
-                    path_fuel += cost.fuel
-                    temp_c = step_cell
+                    c_cost = game_map.get_movement_cost(temp_cell)
+                    leg_steps += c_cost.steps
+                    leg_fuel += c_cost.fuel
+                    temp_cell = step_cell
 
-                if possible:
+                if leg_steps <= rem_s and leg_fuel <= curr_fuel:
                     for step_cell in path[1:]:
-                        cost = game_map.get_movement_cost(curr_cell)
-                        actions.append(AgentAction(AgentActionType.MOVE, target_cell_id=step_cell))
-                        used_steps += cost.steps
-                        curr_fuel -= cost.fuel
+                        c_cost = game_map.get_movement_cost(curr_cell)
+                        actions.append(AgentAction(action_type=AgentActionType.MOVE, target_cell_id=step_cell))
+                        used_steps += c_cost.steps
+                        curr_fuel -= c_cost.fuel
                         curr_cell = step_cell
 
                     visited_spots.add(target_spot.spot_id)
+                    if remaining_stock is not None:
+                        remaining_stock[target_spot.spot_id] = max(0, remaining_stock.get(target_spot.spot_id, 1) - 1)
                     found_target = True
                     break
 
@@ -395,29 +506,36 @@ class CrossDayPositioner:
         match_days: int,
         steps_per_day: List[int],
         base_plans: Dict[int, List[AgentAction]],
-        target_chains_by_day: Optional[Dict[int, Set[int]]] = None,
+        low_fuel_threshold: int = 5,
+        all_collected_chains: Optional[Set[int]] = None,
     ) -> Dict[int, List[AgentAction]]:
         """
-        Extends base daily plans with strategic cross-day positioning:
-        - Day d < D:
-            * Low-fuel patrols (rem_fuel <= 4) rendezvous with nearest refuel car.
-            * High-fuel patrols (rem_fuel >= 5) forward stage near tomorrow's chains.
-            * Uncommitted refuel cars stage to the centroid of their assigned patrol cluster.
-        - Day d == D:
-            * Patrols greedily scavenge remaining udon stocks.
-        Safely validates extended plan via PreFlightValidator; falls back to base_plans on failure.
+        Extends base_plans with end-of-day positioning or final-day scavenging.
+        Guarantees immutability of existing base_plans actions and validates via PreFlightValidator.
         """
-        if current_day <= 0 or current_day > len(steps_per_day):
+        if not agents or current_day < 1 or current_day > len(steps_per_day):
             return base_plans
 
         max_steps = steps_per_day[current_day - 1]
 
-        # 1. Simulate base plan trajectories
+        # 1. Fast trajectory simulation; upgrade to lockstep fleet simulation only when a refuel car
+        # is present and a patrol car drops into low fuel (preserving < 1.5ms Phase 1 latency).
         terminal_states: Dict[int, AgentTerminalState] = {}
         for aid, agent in agents.items():
             acts = base_plans.get(aid, [])
             terminal_states[aid] = CrossDayPositioner._simulate_agent_trajectory(
                 game_map, agent, acts, max_steps
+            )
+
+        has_refuels = any(a.agent_type == AgentType.REFUEL for a in agents.values())
+        has_low_fuel_patrol = any(
+            terminal_states[aid].rem_fuel <= low_fuel_threshold
+            for aid, a in agents.items()
+            if a.agent_type == AgentType.PATROL
+        )
+        if has_refuels and has_low_fuel_patrol:
+            terminal_states = CrossDayPositioner._simulate_fleet_terminal_states(
+                game_map, agents, base_plans, max_steps
             )
 
         patrol_terms = {
@@ -429,67 +547,84 @@ class CrossDayPositioner:
             if agents[aid].agent_type == AgentType.REFUEL
         }
 
-        # 2. Cluster patrols to refuels
-        clustering = CrossDayPositioner._cluster_patrols_to_refuels(game_map, patrol_terms, refuel_terms)
+        # Check if any agent has remaining steps
+        if all(term.rem_steps <= 0 for term in terminal_states.values()):
+            return base_plans
 
-        # 3. Branching logic
         extensions: Dict[int, List[AgentAction]] = {aid: [] for aid in agents}
 
         if current_day == match_days:
-            # Final Day: Greedy stock scavenger
+            # Final Day: Greedy stock scavenger with shared remaining stock tracking
+            rem_stock = {s.spot_id: s.current_stock for s in game_map.spots.values()}
+            for p_term in patrol_terms.values():
+                for sid in p_term.visited_spots:
+                    if sid in rem_stock:
+                        rem_stock[sid] = max(0, rem_stock[sid] - 1)
             for pid, p_term in patrol_terms.items():
-                extensions[pid] = CrossDayPositioner._plan_final_day_scavenger(game_map, p_term)
+                extensions[pid] = CrossDayPositioner._plan_final_day_scavenger(
+                    game_map, p_term, remaining_stock=rem_stock
+                )
         else:
-            # Multi-day partitioned target chains
-            if target_chains_by_day is None:
-                target_chains_by_day = MultiDayChainPartitioner.partition_chains(game_map, match_days)
+            # Stage toward chains never collected in this match (criterion 1).
+            # Every chain counts again each day (criterion 2), so no per-day chain split.
+            spot_chain = {s.spot_id: s.chain_id for s in game_map.spots.values()}
+            collected = set(all_collected_chains or set())
+            for p_term in patrol_terms.values():
+                collected.update(spot_chain[sid] for sid in p_term.visited_spots if sid in spot_chain)
+            next_day_chains = {s.chain_id for s in game_map.spots.values()} - collected
 
-            tomorrow_chains = target_chains_by_day.get(current_day + 1, set())
-            refuels_committed: Set[int] = set()
-            patrols_handled: Set[int] = set()
+            # Cluster patrols to nearest refuel cars
+            clusters = CrossDayPositioner._cluster_patrols_to_refuels(game_map, patrol_terms, refuel_terms)
+            busy_refuels: Set[int] = set()
+            staged_patrols: Set[int] = set()
 
-            # Handle low-fuel patrols for rendezvous
-            for rid, assigned_pids in clustering.items():
-                if rid not in refuel_terms:
-                    continue
+            # 2. Priority 1: Refuel Rendezvous for low-fuel patrols
+            for rid, assigned_pids in clusters.items():
                 r_term = refuel_terms[rid]
                 low_fuel_pids = [
                     pid for pid in assigned_pids
-                    if pid in patrol_terms and patrol_terms[pid].rem_fuel <= 4
+                    if patrol_terms[pid].rem_fuel < low_fuel_threshold
                 ]
                 if low_fuel_pids:
-                    best_pid = min(low_fuel_pids, key=lambda p: patrol_terms[p].rem_fuel)
-                    p_acts, r_acts = CrossDayPositioner._plan_end_of_day_rendezvous(
-                        game_map, patrol_terms[best_pid], r_term
+                    # Pick most urgent low-fuel patrol
+                    low_fuel_pids.sort(key=lambda pid: patrol_terms[pid].rem_fuel)
+                    urgent_pid = low_fuel_pids[0]
+                    p_ext, r_ext = CrossDayPositioner._plan_refuel_rendezvous(
+                        game_map, patrol_terms[urgent_pid], r_term, max_steps
                     )
-                    extensions[best_pid].extend(p_acts)
-                    extensions[rid].extend(r_acts)
-                    refuels_committed.add(rid)
-                    patrols_handled.add(best_pid)
+                    if p_ext or r_ext:
+                        extensions[urgent_pid] = p_ext
+                        extensions[rid] = r_ext
+                        busy_refuels.add(rid)
+                        staged_patrols.add(urgent_pid)
 
-            # High-fuel patrols forward staging
+            # 3. Priority 2: Forward Staging toward Day D+1 target chains for healthy patrols
+            final_patrol_cells: Dict[int, int] = {}
             for pid, p_term in patrol_terms.items():
-                if pid not in patrols_handled:
-                    if p_term.rem_fuel >= 3:
-                        p_acts = CrossDayPositioner._plan_forward_staging(
-                            game_map, p_term, tomorrow_chains
-                        )
-                        extensions[pid].extend(p_acts)
-                    patrols_handled.add(pid)
-
-            # Uncommitted refuel cars: centroid staging
-            for rid, r_term in refuel_terms.items():
-                if rid not in refuels_committed:
-                    assigned = [
-                        patrol_terms[pid] for pid in clustering.get(rid, [])
-                        if pid in patrol_terms
-                    ]
-                    r_acts = CrossDayPositioner._plan_refuel_centroid_staging(
-                        game_map, r_term, assigned
+                if pid not in staged_patrols and p_term.rem_fuel >= low_fuel_threshold:
+                    p_ext = CrossDayPositioner._plan_forward_staging(
+                        game_map, p_term, next_day_chains
                     )
-                    extensions[rid].extend(r_acts)
+                    extensions[pid] = p_ext
+                    staged_patrols.add(pid)
+                # Track final cell after extension
+                if extensions[pid]:
+                    last_move = [a for a in extensions[pid] if a.action_type == AgentActionType.MOVE]
+                    final_patrol_cells[pid] = last_move[-1].target_cell_id if last_move else p_term.end_cell
+                else:
+                    final_patrol_cells[pid] = p_term.end_cell
 
-        # 4. Combine base_plans with extensions
+            # 4. Priority 3: Idle Refuel cars follow their cluster's final patrol centroid
+            for rid, assigned_pids in clusters.items():
+                if rid not in busy_refuels and assigned_pids:
+                    cluster_cells = [final_patrol_cells[pid] for pid in assigned_pids]
+                    centroid_cell = CrossDayPositioner._compute_hex_centroid_cell(game_map, cluster_cells)
+                    if centroid_cell is not None:
+                        extensions[rid] = CrossDayPositioner._plan_refuel_centroid_follow(
+                            game_map, refuel_terms[rid], centroid_cell
+                        )
+
+        # Combine base_plans and extensions
         combined_plans: Dict[int, List[AgentAction]] = {}
         for aid in agents:
             base = list(base_plans.get(aid, []))
@@ -498,11 +633,9 @@ class CrossDayPositioner:
 
         # 5. Validate with PreFlightValidator
         valid, _ = PreFlightValidator.validate_actions(
-            game_map, agents, combined_plans, max_steps=max_steps
+            game_map, agents, combined_plans, max_steps
         )
         if not valid:
             return base_plans
 
         return combined_plans
-
-

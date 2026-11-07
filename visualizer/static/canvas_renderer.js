@@ -38,7 +38,19 @@ class HexRenderer {
     this.radius = 22;
     this.board = null;
     this.roadStates = {};
+    this.teamColors = {};
     this.pulses = []; // Temporary pulse animations
+  }
+
+  setTeams(teams) {
+    this.teamColors = {};
+    if (Array.isArray(teams)) {
+      for (const t of teams) {
+        if (t && t.team_id && t.color) {
+          this.teamColors[t.team_id] = t.color;
+        }
+      }
+    }
   }
 
   resize(mapWidth, mapHeight) {
@@ -237,8 +249,11 @@ class HexRenderer {
 
     if (!currentTick || !currentTick.teams) return;
 
-    // 2. Render vehicles with Lerp Interpolation
-    for (const [teamId, tData] of Object.entries(currentTick.teams)) {
+    // 2. Render vehicles with Lerp Interpolation and distinct Team Colors
+    const teamEntries = Object.entries(currentTick.teams);
+    for (let tIdx = 0; tIdx < teamEntries.length; tIdx++) {
+      const [teamId, tData] = teamEntries[tIdx];
+      const teamColor = this.teamColors[teamId] || CHAIN_PALETTE[tIdx % CHAIN_PALETTE.length];
       const agentsNow = tData.agents || [];
       const agentsNext = (nextTick && nextTick.teams && nextTick.teams[teamId]) ? nextTick.teams[teamId].agents : agentsNow;
 
@@ -253,16 +268,16 @@ class HexRenderer {
         const curX = (1 - alpha) * posStart.cx + alpha * posEnd.cx;
         const curY = (1 - alpha) * posStart.cy + alpha * posEnd.cy;
 
-        // Vehicle Body
+        // Vehicle Body with Team Color Ring
         const isRefuel = aNow.type === "REFUEL";
         const vRadius = this.radius * 0.45;
 
         ctx.beginPath();
         ctx.arc(curX, curY, vRadius, 0, Math.PI * 2);
-        ctx.fillStyle = isRefuel ? "#f59e0b" : "#38bdf8";
+        ctx.fillStyle = isRefuel ? "#f59e0b" : teamColor;
         ctx.fill();
-        ctx.lineWidth = 2;
-        ctx.strokeStyle = "#ffffff";
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = isRefuel ? teamColor : "#ffffff";
         ctx.stroke();
 
         // Icon inside vehicle

@@ -1,12 +1,12 @@
 """
 Official Tournament Client Bridge for Procon-2026 HEXUDON.
-Loads the evolved Invincible Champion Genome and responds to match server requests in milliseconds.
+Plans each day with ApexChampionSolver and responds to match server requests in milliseconds.
 Features pre-match optimal agent role declaration (PATROL vs REFUEL).
 """
-import os
+import copy
 import json
 import time
-from typing import Optional, Dict, List, Any, Tuple
+from typing import Optional, Dict, List, Any, Tuple, Union
 from core.terrain import TerrainType, RoadState
 from core.map import GameMap, UdonSpot
 from core.agent import AgentType, AgentState, AgentAction, AgentActionType
@@ -21,13 +21,12 @@ from solver.fleet_role_allocator import allocate_fleet_roles
 class ProconClient:
     def __init__(
         self,
-        genome_path: str = "models/invincible_champion_genome.json",
         server_timeout_sec: float = 2.0,
         initial_rtt_ms: float = 100.0,
         safety_buffer_ms: float = 300.0,
         cache_dir: str = ".cache",
     ):
-        self.solver = ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ, genome_path=genome_path)
+        self.solver = ApexChampionSolver(TacticalPlanMode.PLAN_AUTO_ADAPTIVE)
         self.engine: Optional[SimulationEngine] = None
         self.time_budget = TimeBudgetManager(
             server_timeout_sec=server_timeout_sec,
@@ -51,6 +50,51 @@ class ProconClient:
             match_days=match_days,
             steps_per_day=steps_per_day,
         )
+
+    def commit_day_plan(self, plan: Union[Dict[int, List[AgentAction]], str, None]) -> None:
+        """
+        Commits the executed day plan to internal engine memory so cross-day
+        all_collected_chains, daily_unique_chains_sum, and total_udons_collected
+        persist accurately across Day 1 -> Day N in live matches.
+        """
+        if self.engine is None or not plan:
+            return
+        parsed_plan: Dict[int, List[AgentAction]] = {}
+        if isinstance(plan, str):
+            try:
+                raw = json.loads(plan)
+                actions_dict = raw.get("actions", raw) if isinstance(raw, dict) else {}
+                for aid_str, acts in actions_dict.items():
+                    aid = int(aid_str)
+                    parsed_acts: List[AgentAction] = []
+                    for a in acts:
+                        if a.get("type") == "MOVE":
+                            parsed_acts.append(
+                                AgentAction(AgentActionType.MOVE, target_cell_id=int(a["target"]))
+                            )
+                        elif a.get("type") == "WAIT":
+                            parsed_acts.append(
+                                AgentAction(AgentActionType.WAIT, wait_steps=int(a.get("steps", 1)))
+                            )
+                    parsed_plan[aid] = parsed_acts
+            except Exception:
+                return
+        elif isinstance(plan, dict):
+            parsed_plan = plan
+        else:
+            return
+
+        sim_engine = copy.deepcopy(self.engine)
+        max_day_steps = sim_engine.steps_per_day[sim_engine.current_day - 1]
+        sim_engine.simulate_day_discrete(parsed_plan, max_day_steps=max_day_steps)
+
+        day_chains = set()
+        for a in sim_engine.agents.values():
+            day_chains.update(a.daily_collected_chains)
+
+        self.engine.all_collected_chains.update(day_chains)
+        self.engine.daily_unique_chains_sum += len(day_chains)
+        self.engine.total_udons_collected = sim_engine.total_udons_collected
 
     def declare_initial_agent_roles(self, payload: Dict[str, Any]) -> List[Dict[str, Any]]:
         """
@@ -164,19 +208,6 @@ class ProconClient:
         }
         return json.dumps(response, indent=2)
 
-    def compute_day_actions(self) -> str:
-        """
-        Computes actions for the current day and returns JSON string for submission.
-        """
-        if self.engine is None:
-            raise ValueError("Match has not been set up yet.")
-
-        t0 = time.perf_counter()
-        plan = self.solver.plan_day(self.engine)
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-
-        return self.format_plan_to_json(plan, elapsed_ms)
-
     def generate_emergency_fallback_plan(self) -> Tuple[str, Dict[int, List[AgentAction]]]:
         """
         Generates a 100% valid stationary WAIT plan for all fleet agents across all remaining steps.
@@ -227,7 +258,6 @@ class ProconClient:
         self,
         base_plan: Dict[int, List[AgentAction]],
         time_budget_sec: Optional[float] = None,
-        deep_solver: Optional[Any] = None,
         min_budget_sec: float = 0.15,
     ) -> Tuple[Optional[str], Optional[Dict[int, List[AgentAction]]], Dict[str, Any]]:
         """
@@ -259,7 +289,6 @@ class ProconClient:
                 self.engine,
                 time_budget_sec=budget,
                 base_plan=base_plan,
-                deep_solver=deep_solver,
             )
             p2_latency_ms = (time.perf_counter() - t_p2_start) * 1000.0
 
@@ -268,9 +297,13 @@ class ProconClient:
                     self.engine.game_map, self.engine.agents, cand_plan_2, max_steps
                 )
                 if valid2:
-                    plan_2 = cand_plan_2
-                    phase_2_improved = True
-                    _, final_chains, final_udons = DailyGoalEvaluator.evaluate(self.engine, plan_2)
+                    # Full-fleet simulation (incl. refueling). Only overwrite on a real
+                    # (chains, udons) gain; anything else just costs response time.
+                    _, c_chains, c_udons = DailyGoalEvaluator.evaluate(self.engine, cand_plan_2)
+                    if (c_chains, c_udons) > (base_chains, base_udons):
+                        plan_2 = cand_plan_2
+                        phase_2_improved = True
+                        final_chains, final_udons = c_chains, c_udons
 
         plan2_json = (
             self.format_plan_to_json(plan_2, p2_latency_ms)
@@ -287,37 +320,6 @@ class ProconClient:
             "day": self.engine.current_day,
         }
         return plan2_json, plan_2, meta
-
-    def compute_day_two_phase(
-        self,
-        server_timeout_sec: Optional[float] = None,
-        deep_solver: Optional[Any] = None,
-    ) -> Tuple[str, Optional[str], Dict[str, Any]]:
-        """
-        Executes two-phase turn computation (backward-compatible wrapper):
-        - Calls compute_phase_1().
-        - Calls compute_phase_2(base_plan).
-        - Returns (plan1_json, plan2_json, combined_meta).
-        """
-        if server_timeout_sec is not None:
-            self.time_budget.server_timeout_sec = float(server_timeout_sec)
-
-        plan1_json, base_plan, meta1 = self.compute_phase_1()
-        plan2_json, improved_plan, meta2 = self.compute_phase_2(
-            base_plan=base_plan,
-            deep_solver=deep_solver,
-        )
-
-        combined_meta = {
-            "phase_1_latency_ms": meta1["phase_1_latency_ms"],
-            "early_exit": False,
-            "chains_count": meta2["chains_count"],
-            "udons_count": meta2["udons_count"],
-            "phase_2_latency_ms": meta2["phase_2_latency_ms"],
-            "phase_2_improved": meta2["phase_2_improved"],
-            "day": self.engine.current_day,
-        }
-        return plan1_json, plan2_json, combined_meta
 
 
 if __name__ == "__main__":

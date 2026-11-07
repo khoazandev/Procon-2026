@@ -20,7 +20,6 @@ class AStarHeuristicBot(BaseArenaBot):
         day: int,
         steps: int,
         day_road_states: Dict[int, RoadState],
-        opponent_positions: Dict[str, Dict[int, int]],
     ) -> Dict[int, List[AgentAction]]:
         plan: Dict[int, List[AgentAction]] = {}
         refuel_agents = [a for a in agents.values() if a.agent_type == AgentType.REFUEL]
@@ -35,13 +34,20 @@ class AStarHeuristicBot(BaseArenaBot):
                 min(self._dist(game_map, curr, r.cell_id) for r in refuel_agents)
                 if refuel_agents else 0
             )
-            dynamic_reserve = dist_to_refuel * 2 + 2
+            dynamic_reserve = min(4, dist_to_refuel + 1)
 
             target = None
-            if agent.agent_type == AgentType.PATROL and agent.fuel <= dynamic_reserve and refuel_agents:
+            if agent.agent_type == AgentType.REFUEL:
+                patrols = [a for a in agents.values() if a.agent_type == AgentType.PATROL]
+                if patrols:
+                    target = min(patrols, key=lambda p: (p.fuel, self._dist(game_map, curr, p.cell_id))).cell_id
+            elif agent.agent_type == AgentType.PATROL and agent.fuel <= dynamic_reserve and refuel_agents:
                 target = min(refuel_agents, key=lambda r: self._dist(game_map, curr, r.cell_id)).cell_id
             else:
-                spots = [cid for cid, s in game_map.spots.items() if s.current_stock > 0]
+                spots = [
+                    cid for cid, s in game_map.spots.items()
+                    if s.current_stock > 0 and s.spot_id not in agent.daily_collected_spots
+                ]
                 if spots:
                     target = min(spots, key=lambda s: self._dist(game_map, curr, s))
                 elif refuel_agents:

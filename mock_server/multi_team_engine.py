@@ -115,17 +115,12 @@ class MultiTeamSimulationEngine:
                         plan = solver.plan_day(engine)
                     except TypeError:
                         # BaseArenaBot style signature
-                        opponent_positions = {
-                            t: {a.agent_id: a.cell_id for a in e.agents.values()}
-                            for t, e in self.team_engines.items() if t != team_id
-                        }
                         plan = solver.plan_day(
                             game_map=engine.game_map,
                             agents=engine.agents,
                             day=day,
                             steps=max_day_steps,
                             day_road_states=shared_road_states,
-                            opponent_positions=opponent_positions,
                         )
                 else:
                     plan = {}
@@ -219,7 +214,6 @@ class MultiTeamSimulationEngine:
                         if agent.cell_id in self.road_cell_ids:
                             self.traffic_tracker.record_stop(
                                 day=day,
-                                team_id=team_id,
                                 cell_id=agent.cell_id,
                                 steps=1,
                             )

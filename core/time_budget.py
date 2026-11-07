@@ -34,15 +34,13 @@ class TimeBudgetManager:
     def start_day(
         self,
         server_start_timestamp: Optional[float] = None,
-        server_start_time: Optional[float] = None,
     ) -> float:
         """
         Starts the timing window for the current day.
         Compensates for incoming transmission lag using half-RTT offset:
         calibrated_t0 = now - (rtt_ms / 2.0) / 1000.0
         """
-        start = server_start_timestamp if server_start_timestamp is not None else server_start_time
-        now = start if start is not None else time.perf_counter()
+        now = server_start_timestamp if server_start_timestamp is not None else time.perf_counter()
         half_rtt_sec = (self.rtt_ms / 2.0) / 1000.0
         self.calibrated_t0 = now - half_rtt_sec
         self.day_started = True
@@ -66,8 +64,3 @@ class TimeBudgetManager:
         now = time.perf_counter()
         return max(0.0, self.get_safe_deadline() - now)
 
-    def can_run_phase_2(self, min_budget_sec: float = 0.50) -> bool:
-        """
-        Determines if there is sufficient headroom to trigger Phase 2 optimization.
-        """
-        return self.get_remaining_budget() >= min_budget_sec

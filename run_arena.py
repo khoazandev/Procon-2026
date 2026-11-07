@@ -16,7 +16,6 @@ from mock_server.bots import (
     RandomWalkBot,
     GreedyCollectorBot,
     AStarHeuristicBot,
-    SaboteurBot,
     ApexCloneBot,
 )
 from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
@@ -25,7 +24,7 @@ from solver.baseline_solver import BaselineSolver
 
 def run_mode_8team(size=32, days=5, steps=30, num_agents=8, export_path=None):
     print("=" * 85)
-    print(f"🏆 CHẾ ĐỘ 1: ĐẠI CHIẾN 8 ĐỘI ĐỒNG THỜI (MAP {size}x{size}, {days} NGÀY, {steps} STEPS/NGÀY)")
+    print(f"🏆 CHẾ ĐỘ 1: ĐẠI CHIẾN 7 ĐỘI ĐỒNG THỜI (MAP {size}x{size}, {days} NGÀY, {steps} STEPS/NGÀY)")
     print("=" * 85)
 
     game_map, agent_positions = generate_benchmark_map(
@@ -39,24 +38,22 @@ def run_mode_8team(size=32, days=5, steps=30, num_agents=8, export_path=None):
 
     team_names = [
         "👑 Team 1: APEX Alpha (Our Champion)",
-        "💣 Team 2: Saboteur Bot (Opponent)",
+        "🤖 Team 2: APEX Clone Bot (Opponent)",
         "📐 Team 3: AStar Heuristic Bot (Opponent)",
         "⚡ Team 4: Greedy Collector Bot (Opponent)",
         "🎲 Team 5: Random Walk Bot (Opponent)",
-        "🛡️ Team 6: APEX Charlie Range (Internal Rival)",
-        "🧠 Team 7: APEX Bravo Trap (Internal Rival)",
-        "🚗 Team 8: Baseline Greedy (Classic Rival)",
+        "🎯 Team 6: APEX Auto-Adaptive (Live Mode)",
+        "🚗 Team 7: Baseline Greedy (Classic Rival)",
     ]
 
     solvers = {
         team_names[0]: ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ),
-        team_names[1]: SaboteurBot("SaboteurBot", seed=42),
+        team_names[1]: ApexCloneBot("ApexClone", seed=42),
         team_names[2]: AStarHeuristicBot("AStarBot", seed=42),
         team_names[3]: GreedyCollectorBot("GreedyBot", seed=42),
         team_names[4]: RandomWalkBot("RandomBot", seed=42),
-        team_names[5]: ApexChampionSolver(TacticalPlanMode.PLAN_CHARLIE_RANGE),
-        team_names[6]: ApexChampionSolver(TacticalPlanMode.PLAN_BRAVO_SABOTAGE),
-        team_names[7]: BaselineSolver(),
+        team_names[5]: ApexChampionSolver(TacticalPlanMode.PLAN_AUTO_ADAPTIVE),
+        team_names[6]: BaselineSolver(),
     }
 
     teams_agents = {}
@@ -80,7 +77,7 @@ def run_mode_8team(size=32, days=5, steps=30, num_agents=8, export_path=None):
     leaderboard, replay = engine.run_match_with_replay(solvers)
     elapsed = (time.time() - t0) * 1000
 
-    print(f"\n✅ KẾT QUẢ ĐẠI CHIẾN 8 ĐỘI (Thời gian giải lập: {elapsed:.1f}ms):")
+    print(f"\n✅ KẾT QUẢ ĐẠI CHIẾN 7 ĐỘI (Thời gian giải lập: {elapsed:.1f}ms):")
     print(f"{'Hạng':<5} | {'Đội thi':<44} | {'Chuỗi Cả Trận':<14} | {'Điểm Ngày':<10} | {'Tổng Tô':<8} | {'Độ trễ':<8}")
     print("-" * 105)
     for r in leaderboard:

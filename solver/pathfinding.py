@@ -19,12 +19,12 @@ def _find_1d_a_star(
     sx, sy = cell_id_to_xy(start_cell, w)
     start_h = hex_distance(sx, sy, gx, gy)
 
-    frontier = [(start_h, 0, start_cell)]
-    visited_costs = {start_cell: 0}
+    frontier = [(start_h, 0, 0, start_cell)]
+    visited_costs = {start_cell: (0, 0)}
     came_from = {}
 
     while frontier:
-        f, cost, curr = heapq.heappop(frontier)
+        f, cost, fuel, curr = heapq.heappop(frontier)
 
         if curr == goal_cell:
             path = [curr]
@@ -34,13 +34,16 @@ def _find_1d_a_star(
             path.reverse()
             return path
 
-        if cost > visited_costs.get(curr, float("inf")):
+        best_cost, best_fuel = visited_costs.get(curr, (999999, 999999))
+        if cost > best_cost or (cost == best_cost and fuel > best_fuel):
             continue
 
         if max_steps is not None and cost >= max_steps:
             continue
 
-        curr_cost = game_map.get_movement_cost(curr).steps
+        move_cost = game_map.get_movement_cost(curr)
+        curr_cost = move_cost.steps
+        curr_fuel = move_cost.fuel
         cx, cy = cell_id_to_xy(curr, w)
 
         for nx, ny in get_neighbors(cx, cy, w, h):
@@ -51,12 +54,14 @@ def _find_1d_a_star(
             new_cost = cost + curr_cost
             if max_steps is not None and new_cost > max_steps:
                 continue
+            new_fuel = fuel + curr_fuel
 
-            if new_cost < visited_costs.get(nid, float("inf")):
-                visited_costs[nid] = new_cost
+            prev_cost, prev_fuel = visited_costs.get(nid, (999999, 999999))
+            if new_cost < prev_cost or (new_cost == prev_cost and new_fuel < prev_fuel):
+                visited_costs[nid] = (new_cost, new_fuel)
                 came_from[nid] = curr
                 nh = hex_distance(nx, ny, gx, gy)
-                heapq.heappush(frontier, (new_cost + nh, new_cost, nid))
+                heapq.heappush(frontier, (new_cost + nh, new_cost, new_fuel, nid))
 
     return None
 
@@ -74,7 +79,7 @@ def find_shortest_path_a_star(
     if max_fuel is not None and max_fuel <= 0:
         return None
 
-    # Fast path: run 1D step-optimal A* first
+    # Fast path: run 1D step-optimal (fuel-tie-broken) A* first
     path_1d = _find_1d_a_star(game_map, start_cell, goal_cell, max_steps=max_steps)
     if max_fuel is None or path_1d is None:
         return path_1d

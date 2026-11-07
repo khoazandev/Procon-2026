@@ -28,7 +28,6 @@ def test_time_budget_half_rtt_and_safe_deadline():
     # Check remaining budget
     budget = mgr.get_remaining_budget()
     assert budget > 1.4
-    assert mgr.can_run_phase_2(min_budget_sec=0.50) is True
 
 
 def test_time_budget_multiple_ema_updates():
@@ -53,7 +52,6 @@ def test_time_budget_custom_timestamp_and_exhaustion():
     # Calibrate with a timestamp far in the past
     mgr.start_day(server_start_timestamp=time.perf_counter() - 10.0)
     assert mgr.get_remaining_budget() == 0.0
-    assert mgr.can_run_phase_2(min_budget_sec=0.50) is False
 
 
 # ============================================================================
@@ -65,31 +63,6 @@ from core.match_cache import MatchStateCache, PreFlightValidator
 from core.terrain import TerrainType
 from core.map import GameMap
 from core.agent import AgentState, AgentType, AgentAction, AgentActionType
-
-
-def test_match_state_cache_roundtrip(tmp_path):
-    cache = MatchStateCache(cache_dir=str(tmp_path))
-    sample_payload = {"match_id": 1, "day": 2, "width": 10, "height": 10}
-    filepath = cache.save_state(match_id=1, day=2, state_payload=sample_payload)
-    assert os.path.exists(filepath)
-
-    recovered = cache.load_latest_state(match_id=1)
-    assert recovered is not None
-    assert recovered["day"] == 2
-    assert recovered["width"] == 10
-
-
-def test_match_state_cache_empty_and_ordering(tmp_path):
-    cache = MatchStateCache(cache_dir=str(tmp_path))
-    assert cache.load_latest_state(match_id=99) is None
-
-    cache.save_state(match_id=99, day=1, state_payload={"day": 1})
-    cache.save_state(match_id=99, day=5, state_payload={"day": 5})
-    cache.save_state(match_id=99, day=3, state_payload={"day": 3})
-
-    latest = cache.load_latest_state(match_id=99)
-    assert latest is not None
-    assert latest["day"] == 5
 
 
 def test_preflight_validator_rejects_pond_and_fuel():
@@ -346,33 +319,6 @@ def test_two_phase_orchestrator_run_phase_2_timeout_returns_none():
     assert elapsed_ms < 100.0
 
 
-def test_two_phase_orchestrator_run_phase_2_finds_improvement():
-    w, h = 8, 8
-    grid = [TerrainType.PLAIN] * (w * h)
-    spots = {
-        1: UdonSpot(spot_id=0, cell_id=1, chain_id=0, max_stock=2, current_stock=2),
-        2: UdonSpot(spot_id=1, cell_id=2, chain_id=1, max_stock=2, current_stock=2),
-    }
-    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
-    agents = {
-        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12)
-    }
-    engine = SimulationEngine(game_map, agents, match_days=1, steps_per_day=[10])
-
-    orch = TwoPhaseOrchestrator()
-    # base_plan only waits (0 chains, 0 udons)
-    base_plan = {0: [AgentAction(AgentActionType.WAIT, wait_steps=1)]}
-
-    # Mock deep solver that quickly returns an improved plan collecting spot 1
-    class MockDeepSolver:
-        def plan_day(self, eng):
-            return {0: [AgentAction(AgentActionType.MOVE, target_cell_id=1)]}
-
-    improved = orch.run_phase_2(engine, time_budget_sec=0.1, base_plan=base_plan, deep_solver=MockDeepSolver())
-    assert improved is not None
-    assert improved[0][0].target_cell_id == 1
-
-
 # ============================================================================
 # Task 4: Client Bridges Integration Tests
 # ============================================================================
@@ -399,11 +345,12 @@ def test_client_two_phase_execution_flow():
     }
     client.load_from_server_json(payload)
 
-    plan1_json, plan2_json, meta = client.compute_day_two_phase()
+    plan1_json, base_plan, meta = client.compute_phase_1()
+    _, _, meta2 = client.compute_phase_2(base_plan)
     assert plan1_json is not None
     assert meta["phase_1_latency_ms"] < 10.0
-    assert meta["early_exit"] is False  # Early exit trap removed: Phase 2 always runs when budget permits
-    assert meta["chains_count"] >= 1
+    assert meta2["early_exit"] is False  # Early exit trap removed: Phase 2 always runs when budget permits
+    assert meta2["chains_count"] >= 1
 
 
 def test_strict_two_logical_submission_limit(tmp_path):
@@ -417,7 +364,7 @@ def test_strict_two_logical_submission_limit(tmp_path):
     procon_client = ProconClient(cache_dir=str(tmp_path))
     http_client = ProconHTTPClient(config=config, procon_client=procon_client, cache_dir=str(tmp_path))
 
-    # Mock compute_day_two_phase to return plan1 and plan2 (not early exit)
+    # Mock Phase 1 / Phase 2 to return plan1 and an improving plan2
     meta = {
         "phase_1_latency_ms": 0.5,
         "early_exit": False,
@@ -429,7 +376,8 @@ def test_strict_two_logical_submission_limit(tmp_path):
     }
     plan1_json = '{"actions": {"0": [{"type": "WAIT", "steps": 1}]}}'
     plan2_json = '{"actions": {"0": [{"type": "MOVE", "target": 1}]}}'
-    procon_client.compute_day_two_phase = MagicMock(return_value=(plan1_json, plan2_json, meta))
+    procon_client.compute_phase_1 = MagicMock(return_value=(plan1_json, {}, meta))
+    procon_client.compute_phase_2 = MagicMock(return_value=(plan2_json, None, meta))
     procon_client.latest_payload = {"match_id": 42, "day": 1, "width": 10, "height": 10}
 
     # Simulate network:
@@ -467,7 +415,7 @@ def test_strict_two_logical_submission_limit(tmp_path):
         assert mock_post.call_count == 4
 
 
-def test_client_two_phase_execution_with_phase_2_improvement(tmp_path):
+def test_client_phase_2_rejects_non_improving_overwrite(tmp_path):
     client = ProconClient(cache_dir=str(tmp_path))
     payload = {
         "width": 10,
@@ -488,25 +436,26 @@ def test_client_two_phase_execution_with_phase_2_improvement(tmp_path):
     }
     client.load_from_server_json(payload)
 
-    class MockBetterDeepSolver:
-        def plan_day(self, eng):
-            # Agent 0 reaches 11 (chain 0), Agent 1 reaches 2 (chain 1) and 3 (chain 2)
-            return {
-                0: [
-                    AgentAction(action_type=AgentActionType.MOVE, target_cell_id=1),
-                    AgentAction(action_type=AgentActionType.MOVE, target_cell_id=11),
-                ],
-                1: [
-                    AgentAction(action_type=AgentActionType.MOVE, target_cell_id=2),
-                    AgentAction(action_type=AgentActionType.MOVE, target_cell_id=3),
-                ],
-            }
-
-    plan1_json, plan2_json, meta = client.compute_day_two_phase(deep_solver=MockBetterDeepSolver())
+    worse_plan = {
+        0: [
+            AgentAction(action_type=AgentActionType.MOVE, target_cell_id=1),
+            AgentAction(action_type=AgentActionType.MOVE, target_cell_id=11),
+        ],
+        1: [
+            AgentAction(action_type=AgentActionType.MOVE, target_cell_id=2),
+            AgentAction(action_type=AgentActionType.MOVE, target_cell_id=3),
+        ],
+    }
+    plan1_json, base_plan, _ = client.compute_phase_1()
+    client.orchestrator.run_phase_2 = MagicMock(return_value=worse_plan)
+    plan2_json, _, meta = client.compute_phase_2(base_plan, time_budget_sec=0.5)
     assert plan1_json is not None
-    assert plan2_json is not None
+    # Phase 1 already gets 3 chains / 4 udons; the mock plan gets 3 chains / 3 udons.
+    # Overwriting with a plan that is not strictly better in (chains, udons) only costs
+    # response time (ranking criterion 4), so Phase 2 must not overwrite.
+    assert plan2_json is None
     assert meta["early_exit"] is False
-    assert meta["phase_2_improved"] is True
+    assert meta["phase_2_improved"] is False
     assert meta["chains_count"] == 3
 
 
@@ -641,7 +590,7 @@ def test_daily_goal_evaluator_fidelity():
 def test_two_phase_orchestrator_runs_anytime_local_search():
     """
     Verifies that TwoPhaseOrchestrator runs AnytimeLocalSearchOptimizer during Phase 2
-    when no deep_solver is specified, completes within the time budget, and preserves refuel plans.
+    completes within the time budget, and preserves refuel plans.
     """
     w, h = 10, 10
     grid = [TerrainType.PLAIN] * (w * h)

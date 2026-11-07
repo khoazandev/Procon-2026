@@ -27,7 +27,6 @@ class ApexCloneBot(BaseArenaBot):
         day: int,
         steps: int,
         day_road_states: Dict[int, RoadState],
-        opponent_positions: Dict[str, Dict[int, int]],
     ) -> Dict[int, List[AgentAction]]:
         from core.simulator import SimulationEngine
 

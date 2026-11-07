@@ -9,58 +9,9 @@ from core.terrain import TerrainType
 from core.map import GameMap, UdonSpot
 from core.agent import AgentType, AgentState, AgentActionType
 from core.simulator import SimulationEngine
-from solver.mcmf_vrp_optimizer import min_cost_bipartite_matching, solve_mcmf_vrp_daily_plan
 from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
 from solver.fleet_role_allocator import determine_optimal_refuel_count, allocate_fleet_roles
 from client import ProconClient
-
-
-def test_hungarian_bipartite_matching_exact():
-    # 3 workers, 3 jobs
-    cost_matrix = [
-        [4.0, 1.0, 3.0],
-        [2.0, 0.0, 5.0],
-        [3.0, 2.0, 2.0],
-    ]
-    # Optimal: Worker 0 -> Job 2 (cost 3), Worker 1 -> Job 1 (cost 0), Worker 2 -> Job 0 (cost 3) -> sum 6
-    # Or Worker 0 -> Job 1 (1), Worker 1 -> Job 0 (2), Worker 2 -> Job 2 (2) -> sum 5!
-    matching = min_cost_bipartite_matching(cost_matrix)
-    assert len(matching) == 3
-    # Check that all jobs are distinct
-    assert len(set(matching)) == 3
-    total_cost = sum(cost_matrix[i][matching[i]] for i in range(3))
-    assert total_cost == 5.0
-
-
-def test_mcmf_vrp_multi_stop():
-    w, h = 10, 10
-    grid = [TerrainType.PLAIN] * (w * h)
-    # Put 3 spots close together
-    spots = {
-        1: UdonSpot(spot_id=0, cell_id=1, chain_id=0, max_stock=2, current_stock=2),
-        2: UdonSpot(spot_id=1, cell_id=2, chain_id=1, max_stock=2, current_stock=2),
-        3: UdonSpot(spot_id=2, cell_id=3, chain_id=2, max_stock=2, current_stock=2),
-    }
-    game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
-    patrol = AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12)
-
-    # 30 steps is plenty to visit multiple spots
-    plans = solve_mcmf_vrp_daily_plan(game_map, [patrol], max_steps=30)
-    assert 0 in plans
-    # Moves should chain to multiple spots
-    targets = [act.target_cell_id for act in plans[0] if act.action_type == AgentActionType.MOVE]
-    assert 1 in targets
-
-
-def test_apex_champion_lazy_loading():
-    solver = ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ)
-    # _mcts_engine should be None initially
-    assert solver._mcts_engine is None
-
-    # Accessing mcts_engine property triggers lazy load
-    engine = solver.mcts_engine
-    assert engine is not None
-    assert solver._mcts_engine is not None
 
 
 def test_fleet_role_allocator_sizes():

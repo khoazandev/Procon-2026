@@ -6,7 +6,6 @@ from core.agent import AgentType, AgentState
 from mock_server.multi_team_engine import MultiTeamSimulationEngine
 from mock_server.bots.random_walk_bot import RandomWalkBot
 from mock_server.bots.greedy_bot import GreedyCollectorBot
-from mock_server.bots.saboteur_bot import SaboteurBot
 
 
 def test_engine_colocation_no_collision():

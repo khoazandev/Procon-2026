@@ -27,8 +27,8 @@ def precompute_distance_matrix(
     """
     Precomputes all-pairs shortest paths and step/fuel costs between
     patrol starting cells and Udon spots (K <= 33 nodes).
-    Uses Single-Source Shortest Path (SSSP Dijkstra) with Origin Cell Cost rule per NAPROCK specifications.
-    Achieves 48x speedup over brute-force A* pair enumeration (from ~976ms down to ~20ms).
+    Uses Single-Source Shortest Path (SSSP Dijkstra) with Origin Cell Cost rule per NAPROCK specifications
+    and secondary fuel tie-breaking to prefer PLAIN (1 fuel) over CONGESTED ROAD (2 fuel).
     """
     matrix: Dict[Tuple[int, int], PathEntry] = {}
     node_set = list(dict.fromkeys(nodes))  # preserve order, eliminate duplicates
@@ -50,6 +50,7 @@ def precompute_distance_matrix(
         dist = [999999] * num_cells
         fuel_cost = [999999] * num_cells
         parent = [-1] * num_cells
+        settled_targets: Set[int] = set()
 
         dist[u] = 0
         fuel_cost[u] = 0
@@ -58,17 +59,20 @@ def precompute_distance_matrix(
 
         while pq and rem > 0:
             d, f, curr = heapq.heappop(pq)
-            if d > dist[curr]:
+            if d > dist[curr] or (d == dist[curr] and f > fuel_cost[curr]):
                 continue
-            if curr in target_set:
+            if curr in target_set and curr not in settled_targets:
+                settled_targets.add(curr)
                 rem -= 1
+                if rem == 0:
+                    break
 
             cost_s = step_costs[curr]
             cost_f = fuel_costs[curr]
             for v in neighbors_list[curr]:
                 nd = d + cost_s
                 nf = f + cost_f
-                if nd < dist[v]:
+                if nd < dist[v] or (nd == dist[v] and nf < fuel_cost[v]):
                     dist[v] = nd
                     fuel_cost[v] = nf
                     parent[v] = curr
@@ -182,6 +186,8 @@ def evaluate_team_score(
     """
     Simulates fleet execution of plans to compute
     (all_time_unique_chains, daily_unique_chains_sum, total_udons, -total_steps).
+    Tracks daily_collected_spots per patrol agent (matching official NAPROCK rules
+    where multiple patrols can harvest from the same spot if current_stock > 1).
     """
     import copy
     from core.agent import AgentType, AgentActionType
@@ -189,7 +195,6 @@ def evaluate_team_score(
     sim_map = copy.deepcopy(game_map)
     sim_agents = {p.agent_id: copy.deepcopy(p) for p in patrols}
 
-    daily_collected_spots: Set[int] = set()
     daily_collected_chains: Set[int] = set()
     total_udons = 0
     total_steps = 0
@@ -198,6 +203,7 @@ def evaluate_team_score(
         if aid not in sim_agents:
             continue
         agent = sim_agents[aid]
+        agent_spots: Set[int] = set(agent.daily_collected_spots)
         for act in actions:
             if act.action_type == AgentActionType.MOVE:
                 if act.target_cell_id is None:
@@ -211,9 +217,9 @@ def evaluate_team_score(
 
                 if agent.cell_id in sim_map.spots:
                     spot = sim_map.spots[agent.cell_id]
-                    if spot.spot_id not in daily_collected_spots and spot.current_stock > 0:
+                    if spot.spot_id not in agent_spots and spot.current_stock > 0:
                         spot.current_stock -= 1
-                        daily_collected_spots.add(spot.spot_id)
+                        agent_spots.add(spot.spot_id)
                         daily_collected_chains.add(spot.chain_id)
                         total_udons += 1
             elif act.action_type == AgentActionType.WAIT:
@@ -430,22 +436,33 @@ class AnytimeLocalSearchOptimizer:
                         candidate_tours[chosen_pid] = untangled
                         mutated = True
             elif op_choice == 1:
-                # Spot insertion
-                visited_spots = {spot for t in candidate_tours.values() for spot in t[1:]}
-                unvisited = [s for s in all_spots if s not in visited_spots]
-                if unvisited and local_patrols:
-                    chosen_spot = rng.choice(unvisited)
-                    chosen_pid = rng.choice([p.agent_id for p in local_patrols])
-                    new_tour = try_insert_spot(
-                        candidate_tours[chosen_pid],
-                        chosen_spot,
-                        self.dist_matrix,
-                        max_steps,
-                        max_fuel=patrol_fuels.get(chosen_pid, 12),
-                    )
-                    if new_tour is not None:
-                        candidate_tours[chosen_pid] = new_tour
-                        mutated = True
+                # Spot insertion (respecting multi-stock spots per official rules)
+                visit_counts: Dict[int, int] = {}
+                for t in candidate_tours.values():
+                    for spot in t[1:]:
+                        visit_counts[spot] = visit_counts.get(spot, 0) + 1
+                available_spots = [
+                    s for s in all_spots
+                    if visit_counts.get(s, 0) < self.game_map.spots[s].current_stock
+                ]
+                if available_spots and local_patrols:
+                    chosen_spot = rng.choice(available_spots)
+                    eligible_pids = [
+                        p.agent_id for p in local_patrols
+                        if chosen_spot not in candidate_tours[p.agent_id][1:]
+                    ]
+                    if eligible_pids:
+                        chosen_pid = rng.choice(eligible_pids)
+                        new_tour = try_insert_spot(
+                            candidate_tours[chosen_pid],
+                            chosen_spot,
+                            self.dist_matrix,
+                            max_steps,
+                            max_fuel=patrol_fuels.get(chosen_pid, 12),
+                        )
+                        if new_tour is not None:
+                            candidate_tours[chosen_pid] = new_tour
+                            mutated = True
             else:
                 # Cross-patrol rebalance
                 rebal = try_cross_patrol_rebalance(
@@ -471,4 +488,8 @@ class AnytimeLocalSearchOptimizer:
                     best_plan = cand_plans
                     current_tours = candidate_tours
 
+        # Steps are not a ranking criterion (official rules): a steps-only gain must not
+        # trigger an overwrite, which would only add response time (criterion 4).
+        if best_plan is None or best_score[:3] <= base_score[:3]:
+            return None
         return best_plan

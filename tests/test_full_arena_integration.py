@@ -11,7 +11,6 @@ from mock_server.bots import (
     RandomWalkBot,
     GreedyCollectorBot,
     AStarHeuristicBot,
-    SaboteurBot,
     ApexCloneBot,
 )
 from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
@@ -23,10 +22,9 @@ def test_full_arena_e2e_integration(tmp_path):
         width=16, height=16, num_agents=4, num_chains=4, num_spots=8, seed=42
     )
 
-    # 2. Setup 4 teams with different bot brains
+    # 2. Setup 3 teams with different bot brains
     teams = {
         "Apex_Champion": ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ),
-        "Saboteur_Bot": SaboteurBot("SaboteurBot", seed=42),
         "AStar_Bot": AStarHeuristicBot("AStarBot", seed=42),
         "Greedy_Bot": GreedyCollectorBot("GreedyBot", seed=42),
     }
@@ -52,7 +50,7 @@ def test_full_arena_e2e_integration(tmp_path):
     results, replay = engine.run_match_with_replay(teams)
 
     # 4. Verify results
-    assert len(results) == 4
+    assert len(results) == 3
     assert results[0]["rank"] == 1
     assert replay.schema_version == "1.0.0"
     assert len(replay.days) == 3
@@ -65,5 +63,5 @@ def test_full_arena_e2e_integration(tmp_path):
 
     reloaded = ReplayManager.load_json(export_path)
     assert reloaded.match_id == replay.match_id
-    assert len(reloaded.final_ranking) == 4
+    assert len(reloaded.final_ranking) == 3
     assert reloaded.final_ranking[0]["rank"] == 1

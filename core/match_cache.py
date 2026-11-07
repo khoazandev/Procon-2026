@@ -22,25 +22,6 @@ class MatchStateCache:
             json.dump(state_payload, f, indent=2)
         return str(filepath)
 
-    def load_latest_state(self, match_id: int) -> Optional[Dict[str, Any]]:
-        """Loads the state payload from the latest recorded day for the given match."""
-        pattern = f"match_{match_id}_day_*.json"
-        matching_files = list(self.cache_path.glob(pattern))
-        if not matching_files:
-            return None
-
-        # Sort by day number descending
-        def extract_day(p: Path) -> int:
-            try:
-                return int(p.stem.split("_day_")[-1])
-            except Exception:
-                return 0
-
-        matching_files.sort(key=extract_day, reverse=True)
-        with open(matching_files[0], "r", encoding="utf-8") as f:
-            return json.load(f)
-
-
 class PreFlightValidator:
     """
     Validates agent actions locally before sending HTTP POST.

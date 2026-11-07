@@ -10,9 +10,6 @@ class HexCoord:
         if self.q + self.r + self.s != 0:
             raise ValueError(f"Invalid cube coordinates: {self.q} + {self.r} + {self.s} != 0")
 
-    def distance_to(self, other: "HexCoord") -> int:
-        return (abs(self.q - other.q) + abs(self.r - other.r) + abs(self.s - other.s)) // 2
-
 def cell_id_to_xy(cell_id: int, width: int) -> tuple[int, int]:
     return (cell_id % width, cell_id // width)
 

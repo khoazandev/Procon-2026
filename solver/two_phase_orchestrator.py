@@ -65,32 +65,17 @@ class DailyGoalEvaluator:
         # Local simulation clone
         sim_map = copy.deepcopy(engine.game_map)
         sim_agents = copy.deepcopy(engine.agents)
+        max_day_steps = engine.steps_per_day[engine.current_day - 1]
         sim_engine = SimulationEngine(
             game_map=sim_map,
             agents=sim_agents,
             match_days=1,
-            steps_per_day=[engine.steps_per_day[engine.current_day - 1]],
+            steps_per_day=[max_day_steps],
         )
         sim_engine.all_collected_chains = copy.copy(engine.all_collected_chains)
 
-        # Execute actions synchronously in space-time across all agents
-        max_day_steps = sim_engine.steps_per_day[0]
-        act_ptrs = {aid: 0 for aid in sim_agents}
-        for a in sim_agents.values():
-            a.busy_until_step = 0
-
-        # Check initial refueling
-        sim_engine.check_and_apply_refueling()
-
-        for t in range(max_day_steps):
-            sim_engine.current_step = t
-            for aid, agent in sim_agents.items():
-                if aid in plan and act_ptrs[aid] < len(plan[aid]):
-                    if agent.busy_until_step <= t:
-                        act = plan[aid][act_ptrs[aid]]
-                        act_ptrs[aid] += 1
-                        sim_engine.execute_agent_action(aid, act)
-            sim_engine.check_and_apply_refueling()
+        # Execute actions synchronously in discrete lockstep across all agents
+        sim_engine.simulate_day_discrete(plan, max_day_steps=max_day_steps)
 
         # Count collected chains
         collected_chains = set()
@@ -133,6 +118,7 @@ class TwoPhaseOrchestrator:
             match_days=engine.match_days,
             steps_per_day=engine.steps_per_day,
             base_plans=base_plan,
+            all_collected_chains=engine.all_collected_chains,
         )
 
     def run_phase_2(
@@ -140,7 +126,6 @@ class TwoPhaseOrchestrator:
         engine: SimulationEngine,
         time_budget_sec: float,
         base_plan: Dict[int, List[AgentAction]],
-        deep_solver: Optional[Any] = None,
     ) -> Optional[Dict[int, List[AgentAction]]]:
         """
         Runs deep optimization in a daemon thread.
@@ -153,88 +138,55 @@ class TwoPhaseOrchestrator:
         stop_event = threading.Event()
         improved_plan_container: List[Optional[Dict[int, List[AgentAction]]]] = [None]
 
-        _, base_chains, base_udons = DailyGoalEvaluator.evaluate(engine, base_plan)
-
         def worker_target():
-            if deep_solver is not None:
-                local_engine = copy.deepcopy(engine)
-                start_t = time.perf_counter()
-                best_cand = None
-                base_actions_count = sum(len(acts) for acts in base_plan.values())
-                best_c_score = (base_chains, base_udons, -base_actions_count)
+            start_t = time.perf_counter()
+            from solver.anytime_local_search import (
+                AnytimeLocalSearchOptimizer,
+                precompute_distance_matrix,
+            )
+            patrols = [a for a in engine.agents.values() if a.agent_type == AgentType.PATROL]
+            nodes = [p.cell_id for p in patrols] + list(engine.game_map.spots.keys())
+            dist_matrix = precompute_distance_matrix(engine.game_map, nodes)
+            optimizer = AnytimeLocalSearchOptimizer(
+                game_map=engine.game_map,
+                all_collected_chains=engine.all_collected_chains,
+                dist_matrix=dist_matrix,
+            )
+            max_steps = engine.steps_per_day[engine.current_day - 1]
+            post_proc_reserve = 0.015 if time_budget_sec >= 0.04 else 0.0
+            deadline = start_t + max(0.001, time_budget_sec - post_proc_reserve)
 
-                while not stop_event.is_set():
-                    if time.perf_counter() - start_t > time_budget_sec:
-                        break
-                    try:
-                        cand = deep_solver.plan_day(local_engine)
-                        cand = CrossDayPositioner.extend_daily_plans(
-                            game_map=engine.game_map,
-                            agents=engine.agents,
-                            current_day=engine.current_day,
-                            match_days=engine.match_days,
-                            steps_per_day=engine.steps_per_day,
-                            base_plans=cand,
-                        )
-                        _, c_chains, c_udons = DailyGoalEvaluator.evaluate(engine, cand)
-                        c_actions_count = sum(len(acts) for acts in cand.values())
-                        c_score = (c_chains, c_udons, -c_actions_count)
-                        if c_score > best_c_score:
-                            best_c_score = c_score
-                            best_cand = cand
-                            improved_plan_container[0] = cand
-                    except Exception:
-                        break
-                    time.sleep(0.005)
-
-                if best_cand is not None and best_c_score > (base_chains, base_udons, -base_actions_count):
-                    improved_plan_container[0] = best_cand
-            else:
-                from solver.anytime_local_search import (
-                    AnytimeLocalSearchOptimizer,
-                    precompute_distance_matrix,
-                )
-                patrols = [a for a in engine.agents.values() if a.agent_type == AgentType.PATROL]
-                nodes = [p.cell_id for p in patrols] + list(engine.game_map.spots.keys())
-                dist_matrix = precompute_distance_matrix(engine.game_map, nodes)
-                optimizer = AnytimeLocalSearchOptimizer(
-                    game_map=engine.game_map,
-                    all_collected_chains=engine.all_collected_chains,
-                    dist_matrix=dist_matrix,
-                )
-                max_steps = engine.steps_per_day[engine.current_day - 1]
-                deadline = time.perf_counter() + time_budget_sec
-
-                improved = optimizer.optimize(
-                    patrols=patrols,
-                    base_plans=base_plan,
-                    max_steps=max_steps,
-                    deadline=deadline,
-                    stop_event=stop_event,
-                )
-                if improved is not None:
-                    from solver.dynamic_intercept_planner import plan_dynamic_intercepts
-                    full_cand = dict(base_plan)
-                    full_cand.update(improved)
-                    refuels = [a for a in engine.agents.values() if a.agent_type == AgentType.REFUEL]
-                    if refuels:
-                        refuel_plans = plan_dynamic_intercepts(
-                            game_map=engine.game_map,
-                            refuels=refuels,
-                            patrols=patrols,
-                            patrol_plans=full_cand,
-                            max_steps=max_steps,
-                        )
-                        full_cand.update(refuel_plans)
-                    extended = CrossDayPositioner.extend_daily_plans(
+            improved = optimizer.optimize(
+                patrols=patrols,
+                base_plans=base_plan,
+                max_steps=max_steps,
+                deadline=deadline,
+                stop_event=stop_event,
+            )
+            if improved is not None:
+                from solver.dynamic_intercept_planner import plan_dynamic_intercepts
+                full_cand = dict(base_plan)
+                full_cand.update(improved)
+                refuels = [a for a in engine.agents.values() if a.agent_type == AgentType.REFUEL]
+                if refuels:
+                    refuel_plans = plan_dynamic_intercepts(
                         game_map=engine.game_map,
-                        agents=engine.agents,
-                        current_day=engine.current_day,
-                        match_days=engine.match_days,
-                        steps_per_day=engine.steps_per_day,
-                        base_plans=full_cand,
+                        refuels=refuels,
+                        patrols=patrols,
+                        patrol_plans=full_cand,
+                        max_steps=max_steps,
                     )
-                    improved_plan_container[0] = extended
+                    full_cand.update(refuel_plans)
+                extended = CrossDayPositioner.extend_daily_plans(
+                    game_map=engine.game_map,
+                    agents=engine.agents,
+                    current_day=engine.current_day,
+                    match_days=engine.match_days,
+                    steps_per_day=engine.steps_per_day,
+                    base_plans=full_cand,
+                    all_collected_chains=engine.all_collected_chains,
+                )
+                improved_plan_container[0] = extended
 
         worker_thread = threading.Thread(target=worker_target, daemon=True)
         watchdog = WatchdogTimer(time_budget_sec, stop_event, is_timeout=True)

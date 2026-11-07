@@ -11,7 +11,7 @@ def test_api_status_includes_bot_pool():
     data = resp.json()
     assert "available_bots" in data
     assert "greedy_collector" in data["available_bots"]
-    assert "saboteur" in data["available_bots"]
+    assert "apex_auto_adaptive" in data["available_bots"]
     assert "astar_heuristic" in data["available_bots"]
     assert "random_walk" in data["available_bots"]
 

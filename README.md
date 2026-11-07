@@ -1,107 +1,91 @@
-# 🍜 HEXUDON - Procon 2026 AI Grandmaster System
-> **NAPROCK 18th International Programming Contest (Takamatsu, Kagawa, Japan)**  
-> **State-of-the-Art Multi-Agent Hexagonal Routing, Dynamic Traffic AI & AlphaZero Deep MCTS Self-Play Engine**
+# 🍜 HEXUDON - Procon 2026 Solver
+> **NAPROCK 18th International Programming Contest (Takamatsu, Kagawa, Japan), Competition Section "HEXUDON"**
+> Official statement: `Đề thi Procon_Tiếng Việt.pdf`
 
 ---
 
-## 🌟 1. Tổng quan Dự án
+## 1. Tổng quan
 
-Hệ thống được thiết kế hoàn chỉnh theo tiêu chuẩn thi đấu Procon Nhật Bản, đạt đẳng cấp **Apex Grandmaster**:
-- **Core Engine Lục giác**: Hệ tọa độ Hex (Odd-r layout, Axial/Cube mapping, Khoảng cách $O(1)$, 4 loại địa hình, tính chi phí di chuyển/nhiên liệu theo ô xuất phát).
-- **Bộ Não Vô Địch Tối Thượng (`ApexChampionSolver`)** tích hợp trọn vẹn:
-  1. ⚡ **Tiếp tế lướt không dừng (`flying_rendezvous.py`)**: Nạp xăng tốc độ cao, 0 bước chờ.
-  2. 💣 **Gài bẫy kẹt xe đối thủ (`traffic_sabotage.py`)**: Ép đường đối thủ thành `JAM` ở Ngày 2.
-  3. 📐 **Quy hoạch toàn cục tối ưu toán học (`mcmf_vrp_optimizer.py`)**: Đạt cận trên lý thuyết.
-  4. 🧠 **Tư duy sâu AlphaZero MCTS (`mcts_engine.py`)**: Nhìn trước 5–10 bước, hóa giải các nước đi quái chiêu của người thật.
-  5. 🧬 **Bộ gen tối ưu sau 10 thế hệ** (`models/invincible_champion_genome.json`).
-- **Web Arena Dashboard**: Giao diện HTML5 Canvas điều khiển trận đấu thời gian thực (Port 8000).
-- **Client Bridge Thực chiến (`client.py`, `http_client.py`)**: Phản hồi $< 15\text{ ms}$, tự động kết nối máy chủ thi đấu LAN.
+Client thi đấu cho bài HEXUDON: điều khiển xe tuần tra (thu udon) và xe tiếp nhiên liệu trên bản đồ lục giác, tối đa hóa theo đúng thứ tự xếp hạng của đề:
 
----
+1. Số loại udon (chuỗi) khác nhau trong cả trận
+2. Tổng số loại udon khác nhau theo từng ngày
+3. Tổng số phần udon
+4. Tổng thời gian phản hồi (thấp hơn thắng)
 
-## 📁 2. Cấu trúc Mã nguồn Tinh gọn (Clean Architecture)
+Các luật then chốt mà code tuân theo:
+- Chi phí di chuyển tính theo **ô đang đứng**: Đồng bằng 2 bước/1 xăng, Núi 3/2, Đường 1/2/4 bước (thông thoáng/đông/tắc) và 2 xăng, Ao không đi được.
+- Kho udon tại mỗi điểm **độc lập theo từng đội** và **nạp đầy lại mỗi ngày**. Đối thủ chỉ ảnh hưởng tới ta qua mức kẹt đường (chung cho mọi đội).
+- Nhiên liệu **không** tự nạp lại sang ngày mới; xe tiếp nhiên liệu đứng chung ô ≥ 1 bước sẽ nạp đầy bình.
+
+## 2. Luồng thi đấu thật
+
+```
+http_client.py (ProconHTTPClient)
+  └─ client.py (ProconClient, PLAN_AUTO_ADAPTIVE)
+       └─ solver/two_phase_orchestrator.py
+            ├─ Phase 1 (< 50 ms): apex_champion_solver → flying_rendezvous
+            │                     (+ dynamic_intercept_planner, pathfinding)
+            │                     → cross_day_positioner (định vị cuối ngày)
+            └─ Phase 2 (thời gian còn lại): anytime_local_search
+                 chỉ gửi đè khi (chuỗi, tô) tốt hơn hẳn Phase 1
+```
+
+## 3. Cấu trúc mã nguồn
 
 ```
 procon-2026/
-├── core/                           # 1. Lõi Mô phỏng & Luật Thi Đấu Bất Biến
-│   ├── coordinates.py              # Hình học Lục giác, Hệ tọa độ Cube, Neighbors, Distance
-│   ├── terrain.py                  # Địa hình (Plain, Mountain, Pond, Road 3 mức) & Chi phí ô xuất phát
-│   ├── map.py                      # GameMap, UdonSpot, Kho Stock, BFS Connectivity Validator
-│   ├── agent.py                    # AgentState (Patrol, Refuel), Actions (Move, Wait), Xăng
-│   ├── traffic.py                  # Tính toán lưu lượng dừng xe & Cập nhật tắc đường đa ngày
-│   └── simulator.py                # Mô phỏng theo lượt & Chấm điểm 5 tiêu chí chính thức
-│
-├── solver/                         # 2. Bộ Não AI Vô Địch & Mạng Nơ-ron
-│   ├── apex_champion_solver.py     # 👑 BỘ NÃO VÔ ĐỊCH TOÀN NĂNG (Alpha, Bravo, Charlie, Omega)
-│   ├── flying_rendezvous.py        # ⚡ Vũ khí 1: Tiếp tế lướt đa xe (1..N xe tiếp tế)
-│   ├── traffic_sabotage.py         # 💣 Vũ khí 2: Gài bẫy kẹt xe đối thủ
-│   ├── mcmf_vrp_optimizer.py       # 📐 Vũ khí 3: Quy hoạch dòng cực tiểu MCMF
-│   ├── mcts_engine.py              # 🧠 Vũ khí 4: Monte Carlo Tree Search dẫn đường bằng ResNet
-│   ├── clustering.py               # Phân rã chuỗi Udon đa ngày (100% Chain Monopoly)
-│   ├── pathfinding.py              # Thuật toán Hex A* đa trọng số
-│   ├── evolutionary_optimizer.py   # Bộ tối ưu di truyền (Genetic Algorithm & Genome)
-│   ├── baseline_solver.py          # Đối thủ mẫu phục vụ kiểm thử
-│   ├── neural_net.py               # Mạng Nơ-ron PyTorch Dual-Head ResNet
-│   ├── neural_solver.py            # AI Lai Deep Learning + Apex Search
-│   └── state_encoder.py            # Mã hóa Tensor 12 kênh không gian
-│
-├── visualizer/                     # 3. Giao diện Đấu Trường Trực Quan Web Canvas
-│   ├── app.py                      # Máy chủ FastAPI REST API
-│   └── static/                     # HTML5 / Canvas / CSS Visualizer
-│
-├── mock_server/                    # 4. Giả Lập Đấu Trường Đa Đội
-│   ├── map_generator.py            # Sinh bản đồ ngẫu nhiên 8x8 đến 32x32 liên thông 100%
-│   ├── tournament.py               # Đấu trường đối kháng 1v1
-│   └── multi_team_engine.py        # Đấu trường 8 đội đồng thời với tắc đường thực tế
-│
-├── models/                         # 5. Trọng số & Bộ Gen Huấn Luyện
-│   ├── hexudon_neural_weights.pt   # File trọng số Mạng Nơ-ron PyTorch (Offline)
-│   └── invincible_champion_genome.json # Bộ gen chiến thuật tối thượng sau 10 thế hệ
-│
-├── tests/                          # 6. Bộ Kiểm Thử Tự Động (41 Tests - 100% PASSED)
-├── run_arena.py                    # 🏆 Đấu trường hợp nhất CLI (--mode 8team, 1000, 2map)
-├── train_alphazero_procon.py       # 🧠 Vòng lặp tự học AlphaZero Self-Play
-├── run_auto_evolution.py           # Vòng lặp tự tiến hóa thế hệ di truyền
-├── client.py                       # Client kết nối máy chủ thi đấu chính thức
-└── http_client.py                  # HTTP REST LAN Client với Auto-Retry
+├── core/                         # Luật & mô phỏng
+│   ├── coordinates.py            # Tọa độ lục giác (odd-r, cube), láng giềng, khoảng cách
+│   ├── terrain.py                # Địa hình & chi phí theo ô xuất phát (Bảng 1 của đề)
+│   ├── map.py                    # GameMap, UdonSpot
+│   ├── agent.py                  # AgentState, AgentAction
+│   ├── traffic.py                # Lưu lượng giao thông 2 ngày / số đội → trạng thái đường
+│   ├── simulator.py              # Mô phỏng & chấm điểm theo tiêu chí của đề
+│   ├── match_cache.py            # PreFlightValidator, lưu trạng thái mỗi ngày
+│   └── time_budget.py            # Ngân sách thời gian phản hồi
+├── solver/
+│   ├── two_phase_orchestrator.py # Điều phối Phase 1 / Phase 2
+│   ├── apex_champion_solver.py   # Lập kế hoạch ngày (PLAN_ALPHA_BLITZ, PLAN_AUTO_ADAPTIVE)
+│   ├── flying_rendezvous.py      # Săn nhiều điểm + tiếp nhiên liệu giữa ngày
+│   ├── dynamic_intercept_planner.py # Lịch hẹn gặp xe tiếp nhiên liệu
+│   ├── cross_day_positioner.py   # Định vị cuối ngày, vét kho ngày cuối
+│   ├── anytime_local_search.py   # Phase 2: tìm kiếm cục bộ
+│   ├── fleet_role_allocator.py   # Chọn vai trò xe trước trận
+│   ├── pathfinding.py            # A* lục giác có ràng buộc bước/xăng
+│   └── baseline_solver.py        # Đối thủ mẫu cho benchmark
+├── mock_server/                  # Giả lập server nhiều đội
+│   ├── multi_team_engine.py      # Mô phỏng nhiều đội, kẹt đường dùng chung, kho riêng
+│   ├── map_generator.py          # Sinh bản đồ liên thông 8x8..32x32
+│   ├── replay_manager.py         # Xuất/nạp replay JSON
+│   └── bots/                     # Đối thủ: random, greedy, A*, Apex clone
+├── visualizer/                   # Web arena (FastAPI + Canvas)
+├── docs/superpowers/specs/       # Thiết kế đã duyệt
+├── tests/                        # PyTest
+├── run_arena.py                  # Đấu trường CLI
+├── client.py                     # Client thi đấu
+└── http_client.py                # HTTP client tới server chính thức
 ```
 
----
+## 4. Sử dụng
 
-## 🚀 3. Hướng dẫn Sử dụng Hệ thống
-
-### 🔹 1. Khởi động Web Arena Visualizer
 ```bash
+# Thi đấu thật
+python http_client.py --server-url http://<server>:8080 --token <TEAM_TOKEN> --match-id <ID> --timeout 2.0
+
+# Tự kiểm tra client (không cần server)
+python http_client.py --dry-run --timeout 0.25
+
+# Đấu trường CLI
+python run_arena.py --mode 8team     # 7 đội đồng thời trên map 32x32
+python run_arena.py --mode 1000      # 1000 trận với BaselineSolver
+python run_arena.py --mode 2map      # 2 bản đồ 32x32 với A* bot
+
+# Web arena
 python -m uvicorn visualizer.app:app --reload --port 8000
-```
-*Mở trình duyệt tại: `http://localhost:8000` để trải nghiệm điều binh khiển tướng trên bản đồ.*
 
-### 🔹 2. Chạy Đấu Trường Hợp Nhất CLI (`run_arena.py`)
-```bash
-# Đại chiến 8 đội đồng thời (Map 32x32 lớn nhất, 5 ngày, 30 bước)
-python run_arena.py --mode 8team
-
-# Chạy benchmark 1.000 trận đấu mô phỏng
-python run_arena.py --mode 1000
-
-# Thử nghiệm chuyên sâu 2 bản đồ hiểm trở
-python run_arena.py --mode 2map
+# Kiểm thử
+python -m pytest -q
 ```
 
-### 🔹 3. Tự Động Huấn Luyện AlphaZero Self-Play
-```bash
-python train_alphazero_procon.py --games 50
-```
-
-### 🔹 4. Chạy Toàn Bộ Kiểm Thử Tự Động (PyTest)
-```bash
-python -m pytest tests/ -v
-```
-
----
-
-## 🏆 4. Bảng Kết quả Thực nghiệm
-
-- **Tỉ lệ thắng 1.000 trận ($32 \times 32$, 8 xe)**: **$99.60\%$ Win Rate**.
-- **Đại chiến 8 Đội Đồng thời**: **Hạng 1 Tuyệt Đối** qua mọi kịch bản tắc đường.
-- **Thời gian phản hồi**: **$< 15\text{ ms}$ / ngày**, tối ưu hóa hoàn toàn cho điều kiện thi đấu khắc nghiệt nhất.
+> Lưu ý: `--mode 1000` đang dùng 3 ngày/trận, ngoài khoảng 4–10 ngày của đề, và đối thủ BaselineSolver quá yếu nên tỉ lệ thắng ở đó không phản ánh thực chiến.
