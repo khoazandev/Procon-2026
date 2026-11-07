@@ -1,9 +1,51 @@
+import heapq
 from typing import Optional, Set, List, Dict, Tuple
 from core.map import GameMap, UdonSpot
 from core.agent import AgentState, AgentAction, AgentActionType, AgentType
 from core.coordinates import cell_id_to_xy, hex_distance
+from core.terrain import TerrainType, RoadState, get_terrain_cost
 from solver.pathfinding import find_shortest_path_a_star
 from solver.dynamic_intercept_planner import plan_dynamic_intercepts
+
+
+def _multi_source_steps(game_map: GameMap, sources: List[int], all_roads_jammed: bool) -> List[float]:
+    """Multi-source Dijkstra on steps, origin-cell cost rule (cost paid when leaving a cell)."""
+    jam_steps = get_terrain_cost(TerrainType.ROAD, RoadState.JAM).steps
+    dist = [float("inf")] * (game_map.width * game_map.height)
+    pq = []
+    for s in set(sources):
+        dist[s] = 0
+        pq.append((0, s))
+    heapq.heapify(pq)
+    while pq:
+        d, u = heapq.heappop(pq)
+        if d > dist[u]:
+            continue
+        if all_roads_jammed and game_map.terrain_grid[u] == TerrainType.ROAD:
+            step = jam_steps
+        else:
+            step = game_map.get_movement_cost(u).steps
+        nd = d + step
+        for v in game_map.get_neighbors(u):
+            if game_map.terrain_grid[v] != TerrainType.POND and nd < dist[v]:
+                dist[v] = nd
+                heapq.heappush(pq, (nd, v))
+    return dist
+
+
+def road_deferral_delta(game_map: GameMap, sources: List[int]) -> Dict[int, int]:
+    """
+    Per spot cell: how many more steps it costs to reach if every road were jammed.
+    ponytail: "all roads JAM" is a pessimistic proxy and distance is to the nearest patrol,
+    not the assigned one. Upgrade path: predict per-cell traffic from the stop-averaging
+    formula; per-patrol passes if measurements show misassignment.
+    """
+    if not sources or TerrainType.ROAD not in game_map.terrain_grid:
+        return {}
+    now = _multi_source_steps(game_map, sources, False)
+    jam = _multi_source_steps(game_map, sources, True)
+    inf = float("inf")
+    return {c: int(jam[c] - now[c]) for c in game_map.spots if now[c] != inf and jam[c] != inf}
 
 
 def plan_multi_flying_rendezvous(
@@ -38,6 +80,15 @@ def plan_multi_flying_rendezvous(
     # Memoized path cache for this planning step
     path_cache: Dict[Tuple[int, int, int], Optional[List[int]]] = {}
     patrol_end_state: Dict[int, Tuple[int, int, int, Set[int], int]] = {}
+
+    # Multi-day terrain lookahead (spec Part 2): road-dependent new-chain spots get more
+    # expensive on later days (roads jam, plains don't), so take them early.
+    lookahead_on = all_collected_chains is not None and 1 <= current_day < match_days
+    try:
+        deferral = road_deferral_delta(game_map, [p.cell_id for p in patrols]) if lookahead_on else {}
+    except Exception:
+        deferral = {}  # spec: any lookahead failure falls back to the current scoring
+    day_weight = (match_days - current_day) / (match_days - 1) if lookahead_on else 0.0
 
     def hunt_spots_from(
         p: AgentState,
@@ -88,6 +139,10 @@ def plan_multi_flying_rendezvous(
                 is_unclaimed = 1 if s.spot_id not in team_claimed_spots else 0
                 is_p_daily = 1 if s.chain_id not in p.daily_collected_chains else 0
 
+                # Cap 1500 < 2000 (is_unclaimed gap): only reorders spots within the same tier.
+                lookahead_bonus = (
+                    min(1500.0, 40.0 * deferral.get(s.cell_id, 0) * day_weight) if is_all_time else 0.0
+                )
                 h_score = (
                     (10000.0 * is_all_time)
                     + (5000.0 * is_team)
@@ -95,6 +150,7 @@ def plan_multi_flying_rendezvous(
                     + (1000.0 * is_p_daily)
                     + (50.0 * rem_s)
                     - (d * 50.0)
+                    + lookahead_bonus
                 )
                 candidates.append((h_score, d, s))
 

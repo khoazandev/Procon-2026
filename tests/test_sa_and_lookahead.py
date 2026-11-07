@@ -164,3 +164,49 @@ def test_orchestrator_keeps_base_refuel_plan_when_a_patrol_is_frozen(monkeypatch
     assert cand[0][: len(base_refuel)] == base_refuel
 
 
+def _lookahead_map():
+    """16x8. Row 0: cells 0..7 ROAD, cell 8 PLAIN spot A (chain 0).
+    Column 0: cells 16, 32 PLAIN, cell 48 PLAIN spot B (chain 1). Everything else POND.
+    From cell 0: A costs 8 steps today, 32 if all roads JAM (delta 24);
+    B costs 1+2+2 = 5 today, 4+2+2 = 8 if JAM (delta 3)."""
+    w, h = 16, 8
+    grid = [TerrainType.POND] * (w * h)
+    for c in range(8):
+        grid[c] = TerrainType.ROAD
+    for c in (8, 16, 32, 48):
+        grid[c] = TerrainType.PLAIN
+    spots = {
+        8: UdonSpot(spot_id=0, cell_id=8, chain_id=0, max_stock=1, current_stock=1),
+        48: UdonSpot(spot_id=1, cell_id=48, chain_id=1, max_stock=1, current_stock=1),
+    }
+    # Day-1 state: every road SMOOTH (1 step), which d_now = 8 relies on.
+    road_states = {c: RoadState.SMOOTH for c in range(8)}
+    return GameMap(width=w, height=h, terrain_grid=grid, spots=spots, road_states=road_states)
+
+
+def test_road_deferral_delta_values():
+    from solver.flying_rendezvous import road_deferral_delta
+    gm = _lookahead_map()
+    assert all(gm.get_movement_cost(c).steps == 1 for c in range(8))  # SMOOTH roads
+    assert road_deferral_delta(gm, [0]) == {8: 24, 48: 3}
+
+
+def test_lookahead_prefers_road_dependent_new_chain_early_and_nearest_on_final_day():
+    from solver.flying_rendezvous import plan_multi_flying_rendezvous
+    gm = _lookahead_map()
+
+    def first_target(day):
+        patrol = AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=0, fuel=20, max_fuel=20)
+        plan = plan_multi_flying_rendezvous(
+            gm, [], [patrol], 30, all_collected_chains=set(),
+            current_day=day, match_days=3, max_stops_per_patrol=1,
+        )
+        return plan[1][-1].target_cell_id
+
+    # Day 1: A = 18000 + 50 - 400 + 960 = 18610 > B = 18000 + 50 - 150 + 120 = 18020
+    assert first_target(1) == 8
+    # Day 3 (final, no bonus): A = 17650 < B = 17900
+    assert first_target(3) == 48
+
+
+
