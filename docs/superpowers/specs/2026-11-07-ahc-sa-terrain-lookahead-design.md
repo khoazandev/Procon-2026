@@ -18,11 +18,13 @@ day's plan worse than Phase 1.
 - Scoring is lexicographic: all-time unique chains, then daily chain sum,
   then total udons, then response time.
 - Phase 1 must stay under 50 ms (`tests/test_client.py`).
-- **Open rule question:** the `hexudon-procon-mastery` skill states udon stock
-  is independent per team and refills daily. The `shared_stock=True`
-  "hardcore" arena mode contradicts that. Until the official statement is
-  checked, independent-stock modes are the primary benchmark and
-  `--mode hardcore` is informational only.
+- **Stock rule (resolved, official statement p.4):** udon stock at each spot
+  is independent per team and refills to max at the start of every day.
+  Opponents cannot take our udon. SA uses per-team `current_stock`.
+  Independent-stock modes are the only valid benchmark; `--mode hardcore`
+  (`shared_stock=True`) models a rule that does not exist and is excluded.
+- Benchmarks must use 4-10 days and 3-8 agents (official ranges); the
+  current `--mode 1000` uses 3 days and must be moved into range.
 - Earlier claims about iteration speed (~200-300 iter/s) are estimates; this
   work measures them.
 
