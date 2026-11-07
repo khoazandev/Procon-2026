@@ -52,3 +52,43 @@ def test_guard_score_is_deterministic():
     engine = SimulationEngine(gm, agents, match_days=2, steps_per_day=[20, 20])
     plan = {0: [AgentAction(AgentActionType.WAIT, wait_steps=1)], 1: _move(1, 2)}
     assert DailyGoalEvaluator.score(engine, plan) == DailyGoalEvaluator.score(engine, plan) == (1, 1, 1)
+
+
+def _plain_map(w, h, spots):
+    return GameMap(width=w, height=h, terrain_grid=[TerrainType.PLAIN] * (w * h), spots=spots)
+
+
+def test_fast_team_score_matches_exact_simulation_without_refuel():
+    from solver.anytime_local_search import (
+        precompute_distance_matrix, reconstruct_plan_from_tour, evaluate_team_score, fast_team_score,
+    )
+    spots = {
+        2: UdonSpot(spot_id=0, cell_id=2, chain_id=0, max_stock=1, current_stock=1),
+        4: UdonSpot(spot_id=1, cell_id=4, chain_id=1, max_stock=1, current_stock=1),
+        22: UdonSpot(spot_id=2, cell_id=22, chain_id=1, max_stock=2, current_stock=2),
+    }
+    gm = _plain_map(10, 10, spots)
+    patrols = [
+        AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12),
+        AgentState(agent_id=2, agent_type=AgentType.PATROL, cell_id=20, fuel=12, max_fuel=12),
+    ]
+    dm = precompute_distance_matrix(gm, [0, 20, 2, 4, 22])
+    tours = {1: [0, 2, 4], 2: [20, 22]}
+    plans = {pid: reconstruct_plan_from_tour(pid, t, dm, gm, 30) for pid, t in tours.items()}
+
+    fast = fast_team_score(
+        tours, {1: 12, 2: 12}, {1: set(), 2: set()}, dm,
+        {c: s.chain_id for c, s in spots.items()}, {c: s.current_stock for c, s in spots.items()},
+        set(), 0, {5}, 30,
+    )
+    assert fast == evaluate_team_score(plans, patrols, gm, {5})
+
+
+def test_fast_team_score_rejects_tour_over_fuel():
+    from solver.anytime_local_search import precompute_distance_matrix, fast_team_score
+    spots = {4: UdonSpot(spot_id=0, cell_id=4, chain_id=0, max_stock=1, current_stock=1)}
+    gm = _plain_map(10, 10, spots)
+    dm = precompute_distance_matrix(gm, [0, 4])
+    score = fast_team_score({1: [0, 4]}, {1: 1}, {1: set()}, dm, {4: 0}, {4: 1}, set(), 0, set(), 30)
+    assert score is None
+

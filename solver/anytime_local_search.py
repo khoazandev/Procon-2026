@@ -239,6 +239,74 @@ def evaluate_team_score(
     return (all_time_chains, daily_sum, total_udons, -total_steps)
 
 
+INF_COST = 999999
+
+
+def walk_tour(
+    tour: List[int],
+    dist_matrix: Dict[Tuple[int, int], PathEntry],
+    spot_chain: Dict[int, int],
+    left: Dict[int, int],
+    seen: Set[int],
+    chains: Optional[Set[int]] = None,
+) -> Tuple[int, int, int]:
+    """
+    Walks a tour along its precomputed shortest paths. Every spot cell on the way
+    (including intermediate cells) is collected on this patrol's first visit while
+    stock remains, exactly like the step simulation. Mutates `left`, `seen`, `chains`.
+    Returns (steps, fuel, udons); steps = fuel = INF_COST if a leg is unreachable.
+    """
+    steps = fuel = udons = 0
+    for a, b in zip(tour, tour[1:]):
+        entry = dist_matrix.get((a, b))
+        if entry is None or entry.steps >= INF_COST:
+            return INF_COST, INF_COST, udons
+        steps += entry.steps
+        fuel += entry.fuel
+        for c in entry.path[1:]:
+            if c in spot_chain and c not in seen and left.get(c, 0) > 0:
+                seen.add(c)
+                left[c] -= 1
+                udons += 1
+                if chains is not None:
+                    chains.add(spot_chain[c])
+    return steps, fuel, udons
+
+
+def fast_team_score(
+    tours: Dict[int, List[int]],
+    patrol_fuels: Dict[int, int],
+    pre_collected: Dict[int, Set[int]],
+    dist_matrix: Dict[Tuple[int, int], PathEntry],
+    spot_chain: Dict[int, int],
+    stock: Dict[int, int],
+    base_chains: Set[int],
+    base_udons: int,
+    all_collected_chains: Set[int],
+    max_steps: int,
+) -> Optional[Tuple[int, int, int, int]]:
+    """
+    Deepcopy-free team score (all_time_chains, daily_chains, udons, -steps).
+    `stock`, `base_chains`, `base_udons` already include frozen patrols.
+    Returns None if any tour exceeds max_steps or its patrol's current fuel.
+    ponytail: mid-day refueling is ignored (conservative: accepted tours run without a
+    tanker); patrols are resolved in id order for shared stock, not by arrival time.
+    Upgrade path: tank reset at refuel rendezvous cells; time-ordered stock resolution.
+    """
+    left = dict(stock)
+    chains = set(base_chains)
+    udons = base_udons
+    total_steps = 0
+    for pid in sorted(tours):
+        seen = set(pre_collected.get(pid, ()))
+        steps, fuel, got = walk_tour(tours[pid], dist_matrix, spot_chain, left, seen, chains)
+        if steps > max_steps or fuel > patrol_fuels[pid]:
+            return None
+        udons += got
+        total_steps += steps
+    return len(set(all_collected_chains) | chains), len(chains), udons, -total_steps
+
+
 def try_insert_spot(
     tour: List[int],
     spot_cell: int,
