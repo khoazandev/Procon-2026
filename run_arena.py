@@ -116,7 +116,7 @@ def run_mode_1000(num_matches=1000):
                 t_agents[i] = AgentState(agent_id=i, agent_type=atype, cell_id=pos, fuel=fuel, max_fuel=fuel)
             teams_agents[name] = t_agents
 
-        engine = MultiTeamSimulationEngine(base_map=game_map, teams_agents=teams_agents, match_days=3, steps_per_day=[25]*3)
+        engine = MultiTeamSimulationEngine(base_map=game_map, teams_agents=teams_agents, match_days=4, steps_per_day=[25]*4)
         t0 = time.time()
         leaderboard = engine.run_match(solvers)
         t_ms = (time.time() - t0) * 1000
