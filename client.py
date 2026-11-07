@@ -14,6 +14,7 @@ from core.simulator import SimulationEngine
 from core.time_budget import TimeBudgetManager
 from core.match_cache import MatchStateCache, PreFlightValidator
 from solver.two_phase_orchestrator import TwoPhaseOrchestrator, DailyGoalEvaluator
+from solver.anytime_local_search import is_rank_improvement
 from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
 from solver.fleet_role_allocator import allocate_fleet_roles
 
@@ -272,9 +273,10 @@ class ProconClient:
         plan_2 = None
         p2_latency_ms = None
         phase_2_improved = False
-        _, base_chains, base_udons = DailyGoalEvaluator.evaluate(self.engine, base_plan)
-        final_chains = base_chains
-        final_udons = base_udons
+        t_guard = time.perf_counter()
+        base_score = DailyGoalEvaluator.score(self.engine, base_plan)
+        guard_sec = time.perf_counter() - t_guard
+        final_chains, final_udons = base_score[1], base_score[2]
 
         budget = (
             time_budget_sec
@@ -285,10 +287,12 @@ class ProconClient:
         if budget >= min_budget_sec:
             max_steps = self.engine.steps_per_day[self.engine.current_day - 1]
             t_p2_start = time.perf_counter()
+            # Reserve room for the final guard (one more full simulation) after Phase 2 returns.
             cand_plan_2 = self.orchestrator.run_phase_2(
                 self.engine,
                 time_budget_sec=budget,
                 base_plan=base_plan,
+                post_proc_reserve_sec=0.015 + 1.5 * guard_sec,
             )
             p2_latency_ms = (time.perf_counter() - t_p2_start) * 1000.0
 
@@ -299,11 +303,11 @@ class ProconClient:
                 if valid2:
                     # Full-fleet simulation (incl. refueling). Only overwrite on a real
                     # (chains, udons) gain; anything else just costs response time.
-                    _, c_chains, c_udons = DailyGoalEvaluator.evaluate(self.engine, cand_plan_2)
-                    if (c_chains, c_udons) > (base_chains, base_udons):
+                    c_score = DailyGoalEvaluator.score(self.engine, cand_plan_2)
+                    if is_rank_improvement(c_score, base_score):
                         plan_2 = cand_plan_2
                         phase_2_improved = True
-                        final_chains, final_udons = c_chains, c_udons
+                        final_chains, final_udons = c_score[1], c_score[2]
 
         plan2_json = (
             self.format_plan_to_json(plan_2, p2_latency_ms)

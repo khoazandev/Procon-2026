@@ -177,6 +177,15 @@ def is_strictly_better_score(
     return cand_score > base_score
 
 
+def is_rank_improvement(cand: Tuple, base: Tuple) -> bool:
+    """
+    The only comparison used to decide whether Phase 2 may overwrite Phase 1:
+    official ranking tiers (all_time_chains, daily_chain_sum, udons). Steps and
+    any further fields are ignored: they are not ranking criteria.
+    """
+    return tuple(cand[:3]) > tuple(base[:3])
+
+
 def evaluate_team_score(
     plans: Dict[int, List[Any]],
     patrols: List[Any],
@@ -490,6 +499,6 @@ class AnytimeLocalSearchOptimizer:
 
         # Steps are not a ranking criterion (official rules): a steps-only gain must not
         # trigger an overwrite, which would only add response time (criterion 4).
-        if best_plan is None or best_score[:3] <= base_score[:3]:
+        if best_plan is None or not is_rank_improvement(best_score, base_score):
             return None
         return best_plan

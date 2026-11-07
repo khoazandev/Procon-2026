@@ -55,14 +55,10 @@ class WatchdogTimer:
 
 
 class DailyGoalEvaluator:
-    """Evaluates whether a planned trajectory achieves 100% of available daily unique chains."""
+    """Full-fleet day simulation (incl. co-location refueling) used to judge plans."""
 
     @staticmethod
-    def evaluate(
-        engine: SimulationEngine,
-        plan: Dict[int, List[AgentAction]],
-    ) -> Tuple[bool, int, int]:
-        # Local simulation clone
+    def _simulate(engine: SimulationEngine, plan: Dict[int, List[AgentAction]]) -> Tuple[set, int]:
         sim_map = copy.deepcopy(engine.game_map)
         sim_agents = copy.deepcopy(engine.agents)
         max_day_steps = engine.steps_per_day[engine.current_day - 1]
@@ -73,15 +69,18 @@ class DailyGoalEvaluator:
             steps_per_day=[max_day_steps],
         )
         sim_engine.all_collected_chains = copy.copy(engine.all_collected_chains)
-
-        # Execute actions synchronously in discrete lockstep across all agents
         sim_engine.simulate_day_discrete(plan, max_day_steps=max_day_steps)
-
-        # Count collected chains
         collected_chains = set()
-        total_udons = sim_engine.total_udons_collected
         for a in sim_agents.values():
             collected_chains.update(a.daily_collected_chains)
+        return collected_chains, sim_engine.total_udons_collected
+
+    @staticmethod
+    def evaluate(
+        engine: SimulationEngine,
+        plan: Dict[int, List[AgentAction]],
+    ) -> Tuple[bool, int, int]:
+        collected_chains, total_udons = DailyGoalEvaluator._simulate(engine, plan)
 
         # Target: all distinct chains currently present and unvisited on map with stock > 0
         available_chains = {
@@ -93,6 +92,12 @@ class DailyGoalEvaluator:
 
         all_met = available_chains.issubset(collected_chains) if available_chains else True
         return all_met, len(collected_chains), total_udons
+
+    @staticmethod
+    def score(engine: SimulationEngine, plan: Dict[int, List[AgentAction]]) -> Tuple[int, int, int]:
+        """(all_time_chains, daily_chains, udons) in official ranking order."""
+        collected_chains, total_udons = DailyGoalEvaluator._simulate(engine, plan)
+        return len(set(engine.all_collected_chains) | collected_chains), len(collected_chains), total_udons
 
 
 class TwoPhaseOrchestrator:
@@ -126,6 +131,7 @@ class TwoPhaseOrchestrator:
         engine: SimulationEngine,
         time_budget_sec: float,
         base_plan: Dict[int, List[AgentAction]],
+        post_proc_reserve_sec: Optional[float] = None,
     ) -> Optional[Dict[int, List[AgentAction]]]:
         """
         Runs deep optimization in a daemon thread.
@@ -153,7 +159,11 @@ class TwoPhaseOrchestrator:
                 dist_matrix=dist_matrix,
             )
             max_steps = engine.steps_per_day[engine.current_day - 1]
-            post_proc_reserve = 0.015 if time_budget_sec >= 0.04 else 0.0
+            post_proc_reserve = (
+                post_proc_reserve_sec
+                if post_proc_reserve_sec is not None
+                else (0.015 if time_budget_sec >= 0.04 else 0.0)
+            )
             deadline = start_t + max(0.001, time_budget_sec - post_proc_reserve)
 
             improved = optimizer.optimize(
