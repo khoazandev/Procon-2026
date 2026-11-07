@@ -133,3 +133,34 @@ def test_sa_freezes_refuel_dependent_patrol_and_keeps_others_mutable():
     assert 66 in [a.target_cell_id for a in improved[2]]
 
 
+def test_orchestrator_keeps_base_refuel_plan_when_a_patrol_is_frozen(monkeypatch):
+    import solver.anytime_local_search as als
+    from core.simulator import SimulationEngine
+    from solver.two_phase_orchestrator import TwoPhaseOrchestrator
+
+    spots = {66: UdonSpot(spot_id=0, cell_id=66, chain_id=0, max_stock=1, current_stock=1)}
+    gm = _plain_map(16, 8, spots)
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.REFUEL, cell_id=3, fuel=999, max_fuel=999),
+        1: AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=0, fuel=2, max_fuel=12),
+        2: AgentState(agent_id=2, agent_type=AgentType.PATROL, cell_id=64, fuel=12, max_fuel=12),
+    }
+    engine = SimulationEngine(gm, agents, match_days=2, steps_per_day=[30, 30])
+    # Distinctive base refuel schedule (2 moves + wait) that the intercept re-planner would not reproduce.
+    base_refuel = _move(4, 5) + [AgentAction(AgentActionType.WAIT, wait_steps=26)]
+    base = {0: base_refuel, 1: [AgentAction(AgentActionType.WAIT, wait_steps=1)], 2: [AgentAction(AgentActionType.WAIT, wait_steps=1)]}
+
+    class StubOptimizer:
+        def __init__(self, *a, **k):
+            self.last_frozen_ids = {1}
+
+        def optimize(self, **kwargs):
+            return {2: _move(65, 66)}
+
+    monkeypatch.setattr(als, "AnytimeLocalSearchOptimizer", StubOptimizer)
+    cand = TwoPhaseOrchestrator().run_phase_2(engine, time_budget_sec=0.3, base_plan=base)
+
+    assert cand is not None
+    assert cand[0][: len(base_refuel)] == base_refuel
+
+

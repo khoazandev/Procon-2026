@@ -178,7 +178,8 @@ class TwoPhaseOrchestrator:
                 full_cand = dict(base_plan)
                 full_cand.update(improved)
                 refuels = [a for a in engine.agents.values() if a.agent_type == AgentType.REFUEL]
-                if refuels:
+                # Frozen patrols rely on today's base refuel schedule: keep it untouched.
+                if refuels and not getattr(optimizer, "last_frozen_ids", set()):
                     refuel_plans = plan_dynamic_intercepts(
                         game_map=engine.game_map,
                         refuels=refuels,
