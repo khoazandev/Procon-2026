@@ -286,7 +286,6 @@ def test_two_phase_orchestrator_run_phase_2_timeout_returns_none():
 # ============================================================================
 # Task 4: Client Bridges Integration Tests
 # ============================================================================
-from unittest.mock import MagicMock
 from client import ProconClient
 
 
@@ -341,7 +340,7 @@ def test_client_phase_2_rejects_non_improving_overwrite(tmp_path):
         ],
     }
     plan1_json, base_plan, _ = client.compute_phase_1()
-    client.orchestrator.run_phase_2 = MagicMock(return_value=worse_plan)
+    client.orchestrator.run_phase_2 = lambda *_, **__: worse_plan
     plan2_json, _, meta = client.compute_phase_2(base_plan, time_budget_sec=0.5)
     assert plan1_json is not None
     # Phase 1 already gets 3 chains / 4 udons; the mock plan gets 3 chains / 3 udons.

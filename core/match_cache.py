@@ -2,10 +2,8 @@ import os
 import json
 from pathlib import Path
 from typing import Dict, List, Tuple, Optional, Any
-from core.terrain import TerrainType
 from core.map import GameMap
 from core.agent import AgentState, AgentType, AgentAction, AgentActionType
-from core.coordinates import cell_id_to_xy, get_neighbors
 
 
 class MatchStateCache:

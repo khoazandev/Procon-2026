@@ -17,28 +17,17 @@ def test_road_vs_plain_fuel_constrained():
         - Leave 0 (PLAIN): 2 steps, 1 fuel
         - Leave 1 (ROAD): 1 step, 2 fuel
         Total = 3 steps, 3 fuel.
-      Route B (via cell 8 -> cell 9 -> cell 2):
-        Wait: from (0,1) [cell 8, odd row], neighbors include (1,0) [1] and (1,1) [9].
-        From (1,0) [cell 1], if cell 1 is ROAD, let's check (0,1) [cell 8] -> (1,1) [cell 9] -> (2,0) [cell 2]:
-        In odd-r: (1,1) [cell 9, odd row] has upper-right neighbor (1+1, 1-1) = (2,0) [cell 2]!
-        So 0 -> 8 -> 9 -> 2 is a valid 3-hop path:
-        - Leave 0 (PLAIN): 2 steps, 1 fuel
-        - Leave 8 (PLAIN): 2 steps, 1 fuel
-        - Leave 9 (PLAIN): 2 steps, 1 fuel
-        Total = 6 steps, 3 fuel.
-      To make Route A cost 4 fuel and 2 steps, set cell 0 = ROAD (1 step, 2 fuel) and cell 1 = ROAD (1 step, 2 fuel):
-      Wait: if cell 0 is PLAIN (2 steps, 1 fuel), let's make goal cell 3 (3,0):
       Route A (Road): 0 -> 1 -> 2 -> 3 where 1 and 2 are ROAD (SMOOTH: 1 step, 2 fuel):
         - Leave 0 (PLAIN): 2s, 1f
         - Leave 1 (ROAD): 1s, 2f
         - Leave 2 (ROAD): 1s, 2f
         Total Route A = 4 steps, 5 fuel.
-      Route B (Plain): 0 -> 8 -> 9 -> 10 -> 3 where 8, 9, 10 are PLAIN (2s, 1f):
-        (0,0)[0] -> (0,1)[8] -> (1,1)[9] -> (2,1)[10] -> (3,0)[3] (since (2,1) odd row has upper-right (3,0)[3]):
+      Route B (Plain): 0 -> 9 -> 10 -> 11 -> 3 where 9, 10, 11 are PLAIN (2s, 1f):
+        (0,0)[0] -> (1,1)[9] -> (2,1)[10] -> (3,1)[11] -> (3,0)[3] (even-r row 1 under 0..3):
         - Leave 0 (PLAIN): 2s, 1f
-        - Leave 8 (PLAIN): 2s, 1f
         - Leave 9 (PLAIN): 2s, 1f
         - Leave 10 (PLAIN): 2s, 1f
+        - Leave 11 (PLAIN): 2s, 1f
         Total Route B = 8 steps, 4 fuel.
     """
     w, h = 8, 8

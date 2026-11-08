@@ -36,10 +36,10 @@ def test_jp_server_negative_revision_is_a_rejection():
 
 
 def test_vn_server_endpoints_bearer_and_game_id():
-    calls, h = recorder({("GET", "/api/game/board"): (409, {})})
+    calls, h = recorder({("GET", "/api/game/day"): (409, {})})
     api = VNServer("http://v", "jwt", "g1", client=httpx.Client(base_url="http://v", transport=httpx.MockTransport(h)))
     api.min_interval = 0
-    api.get_config(); api.submit_kinds([0, 1]); api.get_day(); api.submit_plan(2, [[1, -3]]); api.get_result()
+    api.get_config(); api.submit_kinds([0, 1]); assert api.get_day() is None; api.submit_plan(2, [[1, -3]]); api.get_result()
     assert [(m, p) for m, p, *_ in calls] == [
         ("GET", "/api/game/config"), ("POST", "/api/game/agent-types"), ("GET", "/api/game/day"),
         ("POST", "/api/game/actions"), ("GET", "/api/game/result")]

@@ -3,7 +3,6 @@ import pytest
 from core.agent import AgentType
 from core.terrain import RoadState, TerrainType
 from core.wire import apply_day, build_agents, decode_plan, encode_plan, parse_config
-from core.simulator import pad_plan, simulate_day
 from tests.test_official_step_semantics import q6_plan, q6_setup
 
 MAPS = sorted(glob.glob("official/jp/maps/*.json"))

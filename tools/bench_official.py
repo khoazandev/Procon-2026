@@ -80,7 +80,7 @@ def main():
         rows.append(r)
         print(f"{name:16} {r['daily']:>4}/{r['ceiling']:<4} {r['pct']:>6} {str(top):>8} {r['udons']:>6} "
               f"{r['rank']:>5} {r['invalid_days']:>4} {r['seconds']:>6}")
-    pathlib.Path(a.out).parent.mkdir(exist_ok=True)
+    pathlib.Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     pathlib.Path(a.out).write_text(json.dumps(rows, indent=1), encoding="utf-8")
     print(f"mean %ceiling = {sum(r['pct'] for r in rows) / max(1, len(rows)):.1f}  "
           f"invalid days = {sum(r['invalid_days'] for r in rows)}  -> {a.out}")

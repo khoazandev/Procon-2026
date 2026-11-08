@@ -1,4 +1,5 @@
 import json, time
+import httpx
 from core.simulator import simulate_day
 from core.terrain import TerrainType
 from core.wire import build_agents, decode_plan, parse_config
@@ -56,4 +57,27 @@ def test_runner_plays_a_full_official_map_with_valid_plans():
     n = len(srv.params.day_steps)
     assert out["days"] == n
     assert sorted(out["submitted"]) == list(range(n)) and all(v >= 1 for v in out["submitted"].values())
+    assert out["mismatches"] == []
+
+
+def test_runner_survives_transient_day_poll_error():
+    srv = FakeServer("official/jp/maps/r1_m1.json")
+    real_get_day = srv.get_day
+    dropped = False
+
+    def flaky_get_day():
+        nonlocal dropped
+        if not dropped:
+            dropped = True
+            raise httpx.ConnectError("transient drop")
+        return real_get_day()
+
+    srv.get_day = flaky_get_day
+    logs = []
+    out = run_match(srv, margin_sec=3.0, poll_sec=0.01, log=logs.append)
+    n = len(srv.params.day_steps)
+    assert dropped
+    assert any("day poll error: transient drop" in m for m in logs)
+    assert out["days"] == n
+    assert sorted(out["submitted"]) == list(range(n))
     assert out["mismatches"] == []

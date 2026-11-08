@@ -38,7 +38,12 @@ def run_match(api, client=None, margin_sec=3.0, poll_sec=0.5, log=print):
     n_days = len(client.setup_from_config(config, kinds).day_steps)
     submitted, mismatches, expected, done = {}, [], None, -1
     while done < n_days - 1:
-        info = api.get_day()
+        try:
+            info = api.get_day()
+        except Exception as e:
+            log(f"day poll error: {e}")
+            time.sleep(poll_sec)
+            continue
         if not info or info.get("day", -1) <= done or info["day"] >= n_days:
             time.sleep(poll_sec)
             continue
