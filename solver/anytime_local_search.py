@@ -189,57 +189,22 @@ def is_rank_improvement(cand: Tuple, base: Tuple) -> bool:
     return tuple(cand[:3]) > tuple(base[:3])
 
 
-def evaluate_team_score(
-    plans: Dict[int, List[Any]],
-    patrols: List[Any],
-    game_map: GameMap,
-    all_collected_chains: Set[int],
-) -> Tuple[int, int, int, int]:
-    """
-    Simulates fleet execution of plans to compute
-    (all_time_unique_chains, daily_unique_chains_sum, total_udons, -total_steps).
-    Tracks daily_collected_spots per patrol agent (matching official NAPROCK rules
-    where multiple patrols can harvest from the same spot if current_stock > 1).
-    """
-    import copy
-    from core.agent import AgentType, AgentActionType
-
-    sim_map = copy.deepcopy(game_map)
-    sim_agents = {p.agent_id: copy.deepcopy(p) for p in patrols}
-
-    daily_collected_chains: Set[int] = set()
-    total_udons = 0
-    total_steps = 0
-
-    for aid, actions in plans.items():
-        if aid not in sim_agents:
-            continue
-        agent = sim_agents[aid]
-        agent_spots: Set[int] = set(agent.daily_collected_spots)
-        for act in actions:
-            if act.action_type == AgentActionType.MOVE:
-                if act.target_cell_id is None:
-                    continue
-                cost = sim_map.get_movement_cost(agent.cell_id)
-                if agent.agent_type == AgentType.PATROL and agent.fuel < cost.fuel:
-                    break
-                agent.fuel -= cost.fuel
-                total_steps += cost.steps
-                agent.cell_id = act.target_cell_id
-
-                if agent.cell_id in sim_map.spots:
-                    spot = sim_map.spots[agent.cell_id]
-                    if spot.spot_id not in agent_spots and spot.current_stock > 0:
-                        spot.current_stock -= 1
-                        agent_spots.add(spot.spot_id)
-                        daily_collected_chains.add(spot.chain_id)
-                        total_udons += 1
-            elif act.action_type == AgentActionType.WAIT:
-                total_steps += act.wait_steps
-
-    all_time_chains = len(all_collected_chains.union(daily_collected_chains))
-    daily_sum = len(daily_collected_chains)
-    return (all_time_chains, daily_sum, total_udons, -total_steps)
+def evaluate_team_score(plans, patrols, game_map, all_collected_chains, max_steps):
+    """(all_time_chains, daily_chains, udons, -steps) of the patrols' plans, canonical simulator."""
+    from core.agent import AgentActionType
+    from core.simulator import simulate_day
+    agents = {p.agent_id: p for p in patrols}
+    r = simulate_day(game_map, agents, {a: plans.get(a, []) for a in agents}, max_steps, strict=False)
+    steps = 0
+    for aid, acts in plans.items():
+        cur = agents[aid].cell_id if aid in agents else None
+        for act in acts if cur is not None else []:
+            if act.action_type == AgentActionType.WAIT:
+                steps += act.wait_steps
+            else:
+                steps += game_map.get_movement_cost(cur).steps
+                cur = act.target_cell_id
+    return (len(set(all_collected_chains) | r.chains), len(r.chains), r.udons, -steps)
 
 
 INF_COST = 999999
@@ -481,8 +446,8 @@ class AnytimeLocalSearchOptimizer:
         cand_plans = {pid: reconstruct_plan_from_tour(pid, t, dm, gm, max_steps) for pid, t in best.items()}
         merged = {pid: list(base_plans.get(pid, [])) for pid in frozen}
         merged.update(cand_plans)
-        exact_cand = evaluate_team_score(merged, patrols, gm, self.all_collected_chains)
-        exact_base = evaluate_team_score(base_plans, patrols, gm, self.all_collected_chains)
+        exact_cand = evaluate_team_score(merged, patrols, gm, self.all_collected_chains, max_steps)
+        exact_base = evaluate_team_score(base_plans, patrols, gm, self.all_collected_chains, max_steps)
         if not is_rank_improvement(exact_cand, exact_base):
             return None
         return cand_plans

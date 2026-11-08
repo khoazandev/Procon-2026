@@ -256,82 +256,25 @@ class SimulationEngine:
 
         return False, "Unknown action type."
 
-    def simulate_day_discrete(
-        self,
-        plan: dict[int, list[AgentAction]],
-        max_day_steps: int | None = None,
-    ) -> None:
+    def simulate_day_discrete(self, plan, max_day_steps=None) -> None:
         if max_day_steps is None:
             idx = max(0, min(self.current_day - 1, len(self.steps_per_day) - 1))
             max_day_steps = self.steps_per_day[idx] if self.steps_per_day else 25
+        self.apply_day_result(simulate_day(self.game_map, self.agents, plan, max_day_steps, strict=False))
+        self.current_step = max_day_steps
 
-        rt_agents = {
-            aid: {
-                "act_idx": 0,
-                "busy_until_step": 0,
-                "pending_target_cell": None,
-            }
-            for aid in self.agents
-        }
-
-        def collect_udon_if_present(agent: AgentState):
-            if agent.agent_type == AgentType.PATROL and agent.cell_id in self.game_map.spots:
-                spot = self.game_map.spots[agent.cell_id]
-                if spot.spot_id not in agent.daily_collected_spots and spot.current_stock > 0:
-                    spot.current_stock -= 1
-                    agent.daily_collected_spots.add(spot.spot_id)
-                    agent.daily_collected_chains.add(spot.chain_id)
-                    agent.collected_chains.add(spot.chain_id)
-                    self.all_collected_chains.add(spot.chain_id)
-                    self.total_udons_collected += 1
-
-        for step in range(max_day_steps + 1):
-            # Phase 1: Arrival
-            for agent_id, agent in self.agents.items():
-                rt = rt_agents[agent_id]
-                if rt["pending_target_cell"] is not None and step >= rt["busy_until_step"]:
-                    agent.cell_id = rt["pending_target_cell"]
-                    rt["pending_target_cell"] = None
-                    collect_udon_if_present(agent)
-
-            # Phase 2: Co-location refueling
-            self.check_and_apply_refueling()
-
-            if step == max_day_steps:
-                break
-
-            # Phase 3: Dispatch
-            for agent_id, agent in self.agents.items():
-                rt = rt_agents[agent_id]
-                acts = plan.get(agent_id, [])
-                if step >= rt["busy_until_step"]:
-                    if rt["act_idx"] < len(acts):
-                        act = acts[rt["act_idx"]]
-                        rt["act_idx"] += 1
-                        if act.action_type == AgentActionType.WAIT:
-                            w = act.wait_steps if act.wait_steps and act.wait_steps > 0 else 1
-                            if step + w <= max_day_steps:
-                                rt["busy_until_step"] = step + w
-                            else:
-                                rt["busy_until_step"] = max_day_steps
-                        elif act.action_type == AgentActionType.MOVE and act.target_cell_id is not None:
-                            cost = self.game_map.get_movement_cost(agent.cell_id)
-                            if (
-                                step + cost.steps <= max_day_steps
-                                and self.game_map.terrain_grid[act.target_cell_id] != TerrainType.POND
-                                and (agent.agent_type != AgentType.PATROL or agent.fuel >= cost.fuel)
-                            ):
-                                if agent.agent_type == AgentType.PATROL:
-                                    agent.fuel -= cost.fuel
-                                rt["busy_until_step"] = step + cost.steps
-                                rt["pending_target_cell"] = act.target_cell_id
-                            else:
-                                rt["busy_until_step"] = step + 1
-                    else:
-                        rt["busy_until_step"] = step + 1
-                agent.busy_until_step = rt["busy_until_step"]
-
-            self.current_step = step + 1
+    def apply_day_result(self, r: DayResult) -> None:
+        by_id = {s.spot_id: s for s in self.game_map.spots.values()}
+        for aid, agent in self.agents.items():
+            agent.cell_id, agent.fuel = r.cells[aid], r.fuels[aid]
+            for sid in r.collected[aid] - agent.daily_collected_spots:
+                spot = by_id[sid]
+                spot.current_stock -= 1
+                agent.daily_collected_chains.add(spot.chain_id)
+                agent.collected_chains.add(spot.chain_id)
+            agent.daily_collected_spots = set(r.collected[aid])
+        self.all_collected_chains |= r.chains
+        self.total_udons_collected += r.udons
 
     def advance_day(self):
         # Accumulate daily unique chains

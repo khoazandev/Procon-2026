@@ -36,96 +36,10 @@ class PreFlightValidator:
         actions: Dict[int, List[AgentAction]],
         max_steps: int,
     ) -> Tuple[bool, str]:
-        # 1. Structural and agent ID checks
-        for aid, act_list in actions.items():
+        from core.simulator import pad_plan, simulate_day
+        for aid in actions:
             if aid not in agents:
                 return False, f"Unknown agent_id {aid}"
-            for act in act_list:
-                if act.action_type == AgentActionType.WAIT:
-                    if act.wait_steps <= 0:
-                        return False, f"Agent {aid}: Wait steps must be > 0"
-                elif act.action_type == AgentActionType.MOVE:
-                    if act.target_cell_id is None:
-                        return False, f"Agent {aid}: Target cell is None"
-                else:
-                    return False, f"Agent {aid}: Unknown action type {act.action_type}"
-
-        # 2. Setup clone state for lockstep simulation
-        fleet_state = {
-            aid: {
-                "cell_id": a.cell_id,
-                "fuel": a.fuel,
-                "max_fuel": a.max_fuel,
-                "agent_type": a.agent_type,
-                "busy_until": 0,
-                "pending_target": None,
-                "act_idx": 0,
-            }
-            for aid, a in agents.items()
-        }
-
-        refuel_states = [st for st in fleet_state.values() if st["agent_type"] == AgentType.REFUEL]
-        patrol_states = [st for st in fleet_state.values() if st["agent_type"] == AgentType.PATROL]
-
-        def apply_co_location_refueling():
-            if not refuel_states:
-                return
-            refuel_cells = {st["cell_id"] for st in refuel_states}
-            for st in patrol_states:
-                if st["cell_id"] in refuel_cells:
-                    st["fuel"] = st["max_fuel"]
-
-        # 3. Simulate step-by-step across t in range(max_steps + 1)
-        for t in range(max_steps + 1):
-            # 1. Process arrivals completing at tick t
-            for st in fleet_state.values():
-                if st["pending_target"] is not None and st["busy_until"] <= t:
-                    st["cell_id"] = st["pending_target"]
-                    st["pending_target"] = None
-
-            # 2. Apply dynamic refueling upon arrival / co-location at tick t
-            apply_co_location_refueling()
-
-            if t == max_steps:
-                break
-
-            # 3. Dispatch next action for idle agents at tick t
-            for aid, st in fleet_state.items():
-                act_list = actions.get(aid, [])
-                if st["act_idx"] < len(act_list) and st["busy_until"] <= t:
-                    act = act_list[st["act_idx"]]
-                    st["act_idx"] += 1
-
-                    if act.action_type == AgentActionType.WAIT:
-                        w = act.wait_steps
-                        if t + w > max_steps:
-                            return False, f"Agent {aid}: Exceeded max_steps ({t + w} > {max_steps})"
-                        st["busy_until"] = t + w
-
-                    elif act.action_type == AgentActionType.MOVE:
-                        target = act.target_cell_id
-                        if target not in game_map.get_neighbors(st["cell_id"]):
-                            return False, f"Agent {aid}: Target {target} not adjacent to {st['cell_id']}"
-
-                        if game_map.terrain_grid[target] == TerrainType.POND:
-                            return False, f"Agent {aid}: Cannot move into POND at cell {target}"
-
-                        cost = game_map.get_movement_cost(st["cell_id"])
-                        if t + cost.steps > max_steps:
-                            return False, f"Agent {aid}: Steps exceeded ({t + cost.steps} > {max_steps})"
-
-                        if st["agent_type"] == AgentType.PATROL:
-                            if st["fuel"] < cost.fuel:
-                                return False, f"Agent {aid}: Insufficient fuel ({st['fuel']} < {cost.fuel})"
-                            st["fuel"] -= cost.fuel
-
-                        st["pending_target"] = target
-                        st["busy_until"] = t + cost.steps
-
-        # Check for unexecuted leftover actions
-        for aid, st in fleet_state.items():
-            act_list = actions.get(aid, [])
-            if st["act_idx"] < len(act_list):
-                return False, f"Agent {aid}: Steps exceeded (actions remaining after step {max_steps})"
-
-        return True, "Valid"
+        padded = pad_plan(game_map, agents, actions, max_steps)
+        r = simulate_day(game_map, agents, padded, max_steps, strict=True)
+        return r.valid, (r.error or "OK")

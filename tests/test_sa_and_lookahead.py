@@ -81,7 +81,7 @@ def test_fast_team_score_matches_exact_simulation_without_refuel():
         {c: s.chain_id for c, s in spots.items()}, {c: s.current_stock for c, s in spots.items()},
         set(), 0, {5}, 30,
     )
-    assert fast == evaluate_team_score(plans, patrols, gm, {5})
+    assert fast == evaluate_team_score(plans, patrols, gm, {5}, 30)
 
 
 def test_fast_team_score_rejects_tour_over_fuel():

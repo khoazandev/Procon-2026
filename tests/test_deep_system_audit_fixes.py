@@ -73,7 +73,7 @@ def test_multi_patrol_high_stock_spot_harvesting():
 
     # 1. Test Flying Rendezvous
     fr_plans = plan_multi_flying_rendezvous(game_map, [], patrols, max_steps=10)
-    fr_score = evaluate_team_score(fr_plans, patrols, game_map, set())
+    fr_score = evaluate_team_score(fr_plans, patrols, game_map, set(), 10)
     assert fr_score[2] == 2, f"Expected 2 udons harvested by 2 patrols on stock=3 spot, got {fr_score[2]}"
 
 

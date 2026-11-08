@@ -38,19 +38,18 @@ def test_movement_latency_delay():
     results, replay = engine.run_match_with_replay({"TeamA": StaticPlanBot(plan)})
 
     ticks = replay.days[0]["ticks"]
-    # At t=0 and t=1, agent is still in transit leaving cell 0
+    # ticks[s] records state after reflect phase s+1:
+    # After step 1 (ticks[0]), agent is still in transit at cell 0; after step 2 (ticks[1]), it arrives at cell 1.
     assert ticks[0]["teams"]["TeamA"]["agents"][0]["cell_id"] == 0
-    assert ticks[1]["teams"]["TeamA"]["agents"][0]["cell_id"] == 0
-    # At t=2, agent has arrived at cell 1 and collected the Udon
-    assert ticks[2]["teams"]["TeamA"]["agents"][0]["cell_id"] == 1
-    assert ticks[2]["teams"]["TeamA"]["total_udons"] == 1
+    assert ticks[1]["teams"]["TeamA"]["agents"][0]["cell_id"] == 1
+    assert ticks[1]["teams"]["TeamA"]["total_udons"] == 1
     assert results[0]["total_udons"] == 1
 
 
-def test_strict_disqualification_exceeded_steps():
+def test_strict_disqualification_invalid_action():
     """
-    Submitting a plan with cumulative steps = 32 > 30 results in DISQUALIFIED_DAY,
-    replaces all actions with stationary WAIT, and yields 0 points.
+    Submitting a plan with an invalid action (e.g. fuel exhaustion on second move)
+    results in DISQUALIFIED_DAY, replaces all actions with stationary WAIT, and yields 0 points.
     """
     w, h = 8, 8
     grid = [TerrainType.PLAIN] * (w * h)
@@ -59,13 +58,13 @@ def test_strict_disqualification_exceeded_steps():
     }
     game_map = GameMap(width=w, height=h, terrain_grid=grid, spots=spots)
     teams_agents = {
-        "Cheater": {0: AgentState(0, AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12)},
+        "Cheater": {0: AgentState(0, AgentType.PATROL, cell_id=0, fuel=1, max_fuel=12)},
     }
-    # Move 0 -> 1 (2 steps) + Wait 30 steps = 32 steps > max_steps=30
+    # Move 0 -> 1 uses 1 fuel; Move 1 -> 2 fails at arrival (0 < 1 fuel), rejecting the whole plan
     invalid_plan = {
         0: [
             AgentAction(AgentActionType.MOVE, target_cell_id=1),
-            AgentAction(AgentActionType.WAIT, wait_steps=30),
+            AgentAction(AgentActionType.MOVE, target_cell_id=2),
         ]
     }
     engine = MultiTeamSimulationEngine(game_map, teams_agents, match_days=1, steps_per_day=[30])
@@ -78,8 +77,8 @@ def test_strict_disqualification_exceeded_steps():
 
 def test_traffic_stops_accurate_count():
     """
-    Verifies that road cells record traffic stops strictly equal to the number of steps
-    an agent occupies the road cell (waiting or departing).
+    Verifies that road cells record traffic stops strictly equal to the number of reflect phases
+    an agent occupies the road cell (after movement is applied).
     """
     w, h = 8, 8
     grid = [TerrainType.PLAIN] * (w * h)
@@ -89,9 +88,9 @@ def test_traffic_stops_accurate_count():
         "TeamA": {0: AgentState(0, AgentType.REFUEL, cell_id=0, fuel=999, max_fuel=999)},
     }
     # At cell 0 (ROAD, SMOOTH = 1 step):
-    # Wait 3 steps on cell 0 (t=0,1,2), then MOVE 0->1 at t=3 (takes 1 step at t=3, arrives at 1 at t=4),
-    # then Wait 1 step on cell 1 (PLAIN, t=4).
-    # Total ticks on road cell 0 = 4 ticks (t=0, 1, 2, 3).
+    # Wait 3 steps on cell 0 (reflect steps 1, 2, 3 at cell 0), then MOVE 0->1 at step 3
+    # (arrives at cell 1 in reflect step 4 before traffic count), then Wait 1 step on cell 1 (reflect step 5).
+    # Total stays on road cell 0 = 3 (reflect steps 1, 2, 3).
     plan = {
         0: [
             AgentAction(AgentActionType.WAIT, wait_steps=3),
@@ -102,7 +101,7 @@ def test_traffic_stops_accurate_count():
     engine = MultiTeamSimulationEngine(game_map, teams_agents, match_days=1, steps_per_day=[5])
     engine.run_match({"TeamA": StaticPlanBot(plan)})
 
-    assert engine.traffic_tracker.daily_cell_stops[1][0] == 4
+    assert engine.traffic_tracker.daily_cell_stops[1][0] == 3
 
 
 def test_synchronized_team_validation_preserves_rendezvous():

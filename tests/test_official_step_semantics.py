@@ -90,3 +90,27 @@ def test_pad_plan_fills_exactly():
     assert padded[0][-1] == W(1)
     assert all(simulate_day(gm, {i: agents[i]}, {i: padded[i]}, 6).valid for i in (0, 1))
     assert padded[5] == [W(6)]   # agent absent from the plan waits all day
+
+
+from core.match_cache import PreFlightValidator
+from core.simulator import SimulationEngine
+
+
+def test_validator_accepts_q6_and_pads_short_plans():
+    gm, agents = q6_setup()
+    ok, msg = PreFlightValidator.validate_actions(gm, agents, q6_plan(agents), 6)
+    assert ok, msg
+    short = {0: moves(0, ["R"])}                       # padded with a trailing wait -> valid
+    assert PreFlightValidator.validate_actions(gm, agents, short, 6)[0]
+
+
+def test_engine_day_matches_canonical_simulator():
+    gm, agents = q6_setup()
+    eng = SimulationEngine(game_map=gm, agents=agents, match_days=1, steps_per_day=[6])
+    eng.simulate_day_discrete(q6_plan(agents), max_day_steps=6)
+    assert {i: (a.cell_id, a.fuel) for i, a in eng.agents.items() if i < 7} == {
+        0: (3, 0), 1: (3, 0), 2: (2, 1), 3: (1, 1), 4: (0, 3), 5: (1, 1), 6: (1, 1)}
+    assert eng.total_udons_collected == 4
+    assert gm.spots[2].current_stock == 0
+    assert eng.calculate_scores().daily_unique_chains_sum == 1
+

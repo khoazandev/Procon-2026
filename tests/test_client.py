@@ -51,7 +51,7 @@ def test_client_emergency_fallback_plan():
     from core.match_cache import PreFlightValidator
     valid, err = PreFlightValidator.validate_actions(game_map, agents, fallback_plan, 15)
     assert valid is True
-    assert err == "Valid"
+    assert err == "OK"
 
 
 def test_client_compute_phase_2_without_early_exit():

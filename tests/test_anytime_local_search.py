@@ -116,7 +116,7 @@ def test_strict_monotonicity():
 
     # 3. Test team score evaluation
     plans = {1: plan}
-    score = evaluate_team_score(plans, [patrol], game_map, all_collected_chains=set())
+    score = evaluate_team_score(plans, [patrol], game_map, all_collected_chains=set(), max_steps=10)
     # score tuple: (all_time_chains, daily_sum, udons, -total_steps)
     assert score[0] >= 1  # at least chain 1 was collected
     assert score[2] >= 1  # at least 1 udon
@@ -201,7 +201,7 @@ def test_watchdog_cooperative_cutoff_real_latency():
 
     # If an improved plan was returned, it must be strictly better
     if improved is not None:
-        cand_score = evaluate_team_score(improved, patrols, game_map, set())
-        base_score = evaluate_team_score(base_plans, patrols, game_map, set())
+        cand_score = evaluate_team_score(improved, patrols, game_map, set(), 20)
+        base_score = evaluate_team_score(base_plans, patrols, game_map, set(), 20)
         assert is_strictly_better_score(cand_score, base_score)
 
