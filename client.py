@@ -6,17 +6,16 @@ Features pre-match optimal agent role declaration (PATROL vs REFUEL).
 import copy
 import json
 import time
-from typing import Optional, Dict, List, Any, Tuple, Union
-from core.terrain import TerrainType, RoadState
-from core.map import GameMap, UdonSpot
-from core.agent import AgentType, AgentState, AgentAction, AgentActionType
-from core.simulator import SimulationEngine
+from typing import Optional, Dict, List, Any, Tuple
+from core.map import GameMap
+from core.agent import AgentState, AgentAction, AgentActionType
+from core.simulator import SimulationEngine, pad_plan, simulate_day
+from core.wire import apply_day, build_agents, encode_plan, parse_config
 from core.time_budget import TimeBudgetManager
 from core.match_cache import MatchStateCache, PreFlightValidator
 from solver.two_phase_orchestrator import TwoPhaseOrchestrator, DailyGoalEvaluator
 from solver.anytime_local_search import is_rank_improvement
 from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
-from solver.fleet_role_allocator import allocate_fleet_roles
 
 
 class ProconClient:
@@ -52,42 +51,18 @@ class ProconClient:
             steps_per_day=steps_per_day,
         )
 
-    def commit_day_plan(self, plan: Union[Dict[int, List[AgentAction]], str, None]) -> None:
+    def commit_day_plan(self, plan: Optional[Dict[int, List[AgentAction]]]) -> None:
         """
         Commits the executed day plan to internal engine memory so cross-day
         all_collected_chains, daily_unique_chains_sum, and total_udons_collected
         persist accurately across Day 1 -> Day N in live matches.
         """
-        if self.engine is None or not plan:
-            return
-        parsed_plan: Dict[int, List[AgentAction]] = {}
-        if isinstance(plan, str):
-            try:
-                raw = json.loads(plan)
-                actions_dict = raw.get("actions", raw) if isinstance(raw, dict) else {}
-                for aid_str, acts in actions_dict.items():
-                    aid = int(aid_str)
-                    parsed_acts: List[AgentAction] = []
-                    for a in acts:
-                        if a.get("type") == "MOVE":
-                            parsed_acts.append(
-                                AgentAction(AgentActionType.MOVE, target_cell_id=int(a["target"]))
-                            )
-                        elif a.get("type") == "WAIT":
-                            parsed_acts.append(
-                                AgentAction(AgentActionType.WAIT, wait_steps=int(a.get("steps", 1)))
-                            )
-                    parsed_plan[aid] = parsed_acts
-            except Exception:
-                return
-        elif isinstance(plan, dict):
-            parsed_plan = plan
-        else:
+        if self.engine is None or not isinstance(plan, dict) or not plan:
             return
 
         sim_engine = copy.deepcopy(self.engine)
         max_day_steps = sim_engine.steps_per_day[sim_engine.current_day - 1]
-        sim_engine.simulate_day_discrete(parsed_plan, max_day_steps=max_day_steps)
+        sim_engine.simulate_day_discrete(plan, max_day_steps=max_day_steps)
 
         day_chains = set()
         for a in sim_engine.agents.values():
@@ -97,117 +72,34 @@ class ProconClient:
         self.engine.daily_unique_chains_sum += len(day_chains)
         self.engine.total_udons_collected = sim_engine.total_udons_collected
 
-    def declare_initial_agent_roles(self, payload: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """
-        Pre-match configuration phase:
-        Calculates optimal fleet roles (PATROL vs REFUEL) and returns declaration list for server.
-        """
-        width = payload["width"]
-        height = payload["height"]
-        terrain_grid = [TerrainType(t) for t in payload["terrain_grid"]]
+    def setup_from_config(self, config, kinds):
+        game_map, starts, params = parse_config(config)
+        self.setup_match(game_map, build_agents(starts, kinds, params.fuel_limit),
+                         len(params.day_steps), params.day_steps)
+        self.params = params
+        return params
 
-        spots = {}
-        for s in payload.get("spots", []):
-            spot = UdonSpot(
-                spot_id=s["spot_id"],
-                cell_id=s["cell_id"],
-                chain_id=s["chain_id"],
-                max_stock=s["max_stock"],
-                current_stock=s.get("current_stock", s["max_stock"]),
-            )
-            spots[spot.cell_id] = spot
+    def start_day(self, info):
+        day = apply_day(self.engine.game_map, self.engine.agents, info)
+        self.engine.current_day = day + 1
+        self.engine.current_step = 0
+        return day
 
-        game_map = GameMap(width=width, height=height, terrain_grid=terrain_grid, spots=spots)
+    def _day_steps(self):
+        return self.engine.steps_per_day[self.engine.current_day - 1]
 
-        starting_cells = {a["agent_id"]: a["cell_id"] for a in payload.get("agents", [])}
-        roles = allocate_fleet_roles(game_map, starting_cells)
+    def to_wire(self, plan):
+        padded = pad_plan(self.engine.game_map, self.engine.agents, plan, self._day_steps())
+        return encode_plan(self.engine.game_map, self.engine.agents, padded)
 
-        return [
-            {"agent_id": aid, "agent_type": int(role)}
-            for aid, role in roles.items()
-        ]
+    def predict_end_state(self, plan):
+        padded = pad_plan(self.engine.game_map, self.engine.agents, plan, self._day_steps())
+        r = simulate_day(self.engine.game_map, self.engine.agents, padded, self._day_steps(), strict=True)
+        return {aid: (r.cells[aid], r.fuels[aid]) for aid in sorted(self.engine.agents)}
 
-    def load_from_server_json(self, payload: Dict[str, Any]):
-        """
-        Parses standard Procon server JSON format into internal engine.
-        Auto-allocates roles if agent_type is not yet assigned.
-        """
-        width = payload["width"]
-        height = payload["height"]
-        terrain_grid = [TerrainType(t) for t in payload["terrain_grid"]]
-
-        spots = {}
-        for s in payload.get("spots", []):
-            spot = UdonSpot(
-                spot_id=s["spot_id"],
-                cell_id=s["cell_id"],
-                chain_id=s["chain_id"],
-                max_stock=s["max_stock"],
-                current_stock=s.get("current_stock", s["max_stock"]),
-            )
-            spots[spot.cell_id] = spot
-
-        road_states = {}
-        for cid_str, rstate in payload.get("road_states", {}).items():
-            road_states[int(cid_str)] = RoadState(rstate)
-
-        game_map = GameMap(width=width, height=height, terrain_grid=terrain_grid, spots=spots, road_states=road_states)
-
-        raw_agents = payload.get("agents", [])
-        # Check if roles are already assigned
-        needs_roles = any("agent_type" not in a or a["agent_type"] is None for a in raw_agents)
-        if needs_roles:
-            starting_cells = {a["agent_id"]: a["cell_id"] for a in raw_agents}
-            roles = allocate_fleet_roles(game_map, starting_cells)
-        else:
-            roles = {a["agent_id"]: AgentType(a["agent_type"]) for a in raw_agents}
-
-        agents = {}
-        for a in raw_agents:
-            aid = a["agent_id"]
-            atype = roles[aid]
-            agent = AgentState(
-                agent_id=aid,
-                agent_type=atype,
-                cell_id=a["cell_id"],
-                fuel=a.get("fuel", 12 if atype == AgentType.PATROL else 100),
-                max_fuel=a.get("max_fuel", 12 if atype == AgentType.PATROL else 100),
-            )
-            agents[agent.agent_id] = agent
-
-        match_days = payload.get("match_days", 5)
-        steps_per_day = payload.get("steps_per_day", [30] * match_days)
-
-        self.latest_payload = payload
-        if "response_time_sec" in payload:
-            self.time_budget.server_timeout_sec = float(payload["response_time_sec"])
-        elif "server_timeout_sec" in payload:
-            self.time_budget.server_timeout_sec = float(payload["server_timeout_sec"])
-
-        self.setup_match(game_map, agents, match_days, steps_per_day)
-
-    def format_plan_to_json(
-        self,
-        plan: Dict[int, List[AgentAction]],
-        elapsed_ms: float = 0.0,
-    ) -> str:
-        """Serializes domain plan to server-compliant JSON format."""
-        formatted_actions = {}
-        for agent_id, actions in plan.items():
-            action_list = []
-            for act in actions:
-                if act.action_type == AgentActionType.MOVE:
-                    action_list.append({"type": "MOVE", "target": act.target_cell_id})
-                else:
-                    action_list.append({"type": "WAIT", "steps": act.wait_steps})
-            formatted_actions[str(agent_id)] = action_list
-
-        response = {
-            "day": self.engine.current_day if self.engine else 1,
-            "actions": formatted_actions,
-            "computation_time_ms": round(elapsed_ms, 3),
-        }
-        return json.dumps(response, indent=2)
+    def format_plan_to_json(self, plan, elapsed_ms=0.0):
+        """Official action arrays (one list per agent, 0..5 = direction, <0 = wait)."""
+        return json.dumps(self.to_wire(plan))
 
     def generate_emergency_fallback_plan(self) -> Tuple[str, Dict[int, List[AgentAction]]]:
         """
@@ -215,7 +107,7 @@ class ProconClient:
         Used as a fail-safe base plan if Phase 1 computation raises an exception or fails validation.
         """
         if self.engine is None:
-            return json.dumps({"day": 1, "actions": {}, "computation_time_ms": 0.0}), {}
+            return "[]", {}
         max_steps = self.engine.steps_per_day[self.engine.current_day - 1]
         fallback_plan = {
             aid: [AgentAction(action_type=AgentActionType.WAIT, wait_steps=max_steps)]
@@ -324,8 +216,3 @@ class ProconClient:
             "day": self.engine.current_day,
         }
         return plan2_json, plan_2, meta
-
-
-if __name__ == "__main__":
-    print("🏆 Procon-2026 HEXUDON Tournament Client Ready.")
-    print("Usage: Import ProconClient and call client.load_from_server_json(payload)")

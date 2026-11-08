@@ -2,7 +2,7 @@
 Unit tests for the enhancements implemented from the Technical Audit:
 1. Hungarian Min-Cost Bipartite Matching MCMF VRP.
 2. Lazy Loading of MCTS / PyTorch in ApexChampionSolver.
-3. Fleet Role Allocator & Pre-Match Role Declaration in ProconClient.
+3. Fleet Role Allocator & Pre-Match Role Declaration.
 """
 import pytest
 from core.terrain import TerrainType
@@ -11,7 +11,6 @@ from core.agent import AgentType, AgentState, AgentActionType
 from core.simulator import SimulationEngine
 from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
 from solver.fleet_role_allocator import determine_optimal_refuel_count, allocate_fleet_roles
-from client import ProconClient
 
 
 def test_fleet_role_allocator_sizes():
@@ -46,33 +45,6 @@ def test_fleet_role_allocator_centrality():
     assert roles[1] == AgentType.REFUEL
     assert roles[0] == AgentType.PATROL
     assert roles[2] == AgentType.PATROL
-
-
-def test_client_declare_roles():
-    client = ProconClient()
-    payload = {
-        "width": 10,
-        "height": 10,
-        "terrain_grid": [0] * 100,
-        "spots": [
-            {"spot_id": 0, "cell_id": 55, "chain_id": 0, "max_stock": 2, "current_stock": 2}
-        ],
-        "agents": [
-            {"agent_id": 0, "cell_id": 0},
-            {"agent_id": 1, "cell_id": 54},
-            {"agent_id": 2, "cell_id": 99},
-        ],
-        "match_days": 3,
-        "steps_per_day": [20, 20, 20],
-    }
-
-    declarations = client.declare_initial_agent_roles(payload)
-    assert len(declarations) == 3
-    # Exactly one refuel agent
-    refuels = [d for d in declarations if d["agent_type"] == int(AgentType.REFUEL)]
-    assert len(refuels) == 1
-    # Agent 1 is at cell 54 (adjacent to 55), so it should be the refuel agent
-    assert refuels[0]["agent_id"] == 1
 
 
 def test_preflight_validator_space_time_rendezvous():

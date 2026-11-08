@@ -1,6 +1,4 @@
 import random
-from unittest.mock import patch, MagicMock
-import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -16,7 +14,6 @@ from solver.anytime_local_search import precompute_distance_matrix, evaluate_tea
 from solver.flying_rendezvous import plan_multi_flying_rendezvous
 from solver.dynamic_intercept_planner import plan_dynamic_intercepts
 from solver.cross_day_positioner import CrossDayPositioner
-from http_client import ProconHTTPClient, MatchConnectionConfig
 from visualizer.app import app
 
 
@@ -179,54 +176,6 @@ def test_cross_day_positioner_tracks_refueled_patrol_state():
     )
     move_targets = [a.target_cell_id for a in extended[0] if a.action_type == AgentActionType.MOVE]
     assert 2 in move_targets, f"Expected refueled patrol to scavenge cell 2, got {move_targets}"
-
-
-def test_http_client_cross_day_chain_memory_persistence(tmp_path):
-    """
-    Verifies ProconHTTPClient.play_live_match commits Day 1 collected chains into
-    procon_client.engine.all_collected_chains before computing Day 2.
-    """
-    config = MatchConnectionConfig(
-        server_url="http://127.0.0.1:8080",
-        token="mem_token",
-        match_id=9,
-        timeout_sec=0.25,
-    )
-    http_client = ProconHTTPClient(config=config, cache_dir=str(tmp_path))
-
-    match_payload = {
-        "match_id": 9,
-        "width": 8,
-        "height": 8,
-        "terrain_grid": [0] * 64,
-        "spots": [
-            {"spot_id": 0, "cell_id": 1, "chain_id": 10, "max_stock": 2, "current_stock": 2},
-        ],
-        "agents": [
-            {"agent_id": 0, "agent_type": 0, "cell_id": 0, "fuel": 12, "max_fuel": 12},
-            {"agent_id": 1, "agent_type": 1, "cell_id": 8, "fuel": 100, "max_fuel": 100},
-        ],
-        "match_days": 2,
-        "steps_per_day": [10, 10],
-        "response_time_sec": 0.20,
-    }
-
-    mock_get_resp = MagicMock(spec=httpx.Response)
-    mock_get_resp.status_code = 200
-    mock_get_resp.json.return_value = match_payload
-    mock_get_resp.raise_for_status.return_value = None
-
-    mock_post_resp = MagicMock(spec=httpx.Response)
-    mock_post_resp.status_code = 200
-    mock_post_resp.json.return_value = {"status": "ok"}
-    mock_post_resp.raise_for_status.return_value = None
-
-    with patch.object(http_client.session, "get", return_value=mock_get_resp), \
-         patch.object(http_client.session, "post", return_value=mock_post_resp):
-        http_client.play_live_match()
-
-    assert 10 in http_client.procon_client.engine.all_collected_chains
-    assert http_client.procon_client.engine.daily_unique_chains_sum >= 1
 
 
 def test_map_generator_connectivity_and_isolated_rng():

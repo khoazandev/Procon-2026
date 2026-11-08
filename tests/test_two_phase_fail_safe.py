@@ -286,28 +286,23 @@ def test_two_phase_orchestrator_run_phase_2_timeout_returns_none():
 # ============================================================================
 # Task 4: Client Bridges Integration Tests
 # ============================================================================
-from unittest.mock import patch, MagicMock
-import httpx
+from unittest.mock import MagicMock
 from client import ProconClient
-from http_client import ProconHTTPClient, MatchConnectionConfig
 
 
 def test_client_two_phase_execution_flow():
     client = ProconClient()
-    payload = {
-        "width": 10,
-        "height": 10,
-        "terrain_grid": [0] * 100,
-        "spots": [{"spot_id": 0, "cell_id": 11, "chain_id": 0, "max_stock": 2, "current_stock": 2}],
-        "agents": [
-            {"agent_id": 0, "agent_type": 0, "cell_id": 0, "fuel": 12, "max_fuel": 12},
-            {"agent_id": 1, "agent_type": 1, "cell_id": 1, "fuel": 100, "max_fuel": 100},
-        ],
-        "match_days": 1,
-        "steps_per_day": [20],
-        "response_time_sec": 2.0,
+    game_map = GameMap(
+        width=10,
+        height=10,
+        terrain_grid=[TerrainType.PLAIN] * 100,
+        spots={11: UdonSpot(spot_id=0, cell_id=11, chain_id=0, max_stock=2, current_stock=2)},
+    )
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12),
+        1: AgentState(agent_id=1, agent_type=AgentType.REFUEL, cell_id=1, fuel=100, max_fuel=100),
     }
-    client.load_from_server_json(payload)
+    client.setup_match(game_map, agents, match_days=1, steps_per_day=[20])
 
     plan1_json, base_plan, meta = client.compute_phase_1()
     _, _, meta2 = client.compute_phase_2(base_plan)
@@ -317,88 +312,23 @@ def test_client_two_phase_execution_flow():
     assert meta2["chains_count"] >= 1
 
 
-def test_strict_two_logical_submission_limit(tmp_path):
-    config = MatchConnectionConfig(
-        server_url="http://127.0.0.1:8080",
-        token="test_token",
-        match_id=42,
-        timeout_sec=1.0,
-        retry_attempts=3,
-    )
-    procon_client = ProconClient(cache_dir=str(tmp_path))
-    http_client = ProconHTTPClient(config=config, procon_client=procon_client, cache_dir=str(tmp_path))
-
-    # Mock Phase 1 / Phase 2 to return plan1 and an improving plan2
-    meta = {
-        "phase_1_latency_ms": 0.5,
-        "early_exit": False,
-        "chains_count": 1,
-        "udons_count": 1,
-        "phase_2_latency_ms": 10.0,
-        "phase_2_improved": True,
-        "day": 1,
-    }
-    plan1_json = '{"actions": {"0": [{"type": "WAIT", "steps": 1}]}}'
-    plan2_json = '{"actions": {"0": [{"type": "MOVE", "target": 1}]}}'
-    procon_client.compute_phase_1 = MagicMock(return_value=(plan1_json, {}, meta))
-    procon_client.compute_phase_2 = MagicMock(return_value=(plan2_json, None, meta))
-    procon_client.latest_payload = {"match_id": 42, "day": 1, "width": 10, "height": 10}
-
-    # Simulate network:
-    # Plan 1: attempt 1 raises network error, attempt 2 returns 200 OK -> logical #1
-    # Plan 2: attempt 1 raises network error, attempt 2 returns 200 OK -> logical #2
-    mock_resp_success = MagicMock(spec=httpx.Response)
-    mock_resp_success.status_code = 200
-    mock_resp_success.json.return_value = {"status": "ok"}
-    mock_resp_success.raise_for_status.return_value = None
-
-    side_effects = [
-        httpx.ConnectError("Packet drop on attempt 1"),
-        mock_resp_success,
-        httpx.ConnectError("Jitter on attempt 1"),
-        mock_resp_success,
-    ]
-
-    with patch("httpx.Client.post", side_effect=side_effects) as mock_post:
-        turn_result = http_client.play_turn_two_phase(day=1)
-
-        # Total HTTP calls = 4 (2 retried calls + 2 successes)
-        assert mock_post.call_count == 4
-        # Logical submissions strictly capped at 2
-        assert turn_result["logical_submissions"] == 2
-        assert turn_result["status"] == "SUCCESS"
-        assert turn_result["plan1_result"]["status"] == "SUCCESS"
-        assert turn_result["plan1_result"]["attempt"] == 2
-        assert turn_result["plan2_result"]["status"] == "SUCCESS"
-        assert turn_result["plan2_result"]["attempt"] == 2
-
-        # A 3rd logical submission attempt in the same day must be strictly BLOCKED
-        blocked_attempt = http_client.submit_day_action(day=1, actions_payload={"actions": {}})
-        assert blocked_attempt["status"] == "BLOCKED"
-        # call_count remains 4, no extra HTTP call dispatched
-        assert mock_post.call_count == 4
-
-
 def test_client_phase_2_rejects_non_improving_overwrite(tmp_path):
     client = ProconClient(cache_dir=str(tmp_path))
-    payload = {
-        "width": 10,
-        "height": 10,
-        "terrain_grid": [0] * 100,
-        "spots": [
-            {"spot_id": 0, "cell_id": 11, "chain_id": 0, "max_stock": 2, "current_stock": 2},
-            {"spot_id": 1, "cell_id": 2, "chain_id": 1, "max_stock": 2, "current_stock": 2},
-            {"spot_id": 2, "cell_id": 3, "chain_id": 2, "max_stock": 2, "current_stock": 2},
-        ],
-        "agents": [
-            {"agent_id": 0, "agent_type": 0, "cell_id": 0, "fuel": 12, "max_fuel": 12},
-            {"agent_id": 1, "agent_type": 0, "cell_id": 1, "fuel": 12, "max_fuel": 12},
-        ],
-        "match_days": 2,
-        "steps_per_day": [20, 20],
-        "response_time_sec": 1.0,
+    game_map = GameMap(
+        width=10,
+        height=10,
+        terrain_grid=[TerrainType.PLAIN] * 100,
+        spots={
+            11: UdonSpot(spot_id=0, cell_id=11, chain_id=0, max_stock=2, current_stock=2),
+            2: UdonSpot(spot_id=1, cell_id=2, chain_id=1, max_stock=2, current_stock=2),
+            3: UdonSpot(spot_id=2, cell_id=3, chain_id=2, max_stock=2, current_stock=2),
+        },
+    )
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=12, max_fuel=12),
+        1: AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=1, fuel=12, max_fuel=12),
     }
-    client.load_from_server_json(payload)
+    client.setup_match(game_map, agents, match_days=2, steps_per_day=[20, 20])
 
     worse_plan = {
         0: [

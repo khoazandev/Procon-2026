@@ -70,11 +70,12 @@ procon-2026/
 ## 4. Sử dụng
 
 ```bash
-# Thi đấu thật
-python http_client.py --server-url http://<server>:8080 --token <TEAM_TOKEN> --match-id <ID> --timeout 2.0
-
-# Tự kiểm tra client (không cần server)
-python http_client.py --dry-run --timeout 0.25
+# Server Việt Nam (luyện tập tự chơi)
+python http_client.py --server vn --url https://hexudon.hairbui76.id.vn --token <JWT> --game-id <ID> --practice
+# Server Việt Nam (trận thật)
+python http_client.py --server vn --url <URL> --token <JWT> --game-id <ID>
+# Server chính thức của Nhật chạy local (xem tools/jp_e2e.py)
+python http_client.py --server jp --url http://127.0.0.1:8080 --token token-p0
 
 # Đấu trường CLI
 python run_arena.py --mode 8team     # 7 đội đồng thời trên map 32x32

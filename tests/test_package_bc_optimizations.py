@@ -1,13 +1,10 @@
 import time
-from unittest.mock import patch, MagicMock
-import httpx
 import pytest
 from core.terrain import TerrainType
 from core.map import GameMap, UdonSpot
 from core.agent import AgentType, AgentState, AgentAction, AgentActionType
 from core.simulator import SimulationEngine
 from core.match_cache import PreFlightValidator
-from http_client import ProconHTTPClient, MatchConnectionConfig
 from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
 from solver.two_phase_orchestrator import TwoPhaseOrchestrator, DailyGoalEvaluator
 from solver.anytime_local_search import AnytimeLocalSearchOptimizer, precompute_distance_matrix
@@ -79,59 +76,5 @@ def test_phase_2_respects_actual_patrol_fuel_and_resyncs_refuel():
     refuel_moves = [a for a in improved[1] if a.action_type == AgentActionType.MOVE]
     assert len(refuel_moves) >= 1
 
-
-def test_http_client_play_live_match_full_lifecycle(tmp_path):
-    """
-    Verifies ProconHTTPClient.play_live_match() executes role declaration
-    and iterates through all match days end-to-end.
-    """
-    config = MatchConnectionConfig(
-        server_url="http://127.0.0.1:8080",
-        token="live_token",
-        match_id=7,
-        timeout_sec=0.3,
-    )
-    http_client = ProconHTTPClient(config=config, cache_dir=str(tmp_path))
-
-    match_payload = {
-        "match_id": 7,
-        "width": 8,
-        "height": 8,
-        "terrain_grid": [0] * 64,
-        "spots": [
-            {"spot_id": 0, "cell_id": 1, "chain_id": 0, "max_stock": 2, "current_stock": 2},
-            {"spot_id": 1, "cell_id": 2, "chain_id": 1, "max_stock": 2, "current_stock": 2},
-        ],
-        "agents": [
-            {"agent_id": 0, "cell_id": 0, "fuel": 12, "max_fuel": 12},
-            {"agent_id": 1, "cell_id": 8, "fuel": 100, "max_fuel": 100},
-        ],
-        "match_days": 2,
-        "steps_per_day": [10, 10],
-        "response_time_sec": 0.25,
-    }
-
-    mock_get_resp = MagicMock(spec=httpx.Response)
-    mock_get_resp.status_code = 200
-    mock_get_resp.json.return_value = match_payload
-    mock_get_resp.raise_for_status.return_value = None
-
-    mock_post_resp = MagicMock(spec=httpx.Response)
-    mock_post_resp.status_code = 200
-    mock_post_resp.json.return_value = {"status": "ok"}
-    mock_post_resp.raise_for_status.return_value = None
-
-    with patch.object(http_client.session, "get", return_value=mock_get_resp) as mock_get, \
-         patch.object(http_client.session, "post", return_value=mock_post_resp) as mock_post:
-        summary = http_client.play_live_match()
-
-    assert summary["match_id"] == 7
-    assert summary["match_days"] == 2
-    assert len(summary["roles_declared"]) == 2
-    assert len(summary["daily_results"]) == 2
-    assert summary["daily_results"][0]["status"] == "SUCCESS"
-    assert summary["daily_results"][1]["status"] == "SUCCESS"
-    assert mock_get.call_count >= 2
-    assert mock_post.call_count >= 3  # 1 role declaration + at least 1 action submission per day
 
 

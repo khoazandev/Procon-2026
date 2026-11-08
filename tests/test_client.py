@@ -5,6 +5,7 @@ from core.terrain import TerrainType
 from core.map import GameMap, UdonSpot
 from core.agent import AgentType, AgentState
 
+
 def test_client_compute_phase_1_fast():
     w, h = 10, 10
     grid = [TerrainType.PLAIN] * (w * h)
@@ -22,9 +23,7 @@ def test_client_compute_phase_1_fast():
     assert len(base_plan) == 2
     assert meta["phase_1_latency_ms"] < 50.0
     parsed = json.loads(plan1_json)
-    assert "actions" in parsed
-    assert "day" in parsed
-    assert parsed["day"] == 1
+    assert isinstance(parsed, list) and len(parsed) == 2
 
 
 def test_client_emergency_fallback_plan():
