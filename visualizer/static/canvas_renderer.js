@@ -92,15 +92,15 @@ class HexRenderer {
   }
 
   xyToCube(x, y) {
-    const q = x - Math.floor((y - (y & 1)) / 2);
+    const q = x - Math.floor((y + (y & 1)) / 2);
     const r = y;
     const s = -q - r;
     return { q, r, s };
   }
 
   getHexCenter(x, y) {
-    const isOdd = (y & 1) === 1;
-    const cx = 40 + (x * SQRT3 * this.radius) + (isOdd ? (SQRT3 * this.radius) / 2 : 0);
+    const isShifted = (y & 1) === 0;  // official layout: even rows shifted right
+    const cx = 40 + (x * SQRT3 * this.radius) + (isShifted ? (SQRT3 * this.radius) / 2 : 0);
     const cy = 40 + (y * 1.5 * this.radius);
     return { cx, cy };
   }

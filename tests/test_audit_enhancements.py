@@ -85,12 +85,12 @@ def test_preflight_validator_space_time_rendezvous():
     # Patrol has only 2 initial fuel (max 12), needs 4 fuel to make 4 moves
     agents = {
         0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=2, max_fuel=12),
-        1: AgentState(agent_id=1, agent_type=AgentType.REFUEL, cell_id=1, fuel=100, max_fuel=100),
+        1: AgentState(agent_id=1, agent_type=AgentType.REFUEL, cell_id=8, fuel=100, max_fuel=100),
     }
 
     # Case A: Co-location Rendezvous at cell 4 at step 2
     # Agent 0: 0 -> 4 -> 5 -> 6 -> 7
-    # Agent 1: 1 -> 4 -> wait
+    # Agent 1: 8 -> 4 -> wait
     plans_rendezvous = {
         0: [
             AgentAction(AgentActionType.MOVE, target_cell_id=4),  # t=0..2, fuel: 2->1
@@ -106,7 +106,7 @@ def test_preflight_validator_space_time_rendezvous():
     valid_a, msg_a = PreFlightValidator.validate_actions(game_map, agents, plans_rendezvous, max_steps=10)
     assert valid_a is True, f"Expected valid rendezvous but got: {msg_a}"
 
-    # Case B: Missed Rendezvous (Agent 1 moves to cell 5 instead of 4 at t=0, so no refuel at cell 4)
+    # Case B: Missed Rendezvous (Agent 1 moves to cell 9 instead of 4 at t=0, so no refuel at cell 4)
     # Agent 0 runs out of fuel when attempting move 3 (cell 5 -> 6)
     plans_missed = {
         0: [
@@ -115,7 +115,7 @@ def test_preflight_validator_space_time_rendezvous():
             AgentAction(AgentActionType.MOVE, target_cell_id=6),  # t=4..6, fuel 0 < 1 -> FAILS
         ],
         1: [
-            AgentAction(AgentActionType.MOVE, target_cell_id=2),  # moves away from agent 0
+            AgentAction(AgentActionType.MOVE, target_cell_id=9),  # moves away from agent 0
             AgentAction(AgentActionType.WAIT, wait_steps=6),
         ],
     }
@@ -136,7 +136,7 @@ def test_daily_goal_evaluator_space_time_rendezvous():
 
     agents = {
         0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=2, max_fuel=12),
-        1: AgentState(agent_id=1, agent_type=AgentType.REFUEL, cell_id=1, fuel=100, max_fuel=100),
+        1: AgentState(agent_id=1, agent_type=AgentType.REFUEL, cell_id=8, fuel=100, max_fuel=100),
     }
     engine = SimulationEngine(game_map, agents, match_days=1, steps_per_day=[10])
 

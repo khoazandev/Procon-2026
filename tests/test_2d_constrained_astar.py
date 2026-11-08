@@ -48,10 +48,10 @@ def test_road_vs_plain_fuel_constrained():
     grid[1] = TerrainType.ROAD
     grid[2] = TerrainType.ROAD
     grid[3] = TerrainType.PLAIN
-    # Enable Route B: 0 -> 8 -> 9 -> 10 -> 3
-    grid[8] = TerrainType.PLAIN
+    # Enable Route B: 0 -> 9 -> 10 -> 11 -> 3 (even-r row 1 under 0..3)
     grid[9] = TerrainType.PLAIN
     grid[10] = TerrainType.PLAIN
+    grid[11] = TerrainType.PLAIN
 
     game_map = GameMap(width=w, height=h, terrain_grid=grid)
 
@@ -61,7 +61,7 @@ def test_road_vs_plain_fuel_constrained():
 
     # With tight fuel (max_fuel=4), Route A (5 fuel) is infeasible; A* selects Plain Route B (8 steps, 4 fuel)
     path_fuel_safe = find_shortest_path_a_star(game_map, start_cell=0, goal_cell=3, max_steps=20, max_fuel=4)
-    assert path_fuel_safe == [0, 8, 9, 10, 3]
+    assert path_fuel_safe == [0, 9, 10, 11, 3]
 
 
 def test_unsolvable_fuel_returns_none():

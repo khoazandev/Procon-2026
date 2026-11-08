@@ -129,21 +129,21 @@ def test_astar_and_distance_matrix_fuel_tie_breaking():
     """
     w, h = 4, 4
     grid = [TerrainType.PLAIN] * (w * h)
-    # From cell 0 (0,0) to cell 5 (1,1):
-    # Common neighbors of (0,0) and (1,1) are cell 1 (1,0) and cell 4 (0,1).
-    # Make cell 1 a CONGESTED ROAD (2 steps, 2 fuel) and keep cell 4 PLAIN (2 steps, 1 fuel).
+    # From cell 0 (0,0) to cell 6 (2,1) in even-r:
+    # Common neighbors of (0,0) and (2,1) are cell 1 (1,0) and cell 5 (1,1).
+    # Make cell 1 a CONGESTED ROAD (2 steps, 2 fuel) and keep cell 5 PLAIN (2 steps, 1 fuel).
     grid[1] = TerrainType.ROAD
     road_states = {1: RoadState.CONGESTED}
     game_map = GameMap(width=w, height=h, terrain_grid=grid, road_states=road_states)
 
-    astar_path = find_shortest_path_a_star(game_map, 0, 5)
-    assert astar_path == [0, 4, 5], f"Expected A* to prefer PLAIN cell 4 over CONGESTED ROAD cell 1, got {astar_path}"
+    astar_path = find_shortest_path_a_star(game_map, 0, 6)
+    assert astar_path == [0, 5, 6], f"Expected A* to prefer PLAIN cell 5 over CONGESTED ROAD cell 1, got {astar_path}"
 
-    dist_matrix = precompute_distance_matrix(game_map, [0, 5])
-    entry = dist_matrix[(0, 5)]
-    assert entry.path == [0, 4, 5]
+    dist_matrix = precompute_distance_matrix(game_map, [0, 6])
+    entry = dist_matrix[(0, 6)]
+    assert entry.path == [0, 5, 6]
     assert entry.steps == 4
-    assert entry.fuel == 2  # 1 fuel from cell 0 + 1 fuel from cell 4 = 2 fuel (instead of 3)
+    assert entry.fuel == 2  # 1 fuel from cell 0 + 1 fuel from cell 5 = 2 fuel (instead of 3)
 
 
 def test_cross_day_positioner_tracks_refueled_patrol_state():
