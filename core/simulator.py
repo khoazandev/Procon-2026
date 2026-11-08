@@ -4,6 +4,139 @@ from core.agent import AgentState, AgentType, AgentAction, AgentActionType
 from core.coordinates import cell_id_to_xy, get_neighbors, xy_to_cell_id
 from core.terrain import TerrainType
 
+
+@dataclass
+class DayResult:
+    valid: bool
+    error: str
+    cells: dict
+    fuels: dict
+    collected: dict
+    chains: set
+    udons: int
+    stays: dict
+    trace: list
+
+
+def simulate_day(game_map, agents, plan, day_steps, *, stock=None, strict=True, record_trace=False) -> DayResult:
+    """
+    The one simulator of a team's day, following the official step semantics (Q&A Q6):
+    step 0 = action phase; steps 1..N-1 = reflect then action; step N = reflect.
+    Reflect = fuel consumption (on arrival) -> move -> udon (lower id first) -> refuel -> traffic.
+    strict=True mirrors the server: the first invalid action invalidates the plan.
+    strict=False (search/scoring): invalid moves become 1-step waits, overflow is truncated,
+    a short plan idles. Inputs are never mutated.
+    """
+    order = sorted(agents)
+    cell = {a: agents[a].cell_id for a in order}
+    fuel = {a: agents[a].fuel for a in order}
+    patrol = {a: agents[a].agent_type == AgentType.PATROL for a in order}
+    collected = {a: set(agents[a].daily_collected_spots) for a in order}
+    left = dict(stock) if stock is not None else {c: s.current_stock for c, s in game_map.spots.items()}
+    acts = {a: plan.get(a, []) for a in order}
+    idx = {a: 0 for a in order}
+    free_at = {a: 0 for a in order}
+    pending = {a: None for a in order}  # (target, arrive_step, fuel_cost)
+    chains, stays, trace = set(), {}, []
+    udons = 0
+
+    def done(valid, error=""):
+        return DayResult(valid, error, cell, fuel, collected, chains, udons, stays, trace)
+
+    for t in range(day_steps + 1):
+        if t > 0:
+            for a in order:
+                p = pending[a]
+                if p is not None and p[1] == t:
+                    pending[a] = None
+                    if patrol[a]:
+                        if fuel[a] < p[2]:
+                            if strict:
+                                return done(False, f"agent {a}: fuel {fuel[a]} < {p[2]} at step {t}")
+                            continue
+                        fuel[a] -= p[2]
+                    cell[a] = p[0]
+            for a in order:
+                spot = game_map.spots.get(cell[a]) if patrol[a] else None
+                if spot is not None and spot.spot_id not in collected[a] and left.get(cell[a], 0) > 0:
+                    left[cell[a]] -= 1
+                    collected[a].add(spot.spot_id)
+                    chains.add(spot.chain_id)
+                    udons += 1
+            tanker_cells = {cell[a] for a in order if not patrol[a]}
+            for a in order:
+                if patrol[a] and cell[a] in tanker_cells:
+                    fuel[a] = agents[a].max_fuel
+            for a in order:
+                stays[cell[a]] = stays.get(cell[a], 0) + 1
+            if record_trace:
+                trace.append({a: (cell[a], fuel[a]) for a in order})
+        if t == day_steps:
+            break
+        for a in order:
+            if free_at[a] != t:
+                continue
+            if idx[a] >= len(acts[a]):
+                if strict:
+                    return done(False, f"agent {a}: plan ends at step {t} < {day_steps}")
+                free_at[a] = t + 1
+                continue
+            act = acts[a][idx[a]]
+            idx[a] += 1
+            if act.action_type == AgentActionType.WAIT:
+                n = act.wait_steps
+                if n <= 0 or t + n > day_steps:
+                    if strict:
+                        return done(False, f"agent {a}: wait {n} at step {t} does not fit day {day_steps}")
+                    n = max(1, min(n, day_steps - t))
+                free_at[a] = t + n
+                continue
+            target = act.target_cell_id
+            legal = (
+                target is not None
+                and target in game_map.get_neighbors(cell[a])
+                and game_map.terrain_grid[target] != TerrainType.POND
+            )
+            if not legal:
+                if strict:
+                    return done(False, f"agent {a}: illegal move {cell[a]}->{target} at step {t}")
+                free_at[a] = t + 1
+                continue
+            cost = game_map.get_movement_cost(cell[a])
+            if t + cost.steps > day_steps:
+                if strict:
+                    return done(False, f"agent {a}: move at step {t} needs {cost.steps} steps")
+                free_at[a] = day_steps
+                continue
+            pending[a] = (target, t + cost.steps, cost.fuel)
+            free_at[a] = t + cost.steps
+    if strict:
+        for a in order:
+            if idx[a] < len(acts[a]):
+                return done(False, f"agent {a}: {len(acts[a]) - idx[a]} actions after the day ends")
+    return done(True)
+
+
+def pad_plan(game_map, agents, plan, day_steps):
+    """Exactly `day_steps` per agent: cut at the first overflowing action, add one trailing WAIT."""
+    out = {}
+    for a, st in agents.items():
+        used, cur, kept = 0, st.cell_id, []
+        for act in plan.get(a, []):
+            is_wait = act.action_type == AgentActionType.WAIT
+            n = act.wait_steps if is_wait else game_map.get_movement_cost(cur).steps
+            if n <= 0 or used + n > day_steps:
+                break
+            kept.append(act)
+            used += n
+            if not is_wait:
+                cur = act.target_cell_id
+        if used < day_steps:
+            kept.append(AgentAction(AgentActionType.WAIT, wait_steps=day_steps - used))
+        out[a] = kept
+    return out
+
+
 @dataclass
 class MatchScore:
     unique_chains_total: int
