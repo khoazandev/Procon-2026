@@ -17,17 +17,10 @@ from core.coordinates import cell_id_to_xy, hex_distance
 def determine_optimal_refuel_count(width: int, height: int, num_agents: int) -> int:
     """
     Determines how many refuel cars to field:
-    - 3 or 4 agents: exactly 1 refuel car.
-    - 5 or 6 agents: 1 refuel car on small/medium maps, 2 on large maps (> 400 cells).
-    - 7 or 8 agents: exactly 2 refuel cars.
+    - 3 to 6 agents: 1 refuel car (3P+1R on 16x16, 4P+1R on 24x24).
+    - 7 or 8 agents: 2 refuel cars (5P+2R on 32x32).
     """
-    if num_agents <= 4:
-        return 1
-    elif num_agents in (5, 6):
-        total_cells = width * height
-        return 2 if total_cells > 400 else 1
-    else:
-        return 2
+    return 1 if num_agents <= 6 else 2
 
 
 def _bfs_topological_distances(game_map: GameMap, start_cell: int) -> Dict[int, int]:

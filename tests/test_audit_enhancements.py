@@ -14,12 +14,14 @@ from solver.fleet_role_allocator import determine_optimal_refuel_count, allocate
 
 
 def test_fleet_role_allocator_sizes():
-    # 4 agents -> 1 refuel
+    # 4 agents (16x16) -> 1 refuel (3P + 1R)
     assert determine_optimal_refuel_count(width=16, height=16, num_agents=4) == 1
-    # 6 agents on small map (16x16 = 256 cells) -> 1 refuel
-    assert determine_optimal_refuel_count(width=16, height=16, num_agents=6) == 1
-    # 6 agents on large map (32x32 = 1024 cells) -> 2 refuels
-    assert determine_optimal_refuel_count(width=32, height=32, num_agents=6) == 2
+    # 5 agents (24x24 semi-final) -> 1 refuel (4P + 1R)
+    assert determine_optimal_refuel_count(width=24, height=24, num_agents=5) == 1
+    # 6 agents -> 1 refuel (5P + 1R)
+    assert determine_optimal_refuel_count(width=32, height=32, num_agents=6) == 1
+    # 7 agents (32x32 final) -> 2 refuels (5P + 2R)
+    assert determine_optimal_refuel_count(width=32, height=32, num_agents=7) == 2
     # 8 agents -> 2 refuels
     assert determine_optimal_refuel_count(width=16, height=16, num_agents=8) == 2
 
