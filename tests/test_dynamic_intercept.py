@@ -152,3 +152,50 @@ def test_multi_patrol_chained_intercept():
 
     assert 0 in refuel_plans
     assert len(refuel_plans[0]) > 0
+
+
+def test_stationary_stranded_patrol_rescued_on_large_fuel_map():
+    """
+    2 Patrols on max_fuel=80 map:
+    - Patrol 1 has fuel=2/80 at cell 3, waiting 1 step (plan ends at step 1 < max_steps=20).
+    - Patrol 2 has fuel=75/80 at cell 8, moving 8 -> 9 -> 10.
+    Refuel car at cell 0 must rescue the stationary Patrol 1 (at step 6) and then intercept Patrol 2,
+    instead of skipping Patrol 1 because wp.step=1 < 6!
+    """
+    w, h = 8, 8
+    game_map = GameMap(width=w, height=h, terrain_grid=[TerrainType.PLAIN] * (w * h))
+    patrol1 = AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=3, fuel=2, max_fuel=80)
+    patrol2 = AgentState(agent_id=2, agent_type=AgentType.PATROL, cell_id=8, fuel=75, max_fuel=80)
+    refuel = AgentState(agent_id=0, agent_type=AgentType.REFUEL, cell_id=0, fuel=80, max_fuel=80)
+    patrol_plans = {
+        1: [AgentAction(AgentActionType.WAIT, wait_steps=1)],
+        2: [AgentAction(AgentActionType.MOVE, target_cell_id=9), AgentAction(AgentActionType.MOVE, target_cell_id=10)],
+    }
+
+    refuel_plans = plan_dynamic_intercepts(game_map, [refuel], [patrol1, patrol2], patrol_plans, max_steps=20)
+    sim = SimulationEngine(game_map, {0: refuel, 1: patrol1, 2: patrol2}, match_days=1, steps_per_day=[20])
+    sim.simulate_day_discrete({0: refuel_plans[0], **patrol_plans}, max_day_steps=20)
+    assert sim.agents[1].fuel == 80
+
+
+def test_intercept_prefers_low_fuel_waypoint_over_early_high_fuel_waypoint():
+    """
+    On a map with max_fuel=80, Patrol 1 starts with 80 fuel and moves 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6,
+    while Patrol 2 is at cell 63 (unreachable after step 12).
+    find_optimal_waypoint_intercept must pick a later waypoint where Patrol 1 has spent fuel,
+    not step 2 where Patrol 1 still has 79/80 fuel.
+    """
+    from solver.dynamic_intercept_planner import find_optimal_waypoint_intercept
+    w, h = 8, 8
+    game_map = GameMap(width=w, height=h, terrain_grid=[TerrainType.PLAIN] * (w * h))
+    patrol = AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=0, fuel=80, max_fuel=80)
+    patrol_plans = {
+        1: [AgentAction(AgentActionType.MOVE, target_cell_id=c) for c in [1, 2, 3, 4, 5, 6]]
+    }
+    trajs = extract_patrol_trajectories(game_map, {1: patrol}, patrol_plans, max_steps=24)
+    res = find_optimal_waypoint_intercept(game_map, r_cell=8, r_step=0, waypoints=trajs[1], max_steps=24, max_fuel=80)
+    assert res is not None
+    wp, _, _ = res
+    assert wp.step >= 8 and wp.rem_fuel <= 76
+
+

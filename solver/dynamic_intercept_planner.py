@@ -71,24 +71,33 @@ def find_optimal_waypoint_intercept(
     r_step: int,
     waypoints: List[PatrolWaypoint],
     max_steps: int,
+    max_fuel: int = 12,
 ) -> Optional[Tuple[PatrolWaypoint, List[int], int]]:
     """
     Finds the best waypoint along a patrol's trajectory that the refuel car can intercept.
     Returns (intercept_waypoint, path_to_waypoint, arrival_step) or None.
+    For the terminal waypoint, the patrol stays at that cell through max_steps,
+    so arrival_step > wp.step is valid up to max_steps and meets at max(wp.step, arrival_step).
     """
     best_candidate = None
     best_score = -float("inf")
     w = game_map.width
     rx, ry = cell_id_to_xy(r_cell, w)
+    n_wps = len(waypoints)
 
-    for wp in waypoints:
-        if wp.step < r_step:
+    for idx, wp in enumerate(waypoints):
+        is_terminal = idx == n_wps - 1
+        if not is_terminal and wp.rem_fuel > int(max_fuel * 0.75):
+            continue
+        deadline_step = max(wp.step, max_steps) if is_terminal else wp.step
+        if deadline_step < r_step:
             continue
 
-        time_available = wp.step - r_step
+        time_available = deadline_step - r_step
         if time_available <= 0:
             if r_cell == wp.cell_id:
-                return (wp, [r_cell], r_step)
+                meet_wp = PatrolWaypoint(wp.cell_id, max(wp.step, r_step), wp.rem_fuel)
+                return (meet_wp, [r_cell], r_step)
             continue
 
         wx, wy = cell_id_to_xy(wp.cell_id, w)
@@ -107,13 +116,15 @@ def find_optimal_waypoint_intercept(
             curr = nxt
 
         arrival_step = r_step + used_steps
-        if arrival_step <= wp.step and arrival_step <= max_steps:
-            fuel_deficit = max(0, 12 - wp.rem_fuel)
-            slack = wp.step - arrival_step
+        if arrival_step <= deadline_step and arrival_step <= max_steps:
+            meet_step = max(wp.step, arrival_step) if is_terminal else wp.step
+            fuel_deficit = max(0, max_fuel - wp.rem_fuel)
+            slack = max(0, wp.step - arrival_step)
             score = (fuel_deficit * 100.0) - (used_steps * 2.0) - (slack * 1.0)
             if score > best_score:
                 best_score = score
-                best_candidate = (wp, path, arrival_step)
+                meet_wp = PatrolWaypoint(wp.cell_id, meet_step, wp.rem_fuel)
+                best_candidate = (meet_wp, path, arrival_step)
 
     return best_candidate
 
@@ -180,6 +191,7 @@ def plan_dynamic_intercepts(
                     r_step=curr_r_step,
                     waypoints=wps,
                     max_steps=max_steps,
+                    max_fuel=patrol_dict[pid].max_fuel,
                 )
 
                 if intercept is not None:
