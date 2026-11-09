@@ -205,3 +205,21 @@ def test_watchdog_cooperative_cutoff_real_latency():
         base_score = evaluate_team_score(base_plans, patrols, game_map, set(), 20)
         assert is_strictly_better_score(cand_score, base_score)
 
+
+def test_sa_conserves_fuel_on_non_final_day_against_duplicate_chains():
+    import time
+    w, h = 16, 16
+    game_map = GameMap(width=w, height=h, terrain_grid=[TerrainType.PLAIN] * (w * h), spots={
+        2: UdonSpot(spot_id=0, cell_id=2, chain_id=1, max_stock=2, current_stock=2),
+        15: UdonSpot(spot_id=1, cell_id=15, chain_id=1, max_stock=2, current_stock=2),  # same chain 1, far away
+    })
+    patrol = AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=20, max_fuel=40)
+    base_plan = {0: [AgentAction(AgentActionType.MOVE, target_cell_id=1), AgentAction(AgentActionType.MOVE, target_cell_id=2)]}
+    dm = precompute_distance_matrix(game_map, [0, 2, 15])
+    # On Day 1 of 5, patrol has 20/40 fuel; visiting cell 2 takes 2 fuel (leaving 18 >= reserve 10).
+    # Visiting cell 15 (duplicate chain 1) would burn 13 more fuel (leaving 5 < reserve 10) for 0 new chains.
+    opt_d1 = AnytimeLocalSearchOptimizer(game_map, {1}, dm, current_day=1, match_days=5)
+    res_d1 = opt_d1.optimize([patrol], base_plan, max_steps=40, deadline=time.perf_counter() + 0.05)
+    assert res_d1 is None  # refuses to burn reserve fuel for duplicate chain on Day 1
+
+

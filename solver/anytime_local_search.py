@@ -322,12 +322,16 @@ class AnytimeLocalSearchOptimizer:
         dist_matrix: Dict[Tuple[int, int], PathEntry],
         t0_scale: Optional[float] = None,
         seed: int = 42,
+        current_day: int = 1,
+        match_days: int = 1,
     ):
         self.game_map = game_map
         self.all_collected_chains = set(all_collected_chains)
         self.dist_matrix = dist_matrix
         self.t0_scale = DEFAULT_T0_SCALE if t0_scale is None else t0_scale
         self.seed = seed
+        self.current_day = current_day
+        self.match_days = match_days
         self.last_iterations = 0
         self.last_frozen_ids: Set[int] = set()
 
@@ -392,9 +396,22 @@ class AnytimeLocalSearchOptimizer:
         if not cur:
             return None
 
+        conserve = self.current_day < self.match_days
+        reserves = {
+            p.agent_id: (min(p.fuel // 2, int(p.max_fuel * 0.35)) if (conserve and p.max_fuel >= 20) else 0)
+            for p in patrols
+        }
+
         def score(ts):
-            return fast_team_score(ts, fuels, pre, dm, spot_chain, left, base_chains, base_udons,
-                                   self.all_collected_chains, max_steps)
+            raw = fast_team_score(ts, fuels, pre, dm, spot_chain, left, base_chains, base_udons,
+                                  self.all_collected_chains, max_steps)
+            if raw is None:
+                return None
+            healthy = sum(
+                1 for pid, t in ts.items()
+                if fuels[pid] - evaluate_tour_cost(t, dm)[1] >= reserves.get(pid, 0)
+            )
+            return (raw[0], raw[1], healthy, raw[2], raw[3])
 
         cur_score = score(cur)
         if cur_score is None:
@@ -403,12 +420,13 @@ class AnytimeLocalSearchOptimizer:
 
         # Exact lexicographic energy: each lower tier < one unit of the tier above.
         C = len({s.chain_id for s in gm.spots.values()}) + 1
+        H = len(cur) + 1
         U = sum(stock0.values()) + 1
         S = len(cur) * max_steps + 1
 
         def energy(sc):
-            a, d, u, neg_steps = sc
-            return ((a * C + d) * U + u) * S + neg_steps
+            a, d, h, u, neg_steps = sc
+            return (((a * C + d) * H + h) * U + u) * S + neg_steps
 
         cur_E = energy(cur_score)
         best, best_score = cur, cur_score
@@ -420,6 +438,7 @@ class AnytimeLocalSearchOptimizer:
         t_start = time.perf_counter()
         span = max(1e-6, deadline - t_start)
         it = 0
+        stag = 0
         while True:
             now = time.perf_counter()
             if now >= deadline or (stop_event is not None and stop_event.is_set()):
@@ -439,9 +458,22 @@ class AnytimeLocalSearchOptimizer:
                 cur, cur_score, cur_E = cand, sc, cur_E + d_e
                 if sc > best_score:
                     best, best_score = cand, sc
+                    stag = 0
+                else:
+                    stag += 1
+            else:
+                stag += 1
+            if stag >= 3500:
+                cur = {pid: list(t) for pid, t in best.items()}
+                cur_score = best_score
+                cur_E = energy(best_score)
+                stag = 0
         self.last_iterations = it
 
-        if not is_rank_improvement(best_score, start_score):
+        if best_score[:4] <= start_score[:4]:
+            return None
+        if not is_rank_improvement((best_score[0], best_score[1], best_score[3]),
+                                   (start_score[0], start_score[1], start_score[3])):
             return None
         cand_plans = {pid: reconstruct_plan_from_tour(pid, t, dm, gm, max_steps) for pid, t in best.items()}
         merged = {pid: list(base_plans.get(pid, [])) for pid in frozen}
