@@ -57,6 +57,7 @@ def plan_multi_flying_rendezvous(
     current_day: int = 1,
     match_days: int = 1,
     max_stops_per_patrol: Optional[int] = None,
+    chain_radius: Optional[int] = None,
 ) -> dict[int, list[AgentAction]]:
     """
     Weapon 1 Multi-Fleet Extension with Multi-Stop Chained VRP & Space-Time Intercept:
@@ -97,12 +98,13 @@ def plan_multi_flying_rendezvous(
         start_step: int,
         visited_spots_this_day: Set[int],
         stops_count: int,
-        chain_radius: int = 2,
+        chain_radius: Optional[int] = None,
     ) -> Tuple[List[AgentAction], int, int, int, int]:
         actions: List[AgentAction] = []
         curr_cell = start_cell
         curr_fuel = start_fuel
         curr_step = start_step
+        reserve_fuel = int(p.max_fuel * 0.35) if (lookahead_on and p.max_fuel >= 20) else 0
 
         while curr_step < max_steps and curr_fuel > 0:
             if max_stops_per_patrol is not None and stops_count >= max_stops_per_patrol:
@@ -121,7 +123,7 @@ def plan_multi_flying_rendezvous(
 
                 sx, sy = cell_id_to_xy(s.cell_id, w)
                 d = hex_distance(cx, cy, sx, sy)
-                if stops_count >= 1 and d > chain_radius:
+                if stops_count >= 1 and chain_radius is not None and d > chain_radius:
                     continue
                 if curr_step + d > max_steps or d > curr_fuel:
                     continue
@@ -136,6 +138,8 @@ def plan_multi_flying_rendezvous(
                     else 0
                 )
                 is_team = 1 if s.chain_id not in team_daily_chains else 0
+                if not is_all_time and not is_team and curr_fuel - d < reserve_fuel:
+                    continue
                 is_unclaimed = 1 if s.spot_id not in team_claimed_spots else 0
                 is_p_daily = 1 if s.chain_id not in p.daily_collected_chains else 0
 
@@ -165,7 +169,7 @@ def plan_multi_flying_rendezvous(
             best_fuel = 0
 
             # Evaluate top candidate spots via A*
-            top_k = 2 if stops_count == 0 else 1
+            top_k = 3 if stops_count == 0 else 2
             for _, d, s in candidates[:top_k]:
                 pair_key = (curr_cell, s.cell_id, curr_fuel)
                 if pair_key not in path_cache:
@@ -182,6 +186,11 @@ def plan_multi_flying_rendezvous(
 
                 p_steps = sum(game_map.get_movement_cost(c).steps for c in path[:-1])
                 p_fuel = sum(game_map.get_movement_cost(c).fuel for c in path[:-1])
+                is_new_chain = s.chain_id not in team_daily_chains or (
+                    all_collected_chains is not None and s.chain_id not in all_collected_chains
+                )
+                if not is_new_chain and curr_fuel - p_fuel < reserve_fuel:
+                    continue
 
                 if curr_step + p_steps <= max_steps and p_fuel <= curr_fuel:
                     best_spot = s
@@ -212,7 +221,7 @@ def plan_multi_flying_rendezvous(
     for p in patrols:
         visited_spots_this_day: Set[int] = set(p.daily_collected_spots)
         actions, end_cell, end_fuel, end_step, stops_count = hunt_spots_from(
-            p, p.cell_id, p.fuel, 0, visited_spots_this_day, 0, chain_radius=2
+            p, p.cell_id, p.fuel, 0, visited_spots_this_day, 0, chain_radius=chain_radius
         )
         if not actions:
             actions.append(AgentAction(action_type=AgentActionType.WAIT, wait_steps=1))
@@ -234,10 +243,11 @@ def plan_multi_flying_rendezvous(
     )
     all_agent_plans.update(refuel_plans)
 
-    # 3. Post-Intercept Continuation: Only if a low-fuel patrol (end_fuel <= 2) was intercepted mid-day
+    # 3. Post-Intercept Continuation: If a low-fuel patrol was intercepted at/after end_step
     low_fuel_patrols = [
         p for p in patrols
-        if patrol_end_state[p.agent_id][1] <= 2 and patrol_end_state[p.agent_id][2] + 2 <= max_steps
+        if patrol_end_state[p.agent_id][1] <= max(2, int(p.max_fuel * 0.65))
+        and patrol_end_state[p.agent_id][2] + 2 <= max_steps
     ]
     if low_fuel_patrols:
         refuel_trajs: Dict[int, List[Tuple[int, int]]] = {}
@@ -253,31 +263,35 @@ def plan_multi_flying_rendezvous(
                     r_step += game_map.get_movement_cost(r_cell).steps
                     r_cell = act.target_cell_id
                     r_pts.append((r_cell, r_step))
+            if r_step < max_steps:
+                r_pts.append((r_cell, max_steps))
             refuel_trajs[r.agent_id] = r_pts
 
         for p in low_fuel_patrols:
             end_cell, end_fuel, end_step, visited_spots_this_day, stops_count = patrol_end_state[p.agent_id]
             if max_stops_per_patrol is not None and stops_count >= max_stops_per_patrol:
                 continue
-            refueled_at_end = False
+            meet_step: Optional[int] = None
             for r_pts in refuel_trajs.values():
                 for idx, (rc, rs) in enumerate(r_pts):
-                    if rc == end_cell and rs == end_step:
-                        refueled_at_end = True
-                        break
+                    if rc == end_cell and rs >= end_step:
+                        if meet_step is None or rs < meet_step:
+                            meet_step = rs
                     if idx + 1 < len(r_pts):
                         nxt_c, nxt_s = r_pts[idx + 1]
                         if rc == end_cell and nxt_c == end_cell and rs <= end_step <= nxt_s:
-                            refueled_at_end = True
+                            meet_step = end_step
                             break
-                if refueled_at_end:
-                    break
 
-            if refueled_at_end:
+            if meet_step is not None and meet_step + 2 <= max_steps:
                 extra_actions, _, _, _, _ = hunt_spots_from(
-                    p, end_cell, p.max_fuel, end_step, visited_spots_this_day, stops_count, chain_radius=6
+                    p, end_cell, p.max_fuel, meet_step, visited_spots_this_day, stops_count, chain_radius=chain_radius
                 )
                 if extra_actions:
+                    if meet_step > end_step:
+                        all_agent_plans[p.agent_id].append(
+                            AgentAction(action_type=AgentActionType.WAIT, wait_steps=meet_step - end_step)
+                        )
                     all_agent_plans[p.agent_id].extend(extra_actions)
 
     return all_agent_plans

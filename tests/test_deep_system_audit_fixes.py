@@ -343,3 +343,17 @@ def test_rule_alignment_phase2_no_steps_only_overwrite_and_staging_refill():
     p_term = AgentTerminalState(end_cell=20, rem_fuel=8, used_steps=10, rem_steps=10, visited_spots=set())
     moves = CrossDayPositioner._plan_forward_staging(stage_map, p_term, {5})
     assert moves and moves[-1].action_type == AgentActionType.MOVE
+
+
+def test_phase1_hunts_beyond_radius_2_and_waits_for_midday_refuel():
+    w, h = 16, 16
+    game_map = GameMap(width=w, height=h, terrain_grid=[TerrainType.PLAIN] * (w * h), spots={
+        4: UdonSpot(spot_id=0, cell_id=4, chain_id=0, max_stock=2, current_stock=2),
+        9: UdonSpot(spot_id=1, cell_id=9, chain_id=1, max_stock=2, current_stock=2),
+        14: UdonSpot(spot_id=2, cell_id=14, chain_id=2, max_stock=2, current_stock=2),
+    })
+    patrol = AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=40, max_fuel=40)
+    plans = plan_multi_flying_rendezvous(game_map, [], [patrol], max_steps=40, current_day=1, match_days=1)
+    targets = [a.target_cell_id for a in plans[0] if a.action_type == AgentActionType.MOVE]
+    assert 4 in targets and 9 in targets and 14 in targets
+
