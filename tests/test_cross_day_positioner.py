@@ -242,5 +242,17 @@ def test_cross_day_multi_day_full_cycle():
     assert len(ext_day2[1]) > 0  # Scavenger generated moves for Patrol
 
 
+def test_forward_staging_preserves_fuel_reserve_on_large_tank():
+    terrain = [TerrainType.PLAIN] * 256
+    spots = {255: UdonSpot(spot_id=1, cell_id=255, chain_id=99, max_stock=3, current_stock=3)}
+    game_map = GameMap(width=16, height=16, terrain_grid=terrain, spots=spots)
+    # Patrol has 20/40 fuel and 30 rem_steps at cell 0; reserve should be 16 (40% of 40)
+    p_term = AgentTerminalState(end_cell=0, rem_fuel=20, used_steps=10, rem_steps=30, visited_spots=set())
+    moves = CrossDayPositioner._plan_forward_staging(game_map, p_term, {99}, max_fuel=40)
+    # Each plain move costs 1 fuel -> at most 4 moves so rem_fuel >= 16
+    assert 1 <= len(moves) <= 4
+
+
+
 
 

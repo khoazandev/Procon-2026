@@ -249,12 +249,14 @@ class CrossDayPositioner:
         game_map: GameMap,
         p_term: AgentTerminalState,
         next_day_chains: Set[int],
+        max_fuel: int = 12,
     ) -> List[AgentAction]:
         """
         Moves Patrol car with remaining steps/fuel toward the closest unvisited spot
-        belonging to next_day_chains, keeping a safety reserve of >= 2 fuel.
+        belonging to next_day_chains, keeping a safety reserve of >= 40% max_fuel (or >= 2 on small tanks).
         """
-        if p_term.rem_steps < 2 or p_term.rem_fuel <= 2:
+        reserve_fuel = max(2, int(max_fuel * 0.40)) if max_fuel >= 20 else 2
+        if p_term.rem_steps < 2 or p_term.rem_fuel <= reserve_fuel:
             return []
 
         w = game_map.width
@@ -308,7 +310,7 @@ class CrossDayPositioner:
 
         for next_c in best_path[1:]:
             cost = game_map.get_movement_cost(curr_cell)
-            if rem_steps < cost.steps or (rem_fuel - cost.fuel) < 2:
+            if rem_steps < cost.steps or (rem_fuel - cost.fuel) < reserve_fuel:
                 break
             rem_steps -= cost.steps
             rem_fuel -= cost.fuel
@@ -527,9 +529,13 @@ class CrossDayPositioner:
                 game_map, agent, acts, max_steps
             )
 
+        def _low_limit(aid: int) -> int:
+            mf = agents[aid].max_fuel
+            return max(low_fuel_threshold, int(mf * 0.45)) if mf >= 20 else low_fuel_threshold
+
         has_refuels = any(a.agent_type == AgentType.REFUEL for a in agents.values())
         has_low_fuel_patrol = any(
-            terminal_states[aid].rem_fuel <= low_fuel_threshold
+            terminal_states[aid].rem_fuel <= _low_limit(aid)
             for aid, a in agents.items()
             if a.agent_type == AgentType.PATROL
         )
@@ -583,27 +589,33 @@ class CrossDayPositioner:
                 r_term = refuel_terms[rid]
                 low_fuel_pids = [
                     pid for pid in assigned_pids
-                    if patrol_terms[pid].rem_fuel < low_fuel_threshold
+                    if patrol_terms[pid].rem_fuel < _low_limit(pid)
                 ]
+                if not low_fuel_pids:
+                    low_fuel_pids = [
+                        pid for pid in patrol_terms
+                        if pid not in staged_patrols and patrol_terms[pid].rem_fuel < _low_limit(pid)
+                    ]
                 if low_fuel_pids:
                     # Pick most urgent low-fuel patrol
                     low_fuel_pids.sort(key=lambda pid: patrol_terms[pid].rem_fuel)
-                    urgent_pid = low_fuel_pids[0]
-                    p_ext, r_ext = CrossDayPositioner._plan_refuel_rendezvous(
-                        game_map, patrol_terms[urgent_pid], r_term, max_steps
-                    )
-                    if p_ext or r_ext:
-                        extensions[urgent_pid] = p_ext
-                        extensions[rid] = r_ext
-                        busy_refuels.add(rid)
-                        staged_patrols.add(urgent_pid)
+                    for urgent_pid in low_fuel_pids:
+                        p_ext, r_ext = CrossDayPositioner._plan_refuel_rendezvous(
+                            game_map, patrol_terms[urgent_pid], r_term, max_steps
+                        )
+                        if p_ext or r_ext:
+                            extensions[urgent_pid] = p_ext
+                            extensions[rid] = r_ext
+                            busy_refuels.add(rid)
+                            staged_patrols.add(urgent_pid)
+                            break
 
             # 3. Priority 2: Forward Staging toward Day D+1 target chains for healthy patrols
             final_patrol_cells: Dict[int, int] = {}
             for pid, p_term in patrol_terms.items():
-                if pid not in staged_patrols and p_term.rem_fuel >= low_fuel_threshold:
+                if pid not in staged_patrols and p_term.rem_fuel >= _low_limit(pid):
                     p_ext = CrossDayPositioner._plan_forward_staging(
-                        game_map, p_term, next_day_chains
+                        game_map, p_term, next_day_chains, max_fuel=agents[pid].max_fuel
                     )
                     extensions[pid] = p_ext
                     staged_patrols.add(pid)
