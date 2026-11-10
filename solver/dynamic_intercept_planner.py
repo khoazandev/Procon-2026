@@ -171,9 +171,10 @@ def plan_dynamic_intercepts(
             if not candidate_p_ids:
                 break
 
-            # Sort candidate patrols by lowest terminal fuel (highest urgency)
+            # Sort candidate patrols: already-stranded patrols first, then lowest terminal fuel
             candidate_p_ids.sort(
                 key=lambda pid: (
+                    0 if patrol_dict[pid].fuel <= max(4, int(patrol_dict[pid].max_fuel * 0.25)) else 1,
                     trajectories[pid][-1].rem_fuel if trajectories.get(pid) else patrol_dict[pid].fuel,
                     patrol_dict[pid].fuel,
                 )

@@ -104,9 +104,16 @@ def plan_multi_flying_rendezvous(
         curr_cell = start_cell
         curr_fuel = start_fuel
         curr_step = start_step
-        reserve_fuel = int(p.max_fuel * 0.35) if (lookahead_on and p.max_fuel >= 20) else 0
+        reserve_fuel = (
+            int(p.max_fuel * 0.35)
+            if (1 <= current_day < match_days and p.max_fuel >= 20 and start_fuel >= int(p.max_fuel * 0.50))
+            else 0
+        )
 
         while curr_step < max_steps and curr_fuel > 0:
+            origin_cost = game_map.get_movement_cost(curr_cell)
+            if curr_step + origin_cost.steps > max_steps or curr_fuel < origin_cost.fuel:
+                break
             if max_stops_per_patrol is not None and stops_count >= max_stops_per_patrol:
                 break
             cx, cy = cell_id_to_xy(curr_cell, w)
@@ -169,7 +176,7 @@ def plan_multi_flying_rendezvous(
             best_fuel = 0
 
             # Evaluate top candidate spots via A*
-            top_k = 3 if stops_count == 0 else 2
+            top_k = 4 if stops_count == 0 else 2
             for _, d, s in candidates[:top_k]:
                 pair_key = (curr_cell, s.cell_id, curr_fuel)
                 if pair_key not in path_cache:
@@ -218,10 +225,15 @@ def plan_multi_flying_rendezvous(
         return actions, curr_cell, curr_fuel, curr_step, stops_count
 
     # 1. Multi-Stop Chained Hunting for Patrols
+    init_radius = (
+        chain_radius
+        if chain_radius is not None
+        else ((4 if w >= 32 else 2) if (len(patrols) > 1 and current_day < match_days) else None)
+    )
     for p in patrols:
         visited_spots_this_day: Set[int] = set(p.daily_collected_spots)
         actions, end_cell, end_fuel, end_step, stops_count = hunt_spots_from(
-            p, p.cell_id, p.fuel, 0, visited_spots_this_day, 0, chain_radius=chain_radius
+            p, p.cell_id, p.fuel, 0, visited_spots_this_day, 0, chain_radius=init_radius
         )
         if not actions:
             actions.append(AgentAction(action_type=AgentActionType.WAIT, wait_steps=1))

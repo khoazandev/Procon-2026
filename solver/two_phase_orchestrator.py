@@ -111,9 +111,8 @@ class TwoPhaseOrchestrator:
 
     def run_phase_1(self, engine: SimulationEngine, max_stops_per_patrol: Optional[int] = None) -> Dict[int, List[AgentAction]]:
         """Instant sub-millisecond execution for Safety Lock."""
-        stops_limit = 3 if max_stops_per_patrol is None else max_stops_per_patrol
         try:
-            base_plan = self.fast_solver.plan_day(engine, max_stops_per_patrol=stops_limit)
+            base_plan = self.fast_solver.plan_day(engine, max_stops_per_patrol=max_stops_per_patrol)
         except TypeError:
             base_plan = self.fast_solver.plan_day(engine)
         return CrossDayPositioner.extend_daily_plans(
@@ -152,18 +151,32 @@ class TwoPhaseOrchestrator:
             )
             patrols = [a for a in engine.agents.values() if a.agent_type == AgentType.PATROL]
             nodes = [p.cell_id for p in patrols] + list(engine.game_map.spots.keys())
-            dist_matrix = precompute_distance_matrix(engine.game_map, nodes)
-            optimizer = AnytimeLocalSearchOptimizer(
-                game_map=engine.game_map,
-                all_collected_chains=engine.all_collected_chains,
-                dist_matrix=dist_matrix,
-            )
+            fw = 1.5 if (engine.current_day < engine.match_days and patrols and patrols[0].max_fuel >= 20) else 0.0
+            try:
+                dist_matrix = precompute_distance_matrix(engine.game_map, nodes, fuel_weight=fw)
+            except TypeError:
+                dist_matrix = precompute_distance_matrix(engine.game_map, nodes)
+            try:
+                optimizer = AnytimeLocalSearchOptimizer(
+                    game_map=engine.game_map,
+                    all_collected_chains=engine.all_collected_chains,
+                    dist_matrix=dist_matrix,
+                    current_day=engine.current_day,
+                    match_days=engine.match_days,
+                )
+            except TypeError:
+                optimizer = AnytimeLocalSearchOptimizer(
+                    game_map=engine.game_map,
+                    all_collected_chains=engine.all_collected_chains,
+                    dist_matrix=dist_matrix,
+                )
             max_steps = engine.steps_per_day[engine.current_day - 1]
-            post_proc_reserve = (
-                post_proc_reserve_sec
-                if post_proc_reserve_sec is not None
+            default_reserve = (
+                min(0.25, max(0.02, time_budget_sec * 0.25))
+                if time_budget_sec >= 0.08
                 else (0.015 if time_budget_sec >= 0.04 else 0.0)
             )
+            post_proc_reserve = max(default_reserve, post_proc_reserve_sec or 0.0)
             deadline = start_t + max(0.001, time_budget_sec - post_proc_reserve)
 
             improved = optimizer.optimize(
@@ -177,6 +190,7 @@ class TwoPhaseOrchestrator:
                 from solver.dynamic_intercept_planner import plan_dynamic_intercepts
                 full_cand = dict(base_plan)
                 full_cand.update(improved)
+                improved_plan_container[0] = dict(full_cand)
                 refuels = [a for a in engine.agents.values() if a.agent_type == AgentType.REFUEL]
                 # Frozen patrols rely on today's base refuel schedule: keep it untouched.
                 if refuels and not getattr(optimizer, "last_frozen_ids", set()):
@@ -188,6 +202,7 @@ class TwoPhaseOrchestrator:
                         max_steps=max_steps,
                     )
                     full_cand.update(refuel_plans)
+                    improved_plan_container[0] = dict(full_cand)
                 extended = CrossDayPositioner.extend_daily_plans(
                     game_map=engine.game_map,
                     agents=engine.agents,

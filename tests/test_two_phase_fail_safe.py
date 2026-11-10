@@ -510,3 +510,22 @@ def test_two_phase_orchestrator_runs_anytime_local_search():
         assert 1 in improved_plan
         assert 2 in improved_plan
 
+
+def test_phase2_does_not_drop_result_on_final_m1():
+    import json, pathlib
+    from core.wire import parse_config, build_agents
+    from solver.fleet_role_allocator import allocate_fleet_roles
+    from client import ProconClient
+
+    cfg = json.loads(pathlib.Path("official/jp/maps/final_m1.json").read_text(encoding="utf-8"))
+    gm, starts, params = parse_config(cfg)
+    roles = allocate_fleet_roles(gm, dict(enumerate(starts)))
+    kinds = [int(roles[i]) for i in range(len(starts))]
+    client = ProconClient()
+    client.engine = SimulationEngine(gm, build_agents(starts, kinds, params.fuel_limit), len(params.day_steps), params.day_steps)
+    capped_base = client.orchestrator.run_phase_1(client.engine, max_stops_per_patrol=1)
+    _, p2, m2 = client.compute_phase_2(capped_base, time_budget_sec=0.5)
+    assert p2 is not None and m2["phase_2_improved"] is True
+    assert m2["chains_count"] >= 15
+
+

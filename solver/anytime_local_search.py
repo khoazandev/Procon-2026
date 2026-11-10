@@ -26,6 +26,7 @@ class PathEntry:
 def precompute_distance_matrix(
     game_map: GameMap,
     nodes: List[int],
+    fuel_weight: float = 0.0,
 ) -> Dict[Tuple[int, int], PathEntry]:
     """
     Precomputes all-pairs shortest paths and step/fuel costs between
@@ -50,19 +51,21 @@ def precompute_distance_matrix(
 
     for u in node_set:
         matrix[(u, u)] = PathEntry(steps=0, fuel=0, path=[u])
+        best_w = [999999.0] * num_cells
         dist = [999999] * num_cells
         fuel_cost = [999999] * num_cells
         parent = [-1] * num_cells
         settled_targets: Set[int] = set()
 
+        best_w[u] = 0.0
         dist[u] = 0
         fuel_cost[u] = 0
-        pq = [(0, 0, u)]
+        pq = [(0.0, 0, 0, u)]
         rem = len(target_set)
 
         while pq and rem > 0:
-            d, f, curr = heapq.heappop(pq)
-            if d > dist[curr] or (d == dist[curr] and f > fuel_cost[curr]):
+            w_c, d, f, curr = heapq.heappop(pq)
+            if w_c > best_w[curr] or (w_c == best_w[curr] and (d > dist[curr] or (d == dist[curr] and f > fuel_cost[curr]))):
                 continue
             if curr in target_set and curr not in settled_targets:
                 settled_targets.add(curr)
@@ -72,14 +75,17 @@ def precompute_distance_matrix(
 
             cost_s = step_costs[curr]
             cost_f = fuel_costs[curr]
+            cost_w = cost_s + fuel_weight * cost_f
             for v in neighbors_list[curr]:
+                nw = w_c + cost_w
                 nd = d + cost_s
                 nf = f + cost_f
-                if nd < dist[v] or (nd == dist[v] and nf < fuel_cost[v]):
+                if nw < best_w[v] or (nw == best_w[v] and (nd < dist[v] or (nd == dist[v] and nf < fuel_cost[v]))):
+                    best_w[v] = nw
                     dist[v] = nd
                     fuel_cost[v] = nf
                     parent[v] = curr
-                    heapq.heappush(pq, (nd, nf, v))
+                    heapq.heappush(pq, (nw, nd, nf, v))
 
         for v in node_set:
             if u == v:
@@ -397,21 +403,19 @@ class AnytimeLocalSearchOptimizer:
             return None
 
         conserve = self.current_day < self.match_days
-        reserves = {
-            p.agent_id: (min(p.fuel // 2, int(p.max_fuel * 0.35)) if (conserve and p.max_fuel >= 20) else 0)
-            for p in patrols
-        }
+        use_fuel_tier = conserve and any(p.max_fuel >= 20 for p in patrols)
 
         def score(ts):
             raw = fast_team_score(ts, fuels, pre, dm, spot_chain, left, base_chains, base_udons,
                                   self.all_collected_chains, max_steps)
             if raw is None:
                 return None
-            healthy = sum(
-                1 for pid, t in ts.items()
-                if fuels[pid] - evaluate_tour_cost(t, dm)[1] >= reserves.get(pid, 0)
+            rem_fuel = (
+                sum(max(0, fuels[pid] - evaluate_tour_cost(t, dm)[1]) for pid, t in ts.items())
+                if use_fuel_tier
+                else 0
             )
-            return (raw[0], raw[1], healthy, raw[2], raw[3])
+            return (raw[0], raw[1], rem_fuel, raw[2], raw[3])
 
         cur_score = score(cur)
         if cur_score is None:
@@ -420,7 +424,7 @@ class AnytimeLocalSearchOptimizer:
 
         # Exact lexicographic energy: each lower tier < one unit of the tier above.
         C = len({s.chain_id for s in gm.spots.values()}) + 1
-        H = len(cur) + 1
+        H = (sum(fuels.values()) + 1) if use_fuel_tier else 1
         U = sum(stock0.values()) + 1
         S = len(cur) * max_steps + 1
 
