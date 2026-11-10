@@ -195,15 +195,19 @@ def is_rank_improvement(cand: Tuple, base: Tuple) -> bool:
     return tuple(cand[:3]) > tuple(base[:3])
 
 
-def evaluate_team_score(plans, patrols, game_map, all_collected_chains, max_steps):
+def evaluate_team_score(plans, patrols, game_map, all_collected_chains, max_steps, refuels=None):
     """(all_time_chains, daily_chains, udons, -steps) of the patrols' plans, canonical simulator."""
     from core.agent import AgentActionType
     from core.simulator import simulate_day
-    agents = {p.agent_id: p for p in patrols}
-    r = simulate_day(game_map, agents, {a: plans.get(a, []) for a in agents}, max_steps, strict=False)
+    patrol_agents = {p.agent_id: p for p in patrols}
+    sim_agents = dict(patrol_agents)
+    if refuels:
+        for r in refuels:
+            sim_agents[r.agent_id] = r
+    r = simulate_day(game_map, sim_agents, {a: plans.get(a, []) for a in sim_agents}, max_steps, strict=False)
     steps = 0
     for aid, acts in plans.items():
-        cur = agents[aid].cell_id if aid in agents else None
+        cur = patrol_agents[aid].cell_id if aid in patrol_agents else None
         for act in acts if cur is not None else []:
             if act.action_type == AgentActionType.WAIT:
                 steps += act.wait_steps
@@ -275,7 +279,8 @@ def fast_team_score(
     for pid in sorted(tours):
         seen = set(pre_collected.get(pid, ()))
         steps, fuel, got = walk_tour(tours[pid], dist_matrix, spot_chain, left, seen, chains)
-        if steps > max_steps or fuel > patrol_fuels[pid]:
+        step_limit = max_steps[pid] if isinstance(max_steps, dict) else max_steps
+        if steps > step_limit or fuel > patrol_fuels[pid]:
             return None
         udons += got
         total_steps += steps
@@ -330,6 +335,7 @@ class AnytimeLocalSearchOptimizer:
         seed: int = 42,
         current_day: int = 1,
         match_days: int = 1,
+        refuels: Optional[List[Any]] = None,
     ):
         self.game_map = game_map
         self.all_collected_chains = set(all_collected_chains)
@@ -338,8 +344,132 @@ class AnytimeLocalSearchOptimizer:
         self.seed = seed
         self.current_day = current_day
         self.match_days = match_days
+        self.refuels = list(refuels) if refuels else []
         self.last_iterations = 0
         self.last_frozen_ids: Set[int] = set()
+        self.last_splits: Dict[int, Tuple[int, int]] = {}
+
+    def _seed_legs_from_actions(self, start_cell: int, acts: List[Any], max_steps: int) -> None:
+        from core.agent import AgentActionType
+        gm = self.game_map
+        dm = self.dist_matrix
+        c = start_cell
+        leg_u = start_cell
+        leg_path = [start_cell]
+        leg_s = 0
+        leg_f = 0
+        has_wait = False
+        for act in acts:
+            if act.action_type == AgentActionType.WAIT:
+                has_wait = True
+            elif act.action_type == AgentActionType.MOVE and act.target_cell_id is not None:
+                cost = gm.get_movement_cost(c)
+                leg_s += cost.steps
+                leg_f += cost.fuel
+                c = act.target_cell_id
+                leg_path.append(c)
+                if c in gm.spots:
+                    if not has_wait and leg_u != c:
+                        existing = dm.get((leg_u, c))
+                        if (
+                            existing is None
+                            or existing.steps >= INF_COST
+                            or (leg_f < existing.fuel and leg_s <= max_steps)
+                            or (leg_s < existing.steps and leg_f <= existing.fuel)
+                        ):
+                            dm[(leg_u, c)] = PathEntry(steps=leg_s, fuel=leg_f, path=list(leg_path))
+                    leg_u = c
+                    leg_path = [c]
+                    leg_s = 0
+                    leg_f = 0
+                    has_wait = False
+
+    def _extract_refuel_splits(
+        self,
+        patrols: List[Any],
+        base_plans: Dict[int, List[Any]],
+        max_steps: int,
+        spot_chain: Dict[int, int],
+    ) -> Dict[int, Tuple[int, int, int, int, List[int]]]:
+        from core.agent import AgentActionType
+        if not self.refuels:
+            return {}
+        gm = self.game_map
+        tanker_at: List[Set[int]] = [set() for _ in range(max_steps + 1)]
+        for r in self.refuels:
+            rc = r.cell_id
+            rs = 0
+            tanker_at[0].add(rc)
+            for act in base_plans.get(r.agent_id, []):
+                if rs >= max_steps:
+                    break
+                if act.action_type == AgentActionType.WAIT:
+                    w_st = act.wait_steps if act.wait_steps > 0 else 1
+                    nxt_s = min(max_steps, rs + w_st)
+                    for st in range(rs + 1, nxt_s + 1):
+                        tanker_at[st].add(rc)
+                    rs = nxt_s
+                elif act.action_type == AgentActionType.MOVE and act.target_cell_id is not None:
+                    cst = gm.get_movement_cost(rc).steps
+                    nxt_s = min(max_steps, rs + cst)
+                    for st in range(rs + 1, min(max_steps, rs + cst - 1) + 1):
+                        tanker_at[st].add(rc)
+                    rc = act.target_cell_id
+                    rs = nxt_s
+                    tanker_at[rs].add(rc)
+            for st in range(rs + 1, max_steps + 1):
+                tanker_at[st].add(rc)
+
+        splits: Dict[int, Tuple[int, int, int, int, List[int]]] = {}
+        for p in patrols:
+            acts = base_plans.get(p.agent_id, [])
+            c = p.cell_id
+            s = 0
+            raw_f = p.fuel
+            vis_cells: List[int] = []
+            events = []
+            for idx, act in enumerate(acts):
+                if s >= max_steps:
+                    break
+                if act.action_type == AgentActionType.WAIT:
+                    w_st = act.wait_steps if act.wait_steps > 0 else 1
+                    nxt_s = min(max_steps, s + w_st)
+                    for st in range(s + 1, nxt_s + 1):
+                        if c in tanker_at[st]:
+                            if st == nxt_s:
+                                events.append((idx + 1, 0, c, st, list(vis_cells), raw_f, True))
+                            else:
+                                events.append((idx, st - s, c, st, list(vis_cells), raw_f, True))
+                    s = nxt_s
+                elif act.action_type == AgentActionType.MOVE and act.target_cell_id is not None:
+                    cst = gm.get_movement_cost(c)
+                    if s + cst.steps > max_steps:
+                        break
+                    s += cst.steps
+                    raw_f -= cst.fuel
+                    c = act.target_cell_id
+                    if c in spot_chain and c not in vis_cells:
+                        vis_cells.append(c)
+                    if c in tanker_at[s]:
+                        events.append((idx + 1, 0, c, s, list(vis_cells), raw_f, c in gm.spots))
+            if not events:
+                for st in range(max(1, s), max_steps + 1):
+                    if c in tanker_at[st]:
+                        events.append((len(acts), st - s, c, st, list(vis_cells), raw_f, True))
+                        break
+
+            valid_evs = [
+                ev for ev in events
+                if ev[5] >= 0 and ev[3] + 4 <= max_steps and (ev[5] - raw_f) <= p.max_fuel
+            ]
+            if valid_evs and (
+                raw_f < 0
+                or (p.fuel <= max(5, int(p.max_fuel * 0.45)) and valid_evs[0][3] <= int(max_steps * 0.65))
+            ):
+                spot_evs = [ev for ev in valid_evs if ev[6]]
+                chosen = spot_evs[-1] if spot_evs else valid_evs[-1]
+                splits[p.agent_id] = chosen[:5]
+        return splits
 
     def _extract_tours_from_base_plans(
         self,
@@ -368,34 +498,69 @@ class AnytimeLocalSearchOptimizer:
     ) -> Optional[Dict[int, List[Any]]]:
         self.last_iterations = 0
         self.last_frozen_ids = set()
+        self.last_splits = {}
         try:
             return self._anneal(patrols, base_plans, max_steps, deadline, stop_event)
         except Exception:
             return None
 
     def _anneal(self, patrols, base_plans, max_steps, deadline, stop_event):
+        from core.agent import AgentAction, AgentActionType
         gm = self.game_map
         dm = self.dist_matrix
         spot_chain = {c: s.chain_id for c, s in gm.spots.items() if s.current_stock > 0}
         stock0 = {c: gm.spots[c].current_stock for c in spot_chain}
         cell_of_spot = {s.spot_id: c for c, s in gm.spots.items()}
+        patrol_by_id = {p.agent_id: p for p in patrols}
         fuels = {p.agent_id: p.fuel for p in patrols}
+        step_budgets = {p.agent_id: max_steps for p in patrols}
         pre = {
             p.agent_id: {cell_of_spot[sid] for sid in p.daily_collected_spots if sid in cell_of_spot}
             for p in patrols
         }
-        tours = self._extract_tours_from_base_plans(patrols, base_plans)
+        for p in patrols:
+            self._seed_legs_from_actions(p.cell_id, base_plans.get(p.agent_id, []), max_steps)
 
-        # Seeding: a patrol whose base tour is infeasible without mid-day refuel is frozen.
-        frozen: Set[int] = set()
-        for pid, t in tours.items():
-            steps, fuel, _ = walk_tour(t, dm, spot_chain, dict(stock0), set(pre[pid]))
-            if steps > max_steps or fuel > fuels[pid]:
-                frozen.add(pid)
-        self.last_frozen_ids = frozen
+        tours = self._extract_tours_from_base_plans(patrols, base_plans)
+        splits = self._extract_refuel_splits(patrols, base_plans, max_steps, spot_chain)
+        prefix_plans: Dict[int, List[Any]] = {}
+
         left = dict(stock0)
         base_chains: Set[int] = set()
         base_udons = 0
+
+        for pid, (act_idx, extra_w, refuel_cell, meet_s, pre_v) in sorted(splits.items()):
+            acts = base_plans.get(pid, [])
+            if (refuel_cell, refuel_cell) not in dm:
+                dm.update(precompute_distance_matrix(gm, [refuel_cell] + list(gm.spots.keys())))
+            self._seed_legs_from_actions(refuel_cell, acts[act_idx:], max_steps - meet_s)
+            prefix_plans[pid] = list(acts[:act_idx]) + (
+                [AgentAction(AgentActionType.WAIT, wait_steps=extra_w)] if extra_w > 0 else []
+            )
+            step_budgets[pid] = max_steps - meet_s
+            fuels[pid] = patrol_by_id[pid].max_fuel
+            for sc in pre_v:
+                if sc in spot_chain and sc not in pre[pid] and left.get(sc, 0) > 0:
+                    pre[pid].add(sc)
+                    left[sc] -= 1
+                    base_udons += 1
+                    base_chains.add(spot_chain[sc])
+            post_tour = [refuel_cell]
+            for act in acts[act_idx:]:
+                if act.action_type == AgentActionType.MOVE and act.target_cell_id in gm.spots:
+                    if act.target_cell_id not in post_tour and act.target_cell_id not in pre[pid]:
+                        post_tour.append(act.target_cell_id)
+            tours[pid] = post_tour
+
+        # Seeding: a patrol whose tour is still infeasible is frozen.
+        frozen: Set[int] = set()
+        for pid, t in tours.items():
+            steps, fuel, _ = walk_tour(t, dm, spot_chain, dict(left), set(pre[pid]))
+            if steps > step_budgets[pid] or fuel > fuels[pid]:
+                frozen.add(pid)
+                prefix_plans.pop(pid, None)
+        self.last_frozen_ids = frozen
+        self.last_splits = {pid: (splits[pid][2], splits[pid][3]) for pid in prefix_plans}
         for pid in sorted(frozen):
             base_udons += walk_tour(tours[pid], dm, spot_chain, left, set(pre[pid]), base_chains)[2]
         cur = {pid: list(t) for pid, t in tours.items() if pid not in frozen}
@@ -407,7 +572,7 @@ class AnytimeLocalSearchOptimizer:
 
         def score(ts):
             raw = fast_team_score(ts, fuels, pre, dm, spot_chain, left, base_chains, base_udons,
-                                  self.all_collected_chains, max_steps)
+                                  self.all_collected_chains, step_budgets)
             if raw is None:
                 return None
             rem_fuel = (
@@ -430,7 +595,9 @@ class AnytimeLocalSearchOptimizer:
 
         def energy(sc):
             a, d, h, u, neg_steps = sc
-            return (((a * C + d) * H + h) * U + u) * S + neg_steps
+            if use_fuel_tier:
+                return (a * C + d) * (4 * S) + h * 4 + u * 2 + neg_steps
+            return (a * C + d) * (4 * S) + u * max(2, S // 8) + neg_steps
 
         cur_E = energy(cur_score)
         best, best_score = cur, cur_score
@@ -450,7 +617,7 @@ class AnytimeLocalSearchOptimizer:
             it += 1
             if it % 256 == 0:
                 time.sleep(0)  # yield the GIL to the HTTP thread
-            cand = self._neighbor(cur, pids, pool, rng, max_steps, fuels)
+            cand = self._neighbor(cur, pids, pool, rng, step_budgets, fuels)
             if cand is None:
                 continue
             sc = score(cand)
@@ -479,11 +646,16 @@ class AnytimeLocalSearchOptimizer:
         if not is_rank_improvement((best_score[0], best_score[1], best_score[3]),
                                    (start_score[0], start_score[1], start_score[3])):
             return None
-        cand_plans = {pid: reconstruct_plan_from_tour(pid, t, dm, gm, max_steps) for pid, t in best.items()}
+        cand_plans = {
+            pid: prefix_plans.get(pid, []) + reconstruct_plan_from_tour(pid, t, dm, gm, step_budgets[pid])
+            for pid, t in best.items()
+        }
         merged = {pid: list(base_plans.get(pid, [])) for pid in frozen}
+        for r in self.refuels:
+            merged[r.agent_id] = list(base_plans.get(r.agent_id, []))
         merged.update(cand_plans)
-        exact_cand = evaluate_team_score(merged, patrols, gm, self.all_collected_chains, max_steps)
-        exact_base = evaluate_team_score(base_plans, patrols, gm, self.all_collected_chains, max_steps)
+        exact_cand = evaluate_team_score(merged, patrols, gm, self.all_collected_chains, max_steps, refuels=self.refuels)
+        exact_base = evaluate_team_score(base_plans, patrols, gm, self.all_collected_chains, max_steps, refuels=self.refuels)
         if not is_rank_improvement(exact_cand, exact_base):
             return None
         return cand_plans
@@ -493,12 +665,13 @@ class AnytimeLocalSearchOptimizer:
         ts = {pid: list(t) for pid, t in cur.items()}
         pid = rng.choice(pids)
         t = ts[pid]
+        sb_pid = max_steps[pid] if isinstance(max_steps, dict) else max_steps
         op = rng.randrange(6)
         if op == 0:  # insert
             free = [c for c in pool if c not in t]
             if not free:
                 return None
-            new = try_insert_spot(t, rng.choice(free), dm, max_steps, fuels[pid])
+            new = try_insert_spot(t, rng.choice(free), dm, sb_pid, fuels[pid])
             if new is None:
                 return None
             ts[pid] = new
@@ -523,7 +696,8 @@ class AnytimeLocalSearchOptimizer:
             c = t.pop(rng.randrange(1, len(t)))
             if c in ts[other]:
                 return None
-            new = try_insert_spot(ts[other], c, dm, max_steps, fuels[other])
+            sb_other = max_steps[other] if isinstance(max_steps, dict) else max_steps
+            new = try_insert_spot(ts[other], c, dm, sb_other, fuels[other])
             if new is None:
                 return None
             ts[other] = new

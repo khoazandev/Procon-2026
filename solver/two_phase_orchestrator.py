@@ -150,12 +150,9 @@ class TwoPhaseOrchestrator:
                 precompute_distance_matrix,
             )
             patrols = [a for a in engine.agents.values() if a.agent_type == AgentType.PATROL]
+            refuels = [a for a in engine.agents.values() if a.agent_type == AgentType.REFUEL]
             nodes = [p.cell_id for p in patrols] + list(engine.game_map.spots.keys())
-            fw = 1.5 if (engine.current_day < engine.match_days and patrols and patrols[0].max_fuel >= 20) else 0.0
-            try:
-                dist_matrix = precompute_distance_matrix(engine.game_map, nodes, fuel_weight=fw)
-            except TypeError:
-                dist_matrix = precompute_distance_matrix(engine.game_map, nodes)
+            dist_matrix = precompute_distance_matrix(engine.game_map, nodes)
             try:
                 optimizer = AnytimeLocalSearchOptimizer(
                     game_map=engine.game_map,
@@ -163,6 +160,7 @@ class TwoPhaseOrchestrator:
                     dist_matrix=dist_matrix,
                     current_day=engine.current_day,
                     match_days=engine.match_days,
+                    refuels=refuels,
                 )
             except TypeError:
                 optimizer = AnytimeLocalSearchOptimizer(
@@ -194,13 +192,84 @@ class TwoPhaseOrchestrator:
                 refuels = [a for a in engine.agents.values() if a.agent_type == AgentType.REFUEL]
                 # Frozen patrols rely on today's base refuel schedule: keep it untouched.
                 if refuels and not getattr(optimizer, "last_frozen_ids", set()):
-                    refuel_plans = plan_dynamic_intercepts(
-                        game_map=engine.game_map,
-                        refuels=refuels,
-                        patrols=patrols,
-                        patrol_plans=full_cand,
-                        max_steps=max_steps,
-                    )
+                    last_splits = getattr(optimizer, "last_splits", {}) or {}
+                    locked_prefixes = {}
+                    if last_splits:
+                        for r in refuels:
+                            rc = r.cell_id
+                            rs = 0
+                            r_acts = base_plan.get(r.agent_id, [])
+                            matched_pids = set()
+                            target_cell = r.cell_id
+                            target_step = 0
+                            # Trace r's trajectory in base_plan to see which split patrols it serviced
+                            step_cell = {0: rc}
+                            for act in r_acts:
+                                if rs >= max_steps:
+                                    break
+                                if act.action_type == AgentActionType.WAIT:
+                                    w_st = act.wait_steps if act.wait_steps > 0 else 1
+                                    nxt_s = min(max_steps, rs + w_st)
+                                    for st in range(rs + 1, nxt_s + 1):
+                                        step_cell[st] = rc
+                                    rs = nxt_s
+                                elif act.action_type == AgentActionType.MOVE and act.target_cell_id is not None:
+                                    cst = engine.game_map.get_movement_cost(rc).steps
+                                    nxt_s = min(max_steps, rs + cst)
+                                    for st in range(rs + 1, min(max_steps, rs + cst - 1) + 1):
+                                        step_cell[st] = rc
+                                    rc = act.target_cell_id
+                                    rs = nxt_s
+                                    step_cell[rs] = rc
+                            for st in range(rs + 1, max_steps + 1):
+                                step_cell[st] = rc
+                            for pid, (ref_c, meet_s) in last_splits.items():
+                                if step_cell.get(meet_s) == ref_c:
+                                    matched_pids.add(pid)
+                                    if meet_s >= target_step:
+                                        target_step = meet_s
+                                        target_cell = ref_c
+                            if matched_pids:
+                                pref_acts = []
+                                cur_c = r.cell_id
+                                cur_s = 0
+                                for act in r_acts:
+                                    if cur_s >= target_step:
+                                        break
+                                    if act.action_type == AgentActionType.WAIT:
+                                        w_st = act.wait_steps if act.wait_steps > 0 else 1
+                                        take = min(w_st, target_step - cur_s)
+                                        pref_acts.append(AgentAction(AgentActionType.WAIT, wait_steps=take))
+                                        cur_s += take
+                                    elif act.action_type == AgentActionType.MOVE and act.target_cell_id is not None:
+                                        cst = engine.game_map.get_movement_cost(cur_c).steps
+                                        if cur_s + cst <= target_step:
+                                            pref_acts.append(act)
+                                            cur_s += cst
+                                            cur_c = act.target_cell_id
+                                        else:
+                                            break
+                                if cur_s < target_step:
+                                    pref_acts.append(AgentAction(AgentActionType.WAIT, wait_steps=target_step - cur_s))
+                                    cur_s = target_step
+                                locked_prefixes[r.agent_id] = (pref_acts, target_cell, target_step, matched_pids)
+                    try:
+                        refuel_plans = plan_dynamic_intercepts(
+                            game_map=engine.game_map,
+                            refuels=refuels,
+                            patrols=patrols,
+                            patrol_plans=full_cand,
+                            max_steps=max_steps,
+                            locked_prefixes=locked_prefixes,
+                        )
+                    except TypeError:
+                        refuel_plans = plan_dynamic_intercepts(
+                            game_map=engine.game_map,
+                            refuels=refuels,
+                            patrols=patrols,
+                            patrol_plans=full_cand,
+                            max_steps=max_steps,
+                        )
                     full_cand.update(refuel_plans)
                     improved_plan_container[0] = dict(full_cand)
                 extended = CrossDayPositioner.extend_daily_plans(

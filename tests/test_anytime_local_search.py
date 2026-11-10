@@ -223,3 +223,34 @@ def test_sa_conserves_fuel_on_non_final_day_against_duplicate_chains():
     assert res_d1 is None  # refuses to burn reserve fuel for duplicate chain on Day 1
 
 
+def test_prefix_split_sa_unfreezes_midday_refueled_patrol():
+    import time
+    w, h = 8, 8
+    game_map = GameMap(width=w, height=h, terrain_grid=[TerrainType.PLAIN] * (w * h), spots={
+        1: UdonSpot(spot_id=0, cell_id=1, chain_id=1, max_stock=2, current_stock=2),
+        3: UdonSpot(spot_id=1, cell_id=3, chain_id=2, max_stock=2, current_stock=2),
+        5: UdonSpot(spot_id=2, cell_id=5, chain_id=3, max_stock=2, current_stock=2),
+    })
+    # Patrol starts at 0 with 1 fuel (enough for 0->1 at step 2), where Refuel at cell 1 refills it to 40 fuel.
+    # Base plan visits 1 -> 2 -> 3 (uses 3 fuel > initial 1 fuel), but misses spot 5 (chain 3).
+    patrol = AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=1, max_fuel=40)
+    refuel = AgentState(agent_id=1, agent_type=AgentType.REFUEL, cell_id=1, fuel=40, max_fuel=40)
+    base_plan = {
+        0: [
+            AgentAction(AgentActionType.MOVE, target_cell_id=1),
+            AgentAction(AgentActionType.MOVE, target_cell_id=2),
+            AgentAction(AgentActionType.MOVE, target_cell_id=3),
+        ],
+        1: [AgentAction(AgentActionType.WAIT, wait_steps=20)],
+    }
+    dm = precompute_distance_matrix(game_map, [0, 1, 3, 5])
+    opt = AnytimeLocalSearchOptimizer(game_map, set(), dm, refuels=[refuel])
+    res = opt.optimize([patrol], base_plan, max_steps=20, deadline=time.perf_counter() + 0.05)
+    assert res is not None
+    assert 0 not in opt.last_frozen_ids
+    assert opt.last_splits.get(0) == (1, 2)
+    targets = [a.target_cell_id for a in res[0] if a.action_type == AgentActionType.MOVE]
+    assert 1 in targets and 3 in targets and 5 in targets
+
+
+

@@ -87,7 +87,7 @@ def find_optimal_waypoint_intercept(
 
     for idx, wp in enumerate(waypoints):
         is_terminal = idx == n_wps - 1
-        if not is_terminal and wp.rem_fuel > int(max_fuel * 0.75):
+        if not is_terminal and (wp.step == 0 or wp.rem_fuel > int(max_fuel * 0.75)):
             continue
         deadline_step = max(wp.step, max_steps) if is_terminal else wp.step
         if deadline_step < r_step:
@@ -96,7 +96,7 @@ def find_optimal_waypoint_intercept(
         time_available = deadline_step - r_step
         if time_available <= 0:
             if r_cell == wp.cell_id:
-                meet_wp = PatrolWaypoint(wp.cell_id, max(wp.step, r_step), wp.rem_fuel)
+                meet_wp = PatrolWaypoint(wp.cell_id, max(1, wp.step, r_step), wp.rem_fuel)
                 return (meet_wp, [r_cell], r_step)
             continue
 
@@ -117,7 +117,7 @@ def find_optimal_waypoint_intercept(
 
         arrival_step = r_step + used_steps
         if arrival_step <= deadline_step and arrival_step <= max_steps:
-            meet_step = max(wp.step, arrival_step) if is_terminal else wp.step
+            meet_step = max(1, wp.step, arrival_step) if is_terminal else wp.step
             fuel_deficit = max(0, max_fuel - wp.rem_fuel)
             slack = max(0, wp.step - arrival_step)
             score = (fuel_deficit * 100.0) - (used_steps * 2.0) - (slack * 1.0)
@@ -135,6 +135,7 @@ def plan_dynamic_intercepts(
     patrols: List[AgentState],
     patrol_plans: Dict[int, List[AgentAction]],
     max_steps: int,
+    locked_prefixes: Optional[Dict[int, Tuple[List[AgentAction], int, int, Set[int]]]] = None,
 ) -> Dict[int, List[AgentAction]]:
     """
     Main entry point for dynamic spatio-temporal intercept planning:
@@ -154,78 +155,129 @@ def plan_dynamic_intercepts(
     trajectories = extract_patrol_trajectories(game_map, patrol_dict, patrol_plans, max_steps)
 
     serviced_patrols: Set[int] = set()
+    r_cell = {r.agent_id: r.cell_id for r in refuels}
+    r_step = {r.agent_id: 0 for r in refuels}
+    last_pid: Dict[int, Optional[int]] = {r.agent_id: None for r in refuels}
+    last_wp_step = {r.agent_id: 0 for r in refuels}
+    if locked_prefixes:
+        for rid, (pref_acts, end_rc, end_rs, s_pids) in locked_prefixes.items():
+            if rid in refuel_plans:
+                refuel_plans[rid] = list(pref_acts)
+                r_cell[rid] = end_rc
+                r_step[rid] = end_rs
+                serviced_patrols.update(s_pids)
+                if s_pids:
+                    last_pid[rid] = next(iter(s_pids))
+                    last_wp_step[rid] = end_rs
+    active_r = {r.agent_id for r in refuels}
 
-    for r in refuels:
-        actions: List[AgentAction] = []
-        curr_r_cell = r.cell_id
-        curr_r_step = 0
-        last_serviced_pid: Optional[int] = None
-        last_serviced_wp_step: int = 0
-
-        # Chain up to 2 patrol intercepts per refuel car in a single day if time allows
-        while curr_r_step < max_steps:
-            candidate_p_ids = [
-                p.agent_id for p in patrols
-                if p.agent_id not in serviced_patrols
-            ]
+    while active_r:
+        progressed = False
+        for r in refuels:
+            rid = r.agent_id
+            if rid not in active_r or r_step[rid] >= max_steps:
+                active_r.discard(rid)
+                continue
+            candidate_p_ids = [p.agent_id for p in patrols if p.agent_id not in serviced_patrols]
             if not candidate_p_ids:
-                break
+                active_r.discard(rid)
+                continue
 
-            # Sort candidate patrols: already-stranded patrols first, then lowest terminal fuel
-            candidate_p_ids.sort(
-                key=lambda pid: (
-                    0 if patrol_dict[pid].fuel <= max(4, int(patrol_dict[pid].max_fuel * 0.25)) else 1,
-                    trajectories[pid][-1].rem_fuel if trajectories.get(pid) else patrol_dict[pid].fuel,
-                    patrol_dict[pid].fuel,
-                )
-            )
-
-            found_this_pass = False
+            best_choice = None
+            best_key = None
             for pid in candidate_p_ids:
                 wps = trajectories.get(pid, [])
                 if not wps:
                     continue
-
+                max_f = patrol_dict[pid].max_fuel
                 intercept = find_optimal_waypoint_intercept(
                     game_map=game_map,
-                    r_cell=curr_r_cell,
-                    r_step=curr_r_step,
+                    r_cell=r_cell[rid],
+                    r_step=r_step[rid],
                     waypoints=wps,
                     max_steps=max_steps,
-                    max_fuel=patrol_dict[pid].max_fuel,
+                    max_fuel=max_f,
                 )
-
                 if intercept is not None:
                     wp, path, arrival_step = intercept
-                    serviced_patrols.add(pid)
-                    last_serviced_pid = pid
-                    last_serviced_wp_step = wp.step
-                    found_this_pass = True
+                    tier = (
+                        0
+                        if wp.rem_fuel <= max(5, int(max_f * 0.35))
+                        else (1 if wp.rem_fuel <= int(max_f * 0.75) else 2)
+                    )
+                    key = (tier, wp.step * 2 + wp.rem_fuel, patrol_dict[pid].fuel)
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_choice = (pid, wp, path, arrival_step)
 
-                    # 1. Move actions along path
-                    curr = curr_r_cell
-                    for nxt in path[1:]:
-                        cost = game_map.get_movement_cost(curr)
-                        if curr_r_step + cost.steps <= max_steps:
-                            actions.append(AgentAction(AgentActionType.MOVE, target_cell_id=nxt))
-                            curr_r_step += cost.steps
-                            curr = nxt
-                        else:
-                            break
-                    curr_r_cell = curr
+            if best_choice is None:
+                active_r.discard(rid)
+                continue
 
-                    # 2. Wait actions if arrived earlier than patrol
-                    slack_steps = wp.step - curr_r_step
-                    if slack_steps > 0 and curr_r_step + slack_steps <= max_steps:
-                        for _ in range(slack_steps):
-                            actions.append(AgentAction(AgentActionType.WAIT, None, wait_steps=1))
-                        curr_r_step += slack_steps
+            pid, wp, path, arrival_step = best_choice
+            serviced_patrols.add(pid)
+            last_pid[rid] = pid
+            last_wp_step[rid] = wp.step
+            progressed = True
+
+            curr = r_cell[rid]
+            for nxt in path[1:]:
+                cost = game_map.get_movement_cost(curr)
+                if r_step[rid] + cost.steps <= max_steps:
+                    refuel_plans[rid].append(AgentAction(AgentActionType.MOVE, target_cell_id=nxt))
+                    r_step[rid] += cost.steps
+                    curr = nxt
+                else:
                     break
+            r_cell[rid] = curr
 
-            if not found_this_pass:
-                break
+            slack_steps = wp.step - r_step[rid]
+            if slack_steps > 0 and r_step[rid] + slack_steps <= max_steps:
+                for _ in range(slack_steps):
+                    refuel_plans[rid].append(AgentAction(AgentActionType.WAIT, None, wait_steps=1))
+                r_step[rid] += slack_steps
 
-        # If no further distinct patrol can be intercepted, escort last serviced patrol or advance to nearest patrol
+        if not progressed:
+            break
+
+    staged_targets: Set[int] = set()
+    for r in refuels:
+        rid = r.agent_id
+        actions = refuel_plans[rid]
+        curr_r_cell = r_cell[rid]
+        curr_r_step = r_step[rid]
+        last_serviced_pid = last_pid[rid]
+        last_serviced_wp_step = last_wp_step[rid]
+
+        if curr_r_step < max_steps:
+            # Prefer advancing toward the most depleted unserviced patrol for tomorrow morning
+            unserviced = [
+                p.agent_id for p in patrols
+                if p.agent_id not in serviced_patrols
+                and p.agent_id not in staged_targets
+                and trajectories.get(p.agent_id)
+                and trajectories[p.agent_id][-1].rem_fuel <= int(p.max_fuel * 0.65)
+            ]
+            unserviced.sort(key=lambda pid: (trajectories[pid][-1].rem_fuel, patrol_dict[pid].fuel))
+            if unserviced:
+                target_pid = unserviced[0]
+                staged_targets.add(target_pid)
+                fallback_target = trajectories[target_pid][-1].cell_id
+                if fallback_target != curr_r_cell:
+                    path = find_shortest_path_a_star(game_map, curr_r_cell, fallback_target)
+                    if path and len(path) > 1:
+                        curr = curr_r_cell
+                        for nxt in path[1:]:
+                            cst = game_map.get_movement_cost(curr)
+                            if curr_r_step + cst.steps <= max_steps:
+                                actions.append(AgentAction(AgentActionType.MOVE, target_cell_id=nxt))
+                                curr_r_step += cst.steps
+                                curr = nxt
+                            else:
+                                break
+                        curr_r_cell = curr
+
+        # If steps still remain, escort last serviced patrol or advance to nearest patrol
         if last_serviced_pid is not None and curr_r_step < max_steps:
             wps = trajectories.get(last_serviced_pid, [])
             post_wps = [w for w in wps if w.step > last_serviced_wp_step]
@@ -246,10 +298,10 @@ def plan_dynamic_intercepts(
                         else:
                             break
                     curr_r_cell = c_sub
-        elif last_serviced_pid is None:
+        elif last_serviced_pid is None and curr_r_step < max_steps:
             # Fallback: Advance towards most urgent patrol's terminal cell
             candidate_p_ids = [p.agent_id for p in patrols]
-            candidate_p_ids.sort(key=lambda pid: patrol_dict[pid].fuel)
+            candidate_p_ids.sort(key=lambda pid: (trajectories[pid][-1].rem_fuel if trajectories.get(pid) else 999, patrol_dict[pid].fuel))
             fallback_target = None
             if candidate_p_ids:
                 target_wps = trajectories.get(candidate_p_ids[0], [])
@@ -257,7 +309,7 @@ def plan_dynamic_intercepts(
                     fallback_target = target_wps[-1].cell_id
 
             if fallback_target is not None and fallback_target != curr_r_cell:
-                path = find_shortest_path_a_star(game_map, curr_r_cell, fallback_target, max_steps=max_steps)
+                path = find_shortest_path_a_star(game_map, curr_r_cell, fallback_target)
                 if path and len(path) > 1:
                     curr = curr_r_cell
                     for nxt in path[1:]:
@@ -271,7 +323,5 @@ def plan_dynamic_intercepts(
 
         if not actions:
             actions.append(AgentAction(AgentActionType.WAIT, None, wait_steps=1))
-
-        refuel_plans[r.agent_id] = actions
 
     return refuel_plans
