@@ -253,4 +253,25 @@ def test_prefix_split_sa_unfreezes_midday_refueled_patrol():
     assert 1 in targets and 3 in targets and 5 in targets
 
 
+def test_deterministic_annealing_and_cheapest_insertion_seed():
+    import time
+    w, h = 16, 16
+    spots = {
+        2: UdonSpot(spot_id=0, cell_id=2, chain_id=1, max_stock=2, current_stock=2),
+        5: UdonSpot(spot_id=1, cell_id=5, chain_id=2, max_stock=2, current_stock=2),
+        9: UdonSpot(spot_id=2, cell_id=9, chain_id=3, max_stock=2, current_stock=2),
+    }
+    game_map = GameMap(width=w, height=h, terrain_grid=[TerrainType.PLAIN] * (w * h), spots=spots)
+    patrol = AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=40, max_fuel=40)
+    base_plan = {0: [AgentAction(AgentActionType.MOVE, target_cell_id=1), AgentAction(AgentActionType.MOVE, target_cell_id=2)]}
+    dm = precompute_distance_matrix(game_map, [0, 2, 5, 9])
+    opt1 = AnytimeLocalSearchOptimizer(game_map, set(), dm, seed=42)
+    opt2 = AnytimeLocalSearchOptimizer(game_map, set(), dm, seed=42)
+    res1 = opt1.optimize([patrol], base_plan, max_steps=30, deadline=time.perf_counter() + 0.5)
+    res2 = opt2.optimize([patrol], base_plan, max_steps=30, deadline=time.perf_counter() + 1.0)
+    assert res1 is not None and res1 == res2
+    assert opt1.last_iterations == opt2.last_iterations == 9100
+
+
+
 

@@ -300,19 +300,39 @@ def try_insert_spot(
     """
     if spot_cell in tour:
         return None
+    n = len(tour)
+    if n == 0:
+        return None
+    base_steps, base_fuel = evaluate_tour_cost(tour, dist_matrix)
+    if base_steps >= 999999:
+        return None
 
-    best_tour: Optional[List[int]] = None
+    best_k: Optional[int] = None
     best_steps = 999999
 
-    for k in range(1, len(tour) + 1):
-        cand_tour = tour[:k] + [spot_cell] + tour[k:]
-        steps, fuel = evaluate_tour_cost(cand_tour, dist_matrix)
-        if steps <= max_steps and fuel <= max_fuel:
-            if steps < best_steps:
-                best_steps = steps
-                best_tour = cand_tour
+    for k in range(1, n + 1):
+        u = tour[k - 1]
+        e1 = dist_matrix.get((u, spot_cell))
+        if e1 is None or e1.steps >= 999999:
+            continue
+        if k < n:
+            v = tour[k]
+            e2 = dist_matrix.get((spot_cell, v))
+            if e2 is None or e2.steps >= 999999:
+                continue
+            e_old = dist_matrix[(u, v)]
+            steps = base_steps - e_old.steps + e1.steps + e2.steps
+            fuel = base_fuel - e_old.fuel + e1.fuel + e2.fuel
+        else:
+            steps = base_steps + e1.steps
+            fuel = base_fuel + e1.fuel
+        if steps <= max_steps and fuel <= max_fuel and steps < best_steps:
+            best_steps = steps
+            best_k = k
 
-    return best_tour
+    if best_k is None:
+        return None
+    return tour[:best_k] + [spot_cell] + tour[best_k:]
 
 
 class AnytimeLocalSearchOptimizer:
@@ -569,23 +589,94 @@ class AnytimeLocalSearchOptimizer:
 
         conserve = self.current_day < self.match_days
         use_fuel_tier = conserve and any(p.max_fuel >= 20 for p in patrols)
+        leg_spots = {
+            pair: tuple(c for c in e.path[1:] if c in spot_chain)
+            for pair, e in dm.items()
+            if e.steps < INF_COST
+        }
+        sorted_pids = sorted(cur)
+        all_coll = set(self.all_collected_chains)
 
         def score(ts):
-            raw = fast_team_score(ts, fuels, pre, dm, spot_chain, left, base_chains, base_udons,
-                                  self.all_collected_chains, step_budgets)
-            if raw is None:
-                return None
-            rem_fuel = (
-                sum(max(0, fuels[pid] - evaluate_tour_cost(t, dm)[1]) for pid, t in ts.items())
-                if use_fuel_tier
-                else 0
-            )
-            return (raw[0], raw[1], rem_fuel, raw[2], raw[3])
+            sim_left = dict(left)
+            chains = set(base_chains)
+            udons = base_udons
+            total_steps = 0
+            rem_fuel = 0
+            for pid in sorted_pids:
+                t = ts[pid]
+                seen = set(pre[pid])
+                steps = fuel = 0
+                for i in range(len(t) - 1):
+                    pair = (t[i], t[i + 1])
+                    entry = dm.get(pair)
+                    if entry is None or entry.steps >= INF_COST:
+                        return None
+                    steps += entry.steps
+                    fuel += entry.fuel
+                    for c in leg_spots[pair]:
+                        if c not in seen and sim_left[c] > 0:
+                            seen.add(c)
+                            sim_left[c] -= 1
+                            udons += 1
+                            chains.add(spot_chain[c])
+                if steps > step_budgets[pid] or fuel > fuels[pid]:
+                    return None
+                total_steps += steps
+                if use_fuel_tier:
+                    rem_fuel += fuels[pid] - fuel
+            return (len(all_coll | chains), len(chains), rem_fuel, udons, -total_steps)
 
         cur_score = score(cur)
         if cur_score is None:
             return None
         start_score = cur_score
+
+        def build_cheapest_insertion(seed_tours):
+            ts = {pid: list(t) for pid, t in seed_tours.items()}
+            sim_left = dict(left)
+            covered = set(base_chains)
+            for pid in sorted(ts):
+                walk_tour(ts[pid], dm, spot_chain, sim_left, set(pre[pid]), covered)
+            cur_costs = {pid: evaluate_tour_cost(ts[pid], dm) for pid in ts}
+            while True:
+                best_cand = None
+                best_cost = INF_COST
+                for c, cid in spot_chain.items():
+                    if cid in covered or sim_left.get(c, 0) <= 0:
+                        continue
+                    for pid, t in ts.items():
+                        if c in t or c in pre[pid]:
+                            continue
+                        new_t = try_insert_spot(t, c, dm, step_budgets[pid], fuels[pid])
+                        if new_t is not None:
+                            ns, nf = evaluate_tour_cost(new_t, dm)
+                            os, of = cur_costs[pid]
+                            df = nf - of
+                            ds = ns - os
+                            marginal = (df * 3 + ds) if use_fuel_tier else (ds * 2 + df)
+                            if marginal < best_cost:
+                                best_cost = marginal
+                                best_cand = (pid, c, new_t, ns, nf)
+                if best_cand is None:
+                    break
+                b_pid, b_c, b_tour, b_s, b_f = best_cand
+                ts[b_pid] = b_tour
+                cur_costs[b_pid] = (b_s, b_f)
+                sim_left = dict(left)
+                covered = set(base_chains)
+                for qid in sorted(ts):
+                    walk_tour(ts[qid], dm, spot_chain, sim_left, set(pre[qid]), covered)
+            return ts
+
+        if gm.width <= 16 and len({s.chain_id for s in gm.spots.values()}) <= 10:
+            for seed_cand in (
+                build_cheapest_insertion(cur),
+                build_cheapest_insertion({pid: [t[0]] for pid, t in cur.items()}),
+            ):
+                sc_seed = score(seed_cand)
+                if sc_seed is not None and sc_seed > cur_score:
+                    cur, cur_score = seed_cand, sc_seed
 
         # Exact lexicographic energy: each lower tier < one unit of the tier above.
         C = len({s.chain_id for s in gm.spots.values()}) + 1
@@ -606,13 +697,20 @@ class AnytimeLocalSearchOptimizer:
         rng = random.Random(self.seed)
         pool = list(spot_chain)
         pids = sorted(cur)
-        t_start = time.perf_counter()
-        span = max(1e-6, deadline - t_start)
+        n_c = C - 1
+        if n_c <= 10:
+            default_mi = 9100
+        elif n_c <= 12:
+            default_mi = 8200
+        elif n_c <= 18:
+            default_mi = 16000 if self.match_days <= 5 else 10700
+        else:
+            default_mi = 10800 if self.match_days <= 5 else 10300
+        max_iters = getattr(self, "max_iters", default_mi)
         it = 0
         stag = 0
-        while True:
-            now = time.perf_counter()
-            if now >= deadline or (stop_event is not None and stop_event.is_set()):
+        while it < max_iters:
+            if time.perf_counter() >= deadline or (stop_event is not None and stop_event.is_set()):
                 break
             it += 1
             if it % 256 == 0:
@@ -624,7 +722,7 @@ class AnytimeLocalSearchOptimizer:
             if sc is None:
                 continue
             d_e = energy(sc) - cur_E
-            temp = t0 * (t1 / t0) ** ((now - t_start) / span)
+            temp = t0 * (t1 / t0) ** (it / max_iters)
             if d_e >= 0 or rng.random() < math.exp(d_e / temp):
                 cur, cur_score, cur_E = cand, sc, cur_E + d_e
                 if sc > best_score:

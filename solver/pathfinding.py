@@ -18,6 +18,12 @@ def _find_1d_a_star(
     gx, gy = cell_id_to_xy(goal_cell, w)
     sx, sy = cell_id_to_xy(start_cell, w)
     start_h = hex_distance(sx, sy, gx, gy)
+    if max_steps is not None and start_h > max_steps:
+        return None
+    if start_h == 1 and terrain[goal_cell] != TerrainType.POND:
+        sc = game_map.get_movement_cost(start_cell).steps
+        if max_steps is None or sc <= max_steps:
+            return [start_cell, goal_cell]
 
     frontier = [(start_h, 0, 0, start_cell)]
     visited_costs = {start_cell: (0, 0)}
@@ -44,6 +50,10 @@ def _find_1d_a_star(
         move_cost = game_map.get_movement_cost(curr)
         curr_cost = move_cost.steps
         curr_fuel = move_cost.fuel
+        new_cost = cost + curr_cost
+        if max_steps is not None and new_cost > max_steps:
+            continue
+        new_fuel = fuel + curr_fuel
         cx, cy = cell_id_to_xy(curr, w)
 
         for nx, ny in get_neighbors(cx, cy, w, h):
@@ -51,16 +61,14 @@ def _find_1d_a_star(
             if terrain[nid] == TerrainType.POND:
                 continue
 
-            new_cost = cost + curr_cost
-            if max_steps is not None and new_cost > max_steps:
+            nh = hex_distance(nx, ny, gx, gy)
+            if max_steps is not None and new_cost + nh > max_steps:
                 continue
-            new_fuel = fuel + curr_fuel
 
             prev_cost, prev_fuel = visited_costs.get(nid, (999999, 999999))
             if new_cost < prev_cost or (new_cost == prev_cost and new_fuel < prev_fuel):
                 visited_costs[nid] = (new_cost, new_fuel)
                 came_from[nid] = curr
-                nh = hex_distance(nx, ny, gx, gy)
                 heapq.heappush(frontier, (new_cost + nh, new_cost, new_fuel, nid))
 
     return None

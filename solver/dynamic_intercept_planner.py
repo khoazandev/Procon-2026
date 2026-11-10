@@ -85,7 +85,8 @@ def find_optimal_waypoint_intercept(
     rx, ry = cell_id_to_xy(r_cell, w)
     n_wps = len(waypoints)
 
-    for idx, wp in enumerate(waypoints):
+    for idx in range(n_wps - 1, -1, -1):
+        wp = waypoints[idx]
         is_terminal = idx == n_wps - 1
         if not is_terminal and (wp.step == 0 or wp.rem_fuel > int(max_fuel * 0.75)):
             continue
@@ -101,7 +102,12 @@ def find_optimal_waypoint_intercept(
             continue
 
         wx, wy = cell_id_to_xy(wp.cell_id, w)
-        if hex_distance(rx, ry, wx, wy) > time_available:
+        h_dist = hex_distance(rx, ry, wx, wy)
+        if h_dist > time_available:
+            continue
+
+        fuel_deficit = max(0, max_fuel - wp.rem_fuel)
+        if (fuel_deficit * 100.0) - (h_dist * 2.0) < best_score:
             continue
 
         path = find_shortest_path_a_star(game_map, r_cell, wp.cell_id, max_steps=time_available)
@@ -118,10 +124,9 @@ def find_optimal_waypoint_intercept(
         arrival_step = r_step + used_steps
         if arrival_step <= deadline_step and arrival_step <= max_steps:
             meet_step = max(1, wp.step, arrival_step) if is_terminal else wp.step
-            fuel_deficit = max(0, max_fuel - wp.rem_fuel)
             slack = max(0, wp.step - arrival_step)
             score = (fuel_deficit * 100.0) - (used_steps * 2.0) - (slack * 1.0)
-            if score > best_score:
+            if score >= best_score:
                 best_score = score
                 meet_wp = PatrolWaypoint(wp.cell_id, meet_step, wp.rem_fuel)
                 best_candidate = (meet_wp, path, arrival_step)
