@@ -25,12 +25,7 @@ class AgentState:
     collected_chains: set[int] = field(default_factory=set)
     daily_collected_chains: set[int] = field(default_factory=set)
     daily_collected_spots: set[int] = field(default_factory=set)
-    busy_until_step: int = 0
-
-    def refuel(self):
-        self.fuel = self.max_fuel
 
     def reset_daily(self):
         self.daily_collected_chains.clear()
         self.daily_collected_spots.clear()
-        self.busy_until_step = 0

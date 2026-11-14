@@ -1,17 +1,11 @@
-import pytest
 import os
-import json
-from core.terrain import TerrainType
-from core.map import GameMap, UdonSpot
 from core.agent import AgentType, AgentState
 from mock_server.map_generator import generate_benchmark_map
 from mock_server.multi_team_engine import MultiTeamSimulationEngine
 from mock_server.replay_manager import ReplayManager
 from mock_server.bots import (
-    RandomWalkBot,
     GreedyCollectorBot,
     AStarHeuristicBot,
-    ApexCloneBot,
 )
 from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
 

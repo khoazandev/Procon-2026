@@ -1,16 +1,13 @@
 """
-Unit tests for the enhancements implemented from the Technical Audit:
-1. Hungarian Min-Cost Bipartite Matching MCMF VRP.
-2. Lazy Loading of MCTS / PyTorch in ApexChampionSolver.
-3. Fleet Role Allocator & Pre-Match Role Declaration.
+Unit tests for fleet role allocation and space-time rendezvous validation.
 """
-import pytest
 from core.terrain import TerrainType
 from core.map import GameMap, UdonSpot
-from core.agent import AgentType, AgentState, AgentActionType
+from core.agent import AgentType, AgentState, AgentAction, AgentActionType
 from core.simulator import SimulationEngine
-from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
+from core.match_cache import PreFlightValidator
 from solver.fleet_role_allocator import determine_optimal_refuel_count, allocate_fleet_roles
+from solver.two_phase_orchestrator import DailyGoalEvaluator
 
 
 def test_fleet_role_allocator_sizes():
@@ -50,8 +47,6 @@ def test_fleet_role_allocator_centrality():
 
 
 def test_preflight_validator_space_time_rendezvous():
-    from core.match_cache import PreFlightValidator
-    from core.agent import AgentAction, AgentActionType
     w, h = 4, 4
     grid = [TerrainType.PLAIN] * (w * h)
     game_map = GameMap(width=w, height=h, terrain_grid=grid)
@@ -99,8 +94,6 @@ def test_preflight_validator_space_time_rendezvous():
 
 
 def test_daily_goal_evaluator_space_time_rendezvous():
-    from solver.two_phase_orchestrator import DailyGoalEvaluator
-    from core.agent import AgentAction, AgentActionType
     w, h = 4, 4
     grid = [TerrainType.PLAIN] * (w * h)
     spots = {

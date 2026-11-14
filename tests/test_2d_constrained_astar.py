@@ -1,34 +1,13 @@
-import pytest
-from core.terrain import TerrainType, RoadState
+from core.terrain import TerrainType
 from core.map import GameMap
 from solver.pathfinding import find_shortest_path_a_star
 
 
 def test_road_vs_plain_fuel_constrained():
     """
-    Dual-route map (8x8):
-    Start at cell 0 (0,0), Goal at cell 2 (2,0).
-    - Direct route via cell 1: cell 0 and cell 1 are ROAD (SMOOTH: 1 step, 2 fuel each).
-      Wait: leaving cell 0 if cell 0 is PLAIN (2 steps, 1 fuel):
-      Let's make cell 0 PLAIN (2 steps, 1 fuel).
-      From cell 0 (0,0), neighbors are cell 1 (1,0) and cell 8 (0,1).
-      Route A (via cell 1 -> cell 2): cell 1 is ROAD (SMOOTH: 1 step, 2 fuel).
-        Total cost 0 -> 1 -> 2:
-        - Leave 0 (PLAIN): 2 steps, 1 fuel
-        - Leave 1 (ROAD): 1 step, 2 fuel
-        Total = 3 steps, 3 fuel.
-      Route A (Road): 0 -> 1 -> 2 -> 3 where 1 and 2 are ROAD (SMOOTH: 1 step, 2 fuel):
-        - Leave 0 (PLAIN): 2s, 1f
-        - Leave 1 (ROAD): 1s, 2f
-        - Leave 2 (ROAD): 1s, 2f
-        Total Route A = 4 steps, 5 fuel.
-      Route B (Plain): 0 -> 9 -> 10 -> 11 -> 3 where 9, 10, 11 are PLAIN (2s, 1f):
-        (0,0)[0] -> (1,1)[9] -> (2,1)[10] -> (3,1)[11] -> (3,0)[3] (even-r row 1 under 0..3):
-        - Leave 0 (PLAIN): 2s, 1f
-        - Leave 9 (PLAIN): 2s, 1f
-        - Leave 10 (PLAIN): 2s, 1f
-        - Leave 11 (PLAIN): 2s, 1f
-        Total Route B = 8 steps, 4 fuel.
+    Dual-route 8x8 map from cell 0 (0,0) to cell 3 (3,0):
+    - Route A (Road): 0 -> 1 -> 2 -> 3 (cells 1, 2 ROAD: 4 steps, 5 fuel).
+    - Route B (Plain): 0 -> 9 -> 10 -> 11 -> 3 (all PLAIN: 8 steps, 4 fuel).
     """
     w, h = 8, 8
     grid = [TerrainType.POND] * (w * h)
@@ -76,3 +55,29 @@ def test_backward_compatible_1d():
     )
     assert path_1d == path_2d_unconstrained
     assert path_1d == [0, 1, 2, 3]
+
+
+def test_fuel_weight_step_limit_no_false_negative():
+    """
+    When fuel_weight > 0 causes a lower-fuel/higher-step Plain path to dominate an
+    intermediate cell (11) and then miss max_steps at the goal (19), A* must fall
+    back to unweighted 1D A* instead of falsely returning None.
+    """
+    w, h = 8, 8
+    grid = [TerrainType.POND] * (w * h)
+    for c in (0, 1, 2):
+        grid[c] = TerrainType.ROAD
+    for c in (9, 10, 11, 19):
+        grid[c] = TerrainType.PLAIN
+
+    game_map = GameMap(width=w, height=h, terrain_grid=grid)
+
+    path_unconstrained = find_shortest_path_a_star(
+        game_map, start_cell=0, goal_cell=19, max_steps=6, max_fuel=None, fuel_weight=2.0
+    )
+    assert path_unconstrained == [0, 1, 2, 11, 19]
+
+    path_constrained = find_shortest_path_a_star(
+        game_map, start_cell=0, goal_cell=19, max_steps=6, max_fuel=10, fuel_weight=2.0
+    )
+    assert path_constrained == [0, 1, 2, 11, 19]

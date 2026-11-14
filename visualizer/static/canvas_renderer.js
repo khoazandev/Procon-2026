@@ -39,7 +39,6 @@ class HexRenderer {
     this.board = null;
     this.roadStates = {};
     this.teamColors = {};
-    this.pulses = []; // Temporary pulse animations
   }
 
   setTeams(teams) {
@@ -84,11 +83,6 @@ class HexRenderer {
       x: cellId % this.width,
       y: Math.floor(cellId / this.width),
     };
-  }
-
-  xyToCellId(x, y) {
-    if (x < 0 || x >= this.width || y < 0 || y >= this.height) return null;
-    return y * this.width + x;
   }
 
   xyToCube(x, y) {
@@ -141,8 +135,6 @@ class HexRenderer {
 
     const terrainGrid = board.terrain_grid || [];
     const spots = board.spots || [];
-    const spotMap = {};
-    for (const s of spots) spotMap[s.cell_id] = s;
 
     // 1. Draw all hexes
     for (let cid = 0; cid < this.width * this.height; cid++) {

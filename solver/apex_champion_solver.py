@@ -20,7 +20,12 @@ class ApexChampionSolver:
     def __init__(self, mode: TacticalPlanMode = TacticalPlanMode.PLAN_ALPHA_BLITZ):
         self.mode = mode
 
-    def plan_day(self, engine: SimulationEngine, max_stops_per_patrol: Optional[int] = None) -> Dict[int, List[AgentAction]]:
+    def plan_day(
+        self,
+        engine: SimulationEngine,
+        max_stops_per_patrol: Optional[int] = None,
+        apply_positioning: bool = True,
+    ) -> Dict[int, List[AgentAction]]:
         game_map = engine.game_map
         max_steps = engine.steps_per_day[engine.current_day - 1]
         patrols = [a for a in engine.agents.values() if a.agent_type == AgentType.PATROL]
@@ -36,7 +41,7 @@ class ApexChampionSolver:
             match_days=engine.match_days,
             max_stops_per_patrol=max_stops_per_patrol,
         )
-        if self.mode == TacticalPlanMode.PLAN_AUTO_ADAPTIVE and max_stops_per_patrol is None:
+        if apply_positioning and self.mode == TacticalPlanMode.PLAN_AUTO_ADAPTIVE and max_stops_per_patrol is None:
             from solver.cross_day_positioner import CrossDayPositioner
             plan = CrossDayPositioner.extend_daily_plans(
                 game_map=game_map,

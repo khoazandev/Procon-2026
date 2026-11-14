@@ -1,13 +1,10 @@
 import argparse
 import sys
 import time
-import os
 
 if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
-from core.terrain import TerrainType
-from core.map import GameMap, UdonSpot
 from core.agent import AgentType, AgentState
 from mock_server.map_generator import generate_benchmark_map
 from mock_server.multi_team_engine import MultiTeamSimulationEngine

@@ -2,7 +2,7 @@ from typing import Dict, List
 from core.map import GameMap
 from core.coordinates import cell_id_to_xy, hex_distance
 from core.agent import AgentState, AgentAction, AgentActionType, AgentType
-from core.terrain import RoadState, TerrainType
+from core.terrain import RoadState
 from solver.pathfinding import find_shortest_path_a_star
 from mock_server.bots.base_bot import BaseArenaBot
 

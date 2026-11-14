@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from typing import Dict, List, Any
+from typing import Dict, List
 from core.map import GameMap
 from core.agent import AgentState, AgentAction
 from core.terrain import RoadState

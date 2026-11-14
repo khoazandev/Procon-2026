@@ -1,6 +1,6 @@
 import random
 from collections import deque
-from core.terrain import TerrainType, RoadState
+from core.terrain import TerrainType
 from core.map import GameMap, UdonSpot
 from core.coordinates import cell_id_to_xy, get_neighbors, xy_to_cell_id
 

@@ -1,4 +1,3 @@
-import pytest
 from core.map import GameMap, TerrainType, UdonSpot
 from core.agent import AgentState, AgentType, AgentAction, AgentActionType
 from solver.cross_day_positioner import CrossDayPositioner, AgentTerminalState
@@ -220,10 +219,7 @@ def test_cross_day_multi_day_full_cycle():
         base_plans=base_p1,
     )
     # Execute Day 1 actions
-    for act in ext_day1[2]:
-        engine.execute_agent_action(2, act)
-    for act in ext_day1[1]:
-        engine.execute_agent_action(1, act)
+    engine.simulate_day_discrete(ext_day1)
 
     assert 101 in engine.all_collected_chains
     engine.advance_day()
@@ -251,6 +247,38 @@ def test_forward_staging_preserves_fuel_reserve_on_large_tank():
     moves = CrossDayPositioner._plan_forward_staging(game_map, p_term, {99}, max_fuel=40)
     # Each plain move costs 1 fuel -> at most 4 moves so rem_fuel >= 16
     assert 1 <= len(moves) <= 4
+
+
+def test_long_day_post_refuel_scavenge_and_road_step_off():
+    terrain = [TerrainType.PLAIN] * 64
+    terrain[0] = TerrainType.ROAD
+    spots = {
+        3: UdonSpot(spot_id=3, cell_id=3, chain_id=1, max_stock=2, current_stock=2),
+        5: UdonSpot(spot_id=5, cell_id=5, chain_id=1, max_stock=2, current_stock=2),
+    }
+    game_map = GameMap(width=8, height=8, terrain_grid=terrain, spots=spots)
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=1, fuel=100, max_fuel=100),
+        1: AgentState(agent_id=1, agent_type=AgentType.REFUEL, cell_id=0, fuel=100, max_fuel=100),
+    }
+    base_plans = {
+        0: [AgentAction(AgentActionType.WAIT, wait_steps=1)],
+        1: [AgentAction(AgentActionType.WAIT, wait_steps=1)],
+    }
+    ext = CrossDayPositioner.extend_daily_plans(
+        game_map=game_map,
+        agents=agents,
+        current_day=1,
+        match_days=2,
+        steps_per_day=[80, 70],
+        base_plans=base_plans,
+        all_collected_chains={1},
+    )
+    # Patrol scavenges reachable spots on long day while keeping >= 22% fuel reserve for 70-step Day 2
+    assert any(a.action_type == AgentActionType.MOVE and a.target_cell_id == 3 for a in ext[0])
+    # Idle tanker starting on ROAD cell 0 steps off onto an adjacent PLAIN cell instead of parking on ROAD
+    assert any(a.action_type == AgentActionType.MOVE and a.target_cell_id in game_map.get_neighbors(0) for a in ext[1])
+
 
 
 

@@ -1,13 +1,13 @@
 import copy
 import time
-from typing import Dict, List, Any, Tuple, Optional
-from core.terrain import TerrainType, RoadState
+from typing import Dict, List, Any, Tuple
+from core.terrain import TerrainType
 from core.map import GameMap
 from core.agent import AgentType, AgentState, AgentAction, AgentActionType
 from core.traffic import TrafficTracker
-from core.simulator import SimulationEngine, MatchScore, simulate_day, pad_plan
+from core.simulator import SimulationEngine, simulate_day, pad_plan
 from core.match_cache import PreFlightValidator
-from mock_server.replay_manager import MatchReplay, ReplayManager
+from mock_server.replay_manager import MatchReplay
 
 TEAM_PALETTE = [
     "#38bdf8",  # Sky Blue (Apex)
@@ -241,6 +241,16 @@ class MultiTeamSimulationEngine:
             for r in results
         ]
 
+        fuel_limits = next(
+            (
+                a.max_fuel
+                for eng in self.team_engines.values()
+                for a in eng.agents.values()
+                if a.agent_type == AgentType.PATROL
+            ),
+            12,
+        )
+
         match_replay = MatchReplay(
             schema_version="1.0.0",
             match_id=self.match_id,
@@ -250,7 +260,7 @@ class MultiTeamSimulationEngine:
                 "height": self.base_map.height,
                 "num_days": self.match_days,
                 "steps_per_day": self.steps_per_day,
-                "fuel_limits": 12,
+                "fuel_limits": fuel_limits,
                 "busy_threshold": self.congestion_threshold,
                 "jammed_threshold": self.jam_threshold,
             },

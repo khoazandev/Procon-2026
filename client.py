@@ -11,31 +11,17 @@ from core.map import GameMap
 from core.agent import AgentState, AgentAction, AgentActionType
 from core.simulator import SimulationEngine, pad_plan, simulate_day
 from core.wire import apply_day, build_agents, encode_plan, parse_config
-from core.time_budget import TimeBudgetManager
-from core.match_cache import MatchStateCache, PreFlightValidator
+from core.match_cache import PreFlightValidator
 from solver.two_phase_orchestrator import TwoPhaseOrchestrator, DailyGoalEvaluator
 from solver.anytime_local_search import is_rank_improvement
 from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
 
 
 class ProconClient:
-    def __init__(
-        self,
-        server_timeout_sec: float = 2.0,
-        initial_rtt_ms: float = 100.0,
-        safety_buffer_ms: float = 300.0,
-        cache_dir: str = ".cache",
-    ):
+    def __init__(self):
         self.solver = ApexChampionSolver(TacticalPlanMode.PLAN_AUTO_ADAPTIVE)
         self.engine: Optional[SimulationEngine] = None
-        self.time_budget = TimeBudgetManager(
-            server_timeout_sec=server_timeout_sec,
-            initial_rtt_ms=initial_rtt_ms,
-            safety_buffer_ms=safety_buffer_ms,
-        )
         self.orchestrator = TwoPhaseOrchestrator(fast_solver=self.solver)
-        self.cache = MatchStateCache(cache_dir=cache_dir)
-        self.latest_payload: Optional[Dict[str, Any]] = None
 
     def setup_match(
         self,
@@ -97,7 +83,7 @@ class ProconClient:
         r = simulate_day(self.engine.game_map, self.engine.agents, padded, self._day_steps(), strict=True)
         return {aid: (r.cells[aid], r.fuels[aid]) for aid in sorted(self.engine.agents)}
 
-    def format_plan_to_json(self, plan, elapsed_ms=0.0):
+    def format_plan_to_json(self, plan):
         """Official action arrays (one list per agent, 0..5 = direction, <0 = wait)."""
         return json.dumps(self.to_wire(plan))
 
@@ -113,7 +99,7 @@ class ProconClient:
             aid: [AgentAction(action_type=AgentActionType.WAIT, wait_steps=max_steps)]
             for aid in self.engine.agents
         }
-        fallback_json = self.format_plan_to_json(fallback_plan, 0.0)
+        fallback_json = self.format_plan_to_json(fallback_plan)
         return fallback_json, fallback_plan
 
     def compute_phase_1(self) -> Tuple[str, Dict[int, List[AgentAction]], Dict[str, Any]]:
@@ -123,19 +109,24 @@ class ProconClient:
         """
         if self.engine is None:
             raise ValueError("Match has not been set up yet.")
-        self.time_budget.start_day()
         t0 = time.perf_counter()
-        plan_1 = self.orchestrator.run_phase_1(self.engine)
+        try:
+            plan_1 = self.orchestrator.run_phase_1(self.engine)
+        except Exception:
+            plan_1 = None
         p1_latency_ms = (time.perf_counter() - t0) * 1000.0
 
         max_steps = self.engine.steps_per_day[self.engine.current_day - 1]
-        valid1, _ = PreFlightValidator.validate_actions(
-            self.engine.game_map, self.engine.agents, plan_1, max_steps
-        )
-        if not valid1:
+        if not isinstance(plan_1, dict):
             _, plan_1 = self.generate_emergency_fallback_plan()
+        else:
+            valid1, _ = PreFlightValidator.validate_actions(
+                self.engine.game_map, self.engine.agents, plan_1, max_steps
+            )
+            if not valid1:
+                _, plan_1 = self.generate_emergency_fallback_plan()
 
-        plan1_json = self.format_plan_to_json(plan_1, p1_latency_ms)
+        plan1_json = self.format_plan_to_json(plan_1)
         all_met, chains_count, udons_count = DailyGoalEvaluator.evaluate(self.engine, plan_1)
 
         meta = {
@@ -170,25 +161,24 @@ class ProconClient:
         guard_sec = time.perf_counter() - t_guard
         final_chains, final_udons = base_score[1], base_score[2]
 
-        budget = (
-            time_budget_sec
-            if time_budget_sec is not None
-            else self.time_budget.get_remaining_budget()
-        )
+        budget = 1.0 if time_budget_sec is None else time_budget_sec
 
         if budget >= min_budget_sec:
             max_steps = self.engine.steps_per_day[self.engine.current_day - 1]
             t_p2_start = time.perf_counter()
             # Reserve room for the final guard (one more full simulation) after Phase 2 returns.
-            cand_plan_2 = self.orchestrator.run_phase_2(
-                self.engine,
-                time_budget_sec=budget,
-                base_plan=base_plan,
-                post_proc_reserve_sec=0.015 + 1.5 * guard_sec,
-            )
+            try:
+                cand_plan_2 = self.orchestrator.run_phase_2(
+                    self.engine,
+                    time_budget_sec=budget,
+                    base_plan=base_plan,
+                    post_proc_reserve_sec=0.015 + 1.5 * guard_sec,
+                )
+            except Exception:
+                cand_plan_2 = None
             p2_latency_ms = (time.perf_counter() - t_p2_start) * 1000.0
 
-            if cand_plan_2 is not None:
+            if isinstance(cand_plan_2, dict):
                 valid2, _ = PreFlightValidator.validate_actions(
                     self.engine.game_map, self.engine.agents, cand_plan_2, max_steps
                 )
@@ -202,7 +192,7 @@ class ProconClient:
                         final_chains, final_udons = c_score[1], c_score[2]
 
         plan2_json = (
-            self.format_plan_to_json(plan_2, p2_latency_ms)
+            self.format_plan_to_json(plan_2)
             if (plan_2 is not None and phase_2_improved)
             else None
         )

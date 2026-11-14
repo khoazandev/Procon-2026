@@ -10,6 +10,7 @@ def _find_1d_a_star(
     start_cell: int,
     goal_cell: int,
     max_steps: Optional[int] = None,
+    fuel_weight: float = 0.0,
 ) -> Optional[List[int]]:
     w = game_map.width
     h = game_map.height
@@ -25,12 +26,13 @@ def _find_1d_a_star(
         if max_steps is None or sc <= max_steps:
             return [start_cell, goal_cell]
 
-    frontier = [(start_h, 0, 0, start_cell)]
-    visited_costs = {start_cell: (0, 0)}
+    h_mult = min(1.0 + 2.0 * fuel_weight, 2.0 + fuel_weight) if fuel_weight > 0.0 else 1.0
+    frontier = [(start_h * h_mult, 0.0, 0, 0, start_cell)]
+    visited_costs = {start_cell: (0.0, 0, 0)}
     came_from = {}
 
     while frontier:
-        f, cost, fuel, curr = heapq.heappop(frontier)
+        _, obj, cost, fuel, curr = heapq.heappop(frontier)
 
         if curr == goal_cell:
             path = [curr]
@@ -40,8 +42,8 @@ def _find_1d_a_star(
             path.reverse()
             return path
 
-        best_cost, best_fuel = visited_costs.get(curr, (999999, 999999))
-        if cost > best_cost or (cost == best_cost and fuel > best_fuel):
+        best_obj, best_cost, best_fuel = visited_costs.get(curr, (1e18, 999999, 999999))
+        if (obj, cost, fuel) > (best_obj, best_cost, best_fuel):
             continue
 
         if max_steps is not None and cost >= max_steps:
@@ -54,6 +56,7 @@ def _find_1d_a_star(
         if max_steps is not None and new_cost > max_steps:
             continue
         new_fuel = fuel + curr_fuel
+        new_obj = new_cost + fuel_weight * new_fuel
         cx, cy = cell_id_to_xy(curr, w)
 
         for nx, ny in get_neighbors(cx, cy, w, h):
@@ -65,11 +68,12 @@ def _find_1d_a_star(
             if max_steps is not None and new_cost + nh > max_steps:
                 continue
 
-            prev_cost, prev_fuel = visited_costs.get(nid, (999999, 999999))
-            if new_cost < prev_cost or (new_cost == prev_cost and new_fuel < prev_fuel):
-                visited_costs[nid] = (new_cost, new_fuel)
+            prev = visited_costs.get(nid, (1e18, 999999, 999999))
+            cand = (new_obj, new_cost, new_fuel)
+            if cand < prev:
+                visited_costs[nid] = cand
                 came_from[nid] = curr
-                heapq.heappush(frontier, (new_cost + nh, new_cost, new_fuel, nid))
+                heapq.heappush(frontier, (new_obj + nh * h_mult, new_obj, new_cost, new_fuel, nid))
 
     return None
 
@@ -80,6 +84,7 @@ def find_shortest_path_a_star(
     goal_cell: int,
     max_steps: Optional[int] = None,
     max_fuel: Optional[int] = None,
+    fuel_weight: float = 0.0,
 ) -> Optional[List[int]]:
     if start_cell == goal_cell:
         return [start_cell]
@@ -87,8 +92,10 @@ def find_shortest_path_a_star(
     if max_fuel is not None and max_fuel <= 0:
         return None
 
-    # Fast path: run 1D step-optimal (fuel-tie-broken) A* first
-    path_1d = _find_1d_a_star(game_map, start_cell, goal_cell, max_steps=max_steps)
+    # Fast path: run 1D step-optimal (or fuel-weighted) A* first
+    path_1d = _find_1d_a_star(game_map, start_cell, goal_cell, max_steps=max_steps, fuel_weight=fuel_weight)
+    if path_1d is None and fuel_weight > 0.0 and max_steps is not None:
+        path_1d = _find_1d_a_star(game_map, start_cell, goal_cell, max_steps=max_steps, fuel_weight=0.0)
     if max_fuel is None or path_1d is None:
         return path_1d
 
@@ -112,7 +119,7 @@ def find_shortest_path_a_star(
     frontier = [(start_h, 0, 0, start_cell, [start_cell])]
 
     while frontier:
-        f_score, steps_so_far, fuel_so_far, curr, path = heapq.heappop(frontier)
+        _, steps_so_far, fuel_so_far, curr, path = heapq.heappop(frontier)
 
         if curr == goal_cell:
             return path

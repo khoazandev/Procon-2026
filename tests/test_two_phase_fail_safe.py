@@ -1,65 +1,5 @@
 import time
-import pytest
-from core.time_budget import TimeBudgetManager
-
-
-def test_time_budget_manager_initialization_and_ema():
-    mgr = TimeBudgetManager(server_timeout_sec=2.0, initial_rtt_ms=100.0, safety_buffer_ms=300.0)
-    assert mgr.rtt_ms == 100.0
-
-    # Record sample of 50ms with alpha=0.3
-    # New RTT = 0.3 * 50 + 0.7 * 100 = 15 + 70 = 85.0
-    new_rtt = mgr.record_rtt_sample(50.0)
-    assert pytest.approx(new_rtt, 0.01) == 85.0
-
-
-def test_time_budget_half_rtt_and_safe_deadline():
-    mgr = TimeBudgetManager(server_timeout_sec=2.0, initial_rtt_ms=100.0, safety_buffer_ms=300.0)
-    t0 = time.perf_counter()
-    mgr.start_day()
-
-    deadline = mgr.get_safe_deadline()
-    # Half-rtt offset = 50ms (0.05s)
-    # Safety buffer + RTT = 300ms + 100ms = 400ms (0.4s)
-    # Expected deadline approx t0 - 0.05 + 2.0 - 0.4 = t0 + 1.55s
-    assert deadline < t0 + 2.0
-    assert deadline > t0 + 1.0
-
-    # Check remaining budget
-    budget = mgr.get_remaining_budget()
-    assert budget > 1.4
-
-
-def test_time_budget_multiple_ema_updates():
-    mgr = TimeBudgetManager(server_timeout_sec=2.0, initial_rtt_ms=100.0, alpha=0.3)
-    # sample 1: 50ms -> 0.3*50 + 0.7*100 = 85.0
-    mgr.record_rtt_sample(50.0)
-    # sample 2: 200ms -> 0.3*200 + 0.7*85 = 60 + 59.5 = 119.5
-    rtt2 = mgr.record_rtt_sample(200.0)
-    assert pytest.approx(rtt2, 0.01) == 119.5
-
-
-def test_time_budget_auto_start_day():
-    mgr = TimeBudgetManager(server_timeout_sec=2.0, initial_rtt_ms=100.0, safety_buffer_ms=300.0)
-    assert not mgr.day_started
-    deadline = mgr.get_safe_deadline()
-    assert mgr.day_started
-    assert deadline > 0.0
-
-
-def test_time_budget_custom_timestamp_and_exhaustion():
-    mgr = TimeBudgetManager(server_timeout_sec=1.0, initial_rtt_ms=100.0, safety_buffer_ms=300.0)
-    # Calibrate with a timestamp far in the past
-    mgr.start_day(server_start_timestamp=time.perf_counter() - 10.0)
-    assert mgr.get_remaining_budget() == 0.0
-
-
-# ============================================================================
-# Task 2: MatchStateCache and PreFlightValidator Tests
-# ============================================================================
-import os
-import shutil
-from core.match_cache import MatchStateCache, PreFlightValidator
+from core.match_cache import PreFlightValidator
 from core.terrain import TerrainType
 from core.map import GameMap
 from core.agent import AgentState, AgentType, AgentAction, AgentActionType
@@ -311,8 +251,8 @@ def test_client_two_phase_execution_flow():
     assert meta2["chains_count"] >= 1
 
 
-def test_client_phase_2_rejects_non_improving_overwrite(tmp_path):
-    client = ProconClient(cache_dir=str(tmp_path))
+def test_client_phase_2_rejects_non_improving_overwrite():
+    client = ProconClient()
     game_map = GameMap(
         width=10,
         height=10,
@@ -432,9 +372,7 @@ def test_daily_goal_evaluator_fidelity():
 
     # Ground-truth execution on SimulationEngine
     gt_engine_partial = copy.deepcopy(engine_partial)
-    for act in partial_plan[0]:
-        gt_engine_partial.current_step = gt_engine_partial.agents[0].busy_until_step
-        gt_engine_partial.execute_agent_action(0, act)
+    gt_engine_partial.simulate_day_discrete(partial_plan)
     gt_score_partial = gt_engine_partial.calculate_scores()
 
     assert eval_complete is False, "Partial plan should not report all chains met"
@@ -463,16 +401,9 @@ def test_daily_goal_evaluator_fidelity():
 
     eval_complete_f, eval_chains_f, eval_udons_f = DailyGoalEvaluator.evaluate(engine_full, full_plan)
 
-    # Ground-truth execution on SimulationEngine with Refuel prioritisation
+    # Ground-truth execution on SimulationEngine
     gt_engine_full = copy.deepcopy(engine_full)
-    sorted_aids = sorted(
-        full_plan.keys(),
-        key=lambda aid: 0 if gt_engine_full.agents[aid].agent_type == AgentType.REFUEL else 1,
-    )
-    for aid in sorted_aids:
-        for act in full_plan[aid]:
-            gt_engine_full.current_step = gt_engine_full.agents[aid].busy_until_step
-            gt_engine_full.execute_agent_action(aid, act)
+    gt_engine_full.simulate_day_discrete(full_plan)
     gt_score_full = gt_engine_full.calculate_scores()
 
     assert eval_complete_f is True, "Full plan should report all available chains met"

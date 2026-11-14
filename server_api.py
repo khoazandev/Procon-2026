@@ -7,6 +7,23 @@ class PlanRejected(Exception):
     pass
 
 
+def login_vn(base_url, username, password, client=None):
+    """Authenticate against the VN team-manager portal (/manager/api/team/signin) and return JWT."""
+    own = client is None
+    http = client or httpx.Client(base_url=base_url, timeout=5.0)
+    try:
+        r = http.post("/manager/api/team/signin", json={"account": username, "password": password})
+        r.raise_for_status()
+        data = r.json() if r.content else {}
+        token = data.get("token") or data.get("access_token")
+        if not token:
+            raise ValueError("VN login response did not include a token")
+        return token
+    finally:
+        if own:
+            http.close()
+
+
 class _Http:
     min_interval = 0.25  # <= 4 req/s (Q42 allows ~5)
 
@@ -58,10 +75,25 @@ class JPServer(_Http):
 class VNServer(_Http):
     """Procon Vietnam practice/match server (hexudon.hairbui76.id.vn, openapi in official/vn/)."""
 
-    def __init__(self, base_url, token, game_id, practice=False, client=None):
+    _ACTION_PATHS = {
+        "live": "/api/game/actions",
+        "practice": "/api/game/practice/actions",
+        "competitive": "/api/game/competitive/actions",
+    }
+
+    def __init__(self, base_url, token, game_id, mode=None, practice=False, competitive=False, client=None):
         super().__init__(base_url, client)
         self.http.headers["Authorization"] = f"Bearer {token}"
-        self.game_id, self.practice = game_id, practice
+        if mode is None:
+            if practice and competitive:
+                raise ValueError("cannot set both practice=True and competitive=True")
+            mode = "competitive" if competitive else ("practice" if practice else "live")
+        if mode not in self._ACTION_PATHS:
+            raise ValueError(f"Unknown VN mode: {mode!r}")
+        self.game_id = game_id
+        self.mode = mode
+        self.practice = mode == "practice"
+        self.competitive = mode == "competitive"
 
     def _get(self, path):
         return self._send("GET", path, params={"game_id": self.game_id})
@@ -76,8 +108,25 @@ class VNServer(_Http):
         return self._get("/api/game/day")
 
     def submit_plan(self, day, actions):
-        path = "/api/game/practice/actions" if self.practice else "/api/game/actions"
-        return self._send("POST", path, body={"game_id": self.game_id, "day": day, "actions": actions})
+        path = self._ACTION_PATHS[self.mode]
+        res = self._send("POST", path, body={"game_id": self.game_id, "day": day, "actions": actions})
+        if isinstance(res, dict) and (
+            res.get("valid") is False
+            or res.get("accepted") is False
+            or res.get("ok") is False
+            or res.get("revision", 0) < 0
+        ):
+            raise PlanRejected(str(res))
+        return res
 
     def get_result(self):
         return self._get("/api/game/result")
+
+    def get_replay(self):
+        return self._get("/api/game/replay")
+
+    def get_actions(self):
+        return self._get("/api/game/actions")
+
+    def reset_practice(self):
+        return self._send("POST", "/api/game/practice/reset", body={"game_id": self.game_id})

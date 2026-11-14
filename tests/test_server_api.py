@@ -1,7 +1,7 @@
 import json
 import httpx
 import pytest
-from server_api import JPServer, PlanRejected, VNServer
+from server_api import JPServer, PlanRejected, VNServer, login_vn
 
 
 def recorder(responses):
@@ -56,3 +56,72 @@ def test_vn_practice_mode_uses_practice_endpoint():
     api.min_interval = 0
     api.submit_plan(0, [[-4]])
     assert calls[0][1] == "/api/game/practice/actions"
+
+
+def test_vn_competitive_and_explicit_modes():
+    calls, h = recorder({})
+    c = httpx.Client(base_url="http://v", transport=httpx.MockTransport(h))
+    api_comp = VNServer("http://v", "jwt", "g1", competitive=True, client=c)
+    api_comp.min_interval = 0
+    api_comp.submit_plan(1, [[-5]])
+    assert api_comp.mode == "competitive" and api_comp.competitive is True
+    assert calls[-1][1] == "/api/game/competitive/actions"
+
+    api_mode = VNServer("http://v", "jwt", "g1", mode="practice", client=c)
+    api_mode.min_interval = 0
+    api_mode.submit_plan(0, [[-5]])
+    assert api_mode.practice is True
+    assert calls[-1][1] == "/api/game/practice/actions"
+
+    with pytest.raises(ValueError):
+        VNServer("http://v", "jwt", "g1", mode="bogus", client=c)
+    with pytest.raises(ValueError):
+        VNServer("http://v", "jwt", "g1", practice=True, competitive=True, client=c)
+
+
+def test_vn_replay_actions_and_reset_practice():
+    calls, h = recorder({
+        ("GET", "/api/game/replay"): (200, {"days": []}),
+        ("GET", "/api/game/actions"): (200, {"actions": []}),
+        ("POST", "/api/game/practice/reset"): (200, {"ok": True}),
+    })
+    api = VNServer("http://v", "jwt", "g1", mode="practice",
+                   client=httpx.Client(base_url="http://v", transport=httpx.MockTransport(h)))
+    api.min_interval = 0
+    assert api.get_replay() == {"days": []}
+    assert api.get_actions() == {"actions": []}
+    assert api.reset_practice() == {"ok": True}
+    assert [(m, p, q, b) for m, p, q, _, b in calls] == [
+        ("GET", "/api/game/replay", {"game_id": "g1"}, b""),
+        ("GET", "/api/game/actions", {"game_id": "g1"}, b""),
+        ("POST", "/api/game/practice/reset", {}, {"game_id": "g1"}),
+    ]
+
+
+@pytest.mark.parametrize("bad_body", [
+    {"valid": False, "detail": "step overrun"},
+    {"accepted": False},
+    {"ok": False},
+    {"revision": -1},
+])
+def test_vn_submit_plan_rejection_raises(bad_body):
+    _, h = recorder({("POST", "/api/game/actions"): (200, bad_body)})
+    api = VNServer("http://v", "jwt", "g1",
+                   client=httpx.Client(base_url="http://v", transport=httpx.MockTransport(h)))
+    api.min_interval = 0
+    with pytest.raises(PlanRejected):
+        api.submit_plan(0, [[-5]])
+
+
+def test_login_vn_authenticates_and_extracts_jwt():
+    calls, h = recorder({("POST", "/manager/api/team/signin"): (200, {"id": 1, "token": "mock-jwt-xyz"})})
+    c = httpx.Client(base_url="http://v", transport=httpx.MockTransport(h))
+    tok = login_vn("http://v", "team_alpha", "secret_alpha", client=c)
+    assert tok == "mock-jwt-xyz"
+    assert calls[0][0] == "POST" and calls[0][1] == "/manager/api/team/signin"
+    assert calls[0][4] == {"account": "team_alpha", "password": "secret_alpha"}
+
+    _, h_empty = recorder({("POST", "/manager/api/team/signin"): (200, {"id": 1})})
+    c_empty = httpx.Client(base_url="http://v", transport=httpx.MockTransport(h_empty))
+    with pytest.raises(ValueError):
+        login_vn("http://v", "team_alpha", "secret_alpha", client=c_empty)

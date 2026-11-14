@@ -52,9 +52,12 @@ def build_agents(starts, kinds, fuel_limit):
 def apply_day(game_map, agents, data):
     for i, a in enumerate(data["agents"]):
         st = agents[i]
-        st.agent_type, st.cell_id, st.fuel = AgentType(a["kind"]), a["pos"], a["fuel"]
+        if "kind" in a:
+            st.agent_type = AgentType(a["kind"])
+        st.cell_id, st.fuel = a["pos"], a["fuel"]
         st.reset_daily()
     game_map.road_states = {t["pos"]: RoadState(t["status"]) for t in data.get("traffics", [])}
+    game_map.others = list(data.get("others", []))
     game_map.reset_daily_stocks()
     return int(data["day"])
 

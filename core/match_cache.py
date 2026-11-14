@@ -1,24 +1,7 @@
-import os
-import json
-from pathlib import Path
-from typing import Dict, List, Tuple, Optional, Any
+from typing import Dict, List, Tuple
 from core.map import GameMap
-from core.agent import AgentState, AgentType, AgentAction, AgentActionType
+from core.agent import AgentState, AgentAction
 
-
-class MatchStateCache:
-    """Manages offline JSON state persistence for fail-safe recovery."""
-
-    def __init__(self, cache_dir: str = ".cache"):
-        self.cache_path = Path(cache_dir)
-        self.cache_path.mkdir(parents=True, exist_ok=True)
-
-    def save_state(self, match_id: int, day: int, state_payload: Dict[str, Any]) -> str:
-        """Saves turn state payload to a local JSON file."""
-        filepath = self.cache_path / f"match_{match_id}_day_{day}.json"
-        with open(filepath, "w", encoding="utf-8") as f:
-            json.dump(state_payload, f, indent=2)
-        return str(filepath)
 
 class PreFlightValidator:
     """

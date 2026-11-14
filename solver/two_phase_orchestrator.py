@@ -59,21 +59,13 @@ class DailyGoalEvaluator:
 
     @staticmethod
     def _simulate(engine: SimulationEngine, plan: Dict[int, List[AgentAction]]) -> Tuple[set, int]:
-        sim_map = copy.deepcopy(engine.game_map)
-        sim_agents = copy.deepcopy(engine.agents)
+        from core.simulator import simulate_day
         max_day_steps = engine.steps_per_day[engine.current_day - 1]
-        sim_engine = SimulationEngine(
-            game_map=sim_map,
-            agents=sim_agents,
-            match_days=1,
-            steps_per_day=[max_day_steps],
-        )
-        sim_engine.all_collected_chains = copy.copy(engine.all_collected_chains)
-        sim_engine.simulate_day_discrete(plan, max_day_steps=max_day_steps)
-        collected_chains = set()
-        for a in sim_agents.values():
+        res = simulate_day(engine.game_map, engine.agents, plan, max_day_steps, strict=False)
+        collected_chains = set(res.chains)
+        for a in engine.agents.values():
             collected_chains.update(a.daily_collected_chains)
-        return collected_chains, sim_engine.total_udons_collected
+        return collected_chains, engine.total_udons_collected + res.udons
 
     @staticmethod
     def evaluate(
@@ -112,9 +104,14 @@ class TwoPhaseOrchestrator:
     def run_phase_1(self, engine: SimulationEngine, max_stops_per_patrol: Optional[int] = None) -> Dict[int, List[AgentAction]]:
         """Instant sub-millisecond execution for Safety Lock."""
         try:
-            base_plan = self.fast_solver.plan_day(engine, max_stops_per_patrol=max_stops_per_patrol)
+            base_plan = self.fast_solver.plan_day(
+                engine, max_stops_per_patrol=max_stops_per_patrol, apply_positioning=False
+            )
         except TypeError:
-            base_plan = self.fast_solver.plan_day(engine)
+            try:
+                base_plan = self.fast_solver.plan_day(engine, max_stops_per_patrol=max_stops_per_patrol)
+            except TypeError:
+                base_plan = self.fast_solver.plan_day(engine)
         return CrossDayPositioner.extend_daily_plans(
             game_map=engine.game_map,
             agents=engine.agents,
@@ -170,7 +167,7 @@ class TwoPhaseOrchestrator:
                 )
             max_steps = engine.steps_per_day[engine.current_day - 1]
             default_reserve = (
-                min(0.25, max(0.02, time_budget_sec * 0.25))
+                min(0.16, max(0.05 if max_steps > 64 else 0.02, time_budget_sec * 0.12))
                 if time_budget_sec >= 0.08
                 else (0.015 if time_budget_sec >= 0.04 else 0.0)
             )
@@ -192,67 +189,22 @@ class TwoPhaseOrchestrator:
                 refuels = [a for a in engine.agents.values() if a.agent_type == AgentType.REFUEL]
                 # Frozen patrols rely on today's base refuel schedule: keep it untouched.
                 if refuels and not getattr(optimizer, "last_frozen_ids", set()):
+                    from solver.anytime_local_search import build_refuel_locked_prefixes
                     last_splits = getattr(optimizer, "last_splits", {}) or {}
-                    locked_prefixes = {}
+                    locked_prefixes = dict(getattr(optimizer, "last_locked_prefixes", {}) or {})
                     if last_splits:
-                        for r in refuels:
-                            rc = r.cell_id
-                            rs = 0
-                            r_acts = base_plan.get(r.agent_id, [])
-                            matched_pids = set()
-                            target_cell = r.cell_id
-                            target_step = 0
-                            # Trace r's trajectory in base_plan to see which split patrols it serviced
-                            step_cell = {0: rc}
-                            for act in r_acts:
-                                if rs >= max_steps:
-                                    break
-                                if act.action_type == AgentActionType.WAIT:
-                                    w_st = act.wait_steps if act.wait_steps > 0 else 1
-                                    nxt_s = min(max_steps, rs + w_st)
-                                    for st in range(rs + 1, nxt_s + 1):
-                                        step_cell[st] = rc
-                                    rs = nxt_s
-                                elif act.action_type == AgentActionType.MOVE and act.target_cell_id is not None:
-                                    cst = engine.game_map.get_movement_cost(rc).steps
-                                    nxt_s = min(max_steps, rs + cst)
-                                    for st in range(rs + 1, min(max_steps, rs + cst - 1) + 1):
-                                        step_cell[st] = rc
-                                    rc = act.target_cell_id
-                                    rs = nxt_s
-                                    step_cell[rs] = rc
-                            for st in range(rs + 1, max_steps + 1):
-                                step_cell[st] = rc
-                            for pid, (ref_c, meet_s) in last_splits.items():
-                                if step_cell.get(meet_s) == ref_c:
-                                    matched_pids.add(pid)
-                                    if meet_s >= target_step:
-                                        target_step = meet_s
-                                        target_cell = ref_c
-                            if matched_pids:
-                                pref_acts = []
-                                cur_c = r.cell_id
-                                cur_s = 0
-                                for act in r_acts:
-                                    if cur_s >= target_step:
-                                        break
-                                    if act.action_type == AgentActionType.WAIT:
-                                        w_st = act.wait_steps if act.wait_steps > 0 else 1
-                                        take = min(w_st, target_step - cur_s)
-                                        pref_acts.append(AgentAction(AgentActionType.WAIT, wait_steps=take))
-                                        cur_s += take
-                                    elif act.action_type == AgentActionType.MOVE and act.target_cell_id is not None:
-                                        cst = engine.game_map.get_movement_cost(cur_c).steps
-                                        if cur_s + cst <= target_step:
-                                            pref_acts.append(act)
-                                            cur_s += cst
-                                            cur_c = act.target_cell_id
-                                        else:
-                                            break
-                                if cur_s < target_step:
-                                    pref_acts.append(AgentAction(AgentActionType.WAIT, wait_steps=target_step - cur_s))
-                                    cur_s = target_step
-                                locked_prefixes[r.agent_id] = (pref_acts, target_cell, target_step, matched_pids)
+                        missing_refuels = [r for r in refuels if r.agent_id not in locked_prefixes]
+                        if missing_refuels:
+                            locked_prefixes.update(
+                                build_refuel_locked_prefixes(
+                                    engine.game_map,
+                                    missing_refuels,
+                                    base_plan,
+                                    last_splits,
+                                    max_steps,
+                                    getattr(optimizer, "_last_split_checkpoints", None),
+                                )
+                            )
                     try:
                         refuel_plans = plan_dynamic_intercepts(
                             game_map=engine.game_map,
@@ -281,6 +233,63 @@ class TwoPhaseOrchestrator:
                     base_plans=full_cand,
                     all_collected_chains=engine.all_collected_chains,
                 )
+                if refuels and max_steps > 64 and not getattr(optimizer, "last_frozen_ids", set()):
+                    from core.simulator import simulate_day
+                    from core.match_cache import PreFlightValidator
+                    from solver.anytime_local_search import build_refuel_locked_prefixes
+                    sim_ext = simulate_day(engine.game_map, engine.agents, extended, max_steps, strict=False, record_trace=True)
+                    r_ids = [r.agent_id for r in refuels]
+                    post_ckpts = {}
+                    post_splits = {}
+                    for p in patrols:
+                        pid = p.agent_id
+                        prev_f = p.fuel
+                        hits = []
+                        for t_idx, snap in enumerate(sim_ext.trace, start=1):
+                            pc_t, pf_t = snap[pid]
+                            prev_c = p.cell_id if t_idx == 1 else sim_ext.trace[t_idx - 2][pid][0]
+                            if (
+                                pf_t == p.max_fuel
+                                and (prev_f < p.max_fuel or pc_t != prev_c)
+                                and any(snap[rid][0] == pc_t for rid in r_ids)
+                            ):
+                                hits.append((pc_t, t_idx))
+                            prev_f = pf_t
+                        if hits:
+                            post_ckpts[pid] = hits
+                            post_splits[pid] = hits[-1]
+                    post_locked = dict(locked_prefixes)
+                    if post_splits:
+                        post_locked.update(
+                            build_refuel_locked_prefixes(
+                                engine.game_map, refuels, extended, post_splits, max_steps, post_ckpts
+                            )
+                        )
+                    try:
+                        refuel_plans_2 = plan_dynamic_intercepts(
+                            game_map=engine.game_map,
+                            refuels=refuels,
+                            patrols=patrols,
+                            patrol_plans=extended,
+                            max_steps=max_steps,
+                            locked_prefixes=post_locked,
+                        )
+                        ext2 = dict(extended)
+                        ext2.update(refuel_plans_2)
+                        ext3 = CrossDayPositioner.extend_daily_plans(
+                            game_map=engine.game_map,
+                            agents=engine.agents,
+                            current_day=engine.current_day,
+                            match_days=engine.match_days,
+                            steps_per_day=engine.steps_per_day,
+                            base_plans=ext2,
+                            all_collected_chains=engine.all_collected_chains,
+                        )
+                        ok3, _ = PreFlightValidator.validate_actions(engine.game_map, engine.agents, ext3, max_steps)
+                        if ok3:
+                            extended = ext3
+                    except Exception:
+                        pass
                 improved_plan_container[0] = extended
 
         worker_thread = threading.Thread(target=worker_target, daemon=True)

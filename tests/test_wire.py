@@ -54,3 +54,58 @@ def test_apply_day_reads_positions_fuel_and_traffic():
     assert day == 2
     assert (agents[0].cell_id, agents[0].fuel, agents[1].agent_type) == (4, 7, AgentType.REFUEL)
     assert gm.road_states[1] == RoadState.JAM
+
+
+def test_apply_day_syncs_kind_on_reconnect_and_tolerates_missing_kind():
+    gm, starts, params = parse_config(load("official/jp/maps/example_config.json"))
+    # Suppose client reconnected mid-match with local guess [0, 0, 0], but server had [1, 0, 1]
+    agents = build_agents(starts, [0, 0, 0], params.fuel_limit)
+    apply_day(gm, agents, {
+        "day": 1,
+        "agents": [
+            {"kind": 1, "pos": 10, "fuel": 0},
+            {"kind": 0, "pos": 11, "fuel": 9},
+            {"kind": 1, "pos": 12, "fuel": 0},
+        ],
+    })
+    assert agents[0].agent_type == AgentType.REFUEL
+    assert agents[1].agent_type == AgentType.PATROL
+    assert agents[2].agent_type == AgentType.REFUEL
+
+    # If a partial payload omits "kind", existing agent_type is preserved without error
+    apply_day(gm, agents, {
+        "day": 2,
+        "agents": [
+            {"pos": 20, "fuel": 0},
+            {"pos": 21, "fuel": 8},
+            {"pos": 22, "fuel": 0},
+        ],
+    })
+    assert agents[0].agent_type == AgentType.REFUEL
+    assert agents[1].agent_type == AgentType.PATROL
+    assert agents[2].agent_type == AgentType.REFUEL
+
+
+def test_apply_day_preserves_opponent_others():
+    gm, starts, params = parse_config(load("official/jp/maps/example_config.json"))
+    agents = build_agents(starts, [0, 1, 0], params.fuel_limit)
+    rivals = [{"kind": 0, "pos": 33, "fuel": 11}, {"kind": 1, "pos": 44, "fuel": 0}]
+    apply_day(gm, agents, {
+        "day": 0,
+        "others": rivals,
+        "agents": [
+            {"kind": 0, "pos": starts[0], "fuel": 12},
+            {"kind": 1, "pos": starts[1], "fuel": 0},
+            {"kind": 0, "pos": starts[2], "fuel": 12},
+        ],
+    })
+    assert gm.others == rivals
+    apply_day(gm, agents, {
+        "day": 1,
+        "agents": [
+            {"kind": 0, "pos": starts[0], "fuel": 12},
+            {"kind": 1, "pos": starts[1], "fuel": 0},
+            {"kind": 0, "pos": starts[2], "fuel": 12},
+        ],
+    })
+    assert gm.others == []

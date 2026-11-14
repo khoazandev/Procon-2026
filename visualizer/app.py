@@ -1,23 +1,18 @@
 import os
-import copy
 import time
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
-from core.map import GameMap, UdonSpot
-from core.agent import AgentType, AgentState, AgentActionType
-from core.terrain import TerrainType, RoadState
+from core.agent import AgentType, AgentState
 from mock_server.map_generator import generate_benchmark_map
 from mock_server.multi_team_engine import MultiTeamSimulationEngine
 from mock_server.replay_manager import MatchReplay, ReplayManager
 from mock_server.bots import (
-    BaseArenaBot,
     RandomWalkBot,
     GreedyCollectorBot,
     AStarHeuristicBot,
-    ApexCloneBot,
 )
 from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
 from solver.baseline_solver import BaselineSolver
@@ -32,8 +27,6 @@ AVAILABLE_BOTS = {
     "random_walk": ("🎲 Đối Thủ Nhiễu Loạn (Random Walk Bot)", lambda: RandomWalkBot("RandomBot")),
     "greedy_baseline": ("⚡ Đối Thủ Tham Lam Cơ Bản", BaselineSolver),
 }
-
-AVAILABLE_SOLVERS = AVAILABLE_BOTS
 
 class GenerateMapRequest(BaseModel):
     width: int = 16
@@ -227,12 +220,6 @@ def api_run_all_match(match_id: str):
         ],
         "road_states": road_states,
     }
-
-@app.get("/matches/{match_id}")
-def get_official_match_config(match_id: str):
-    if match_id not in active_matches:
-        return {"error": "Match not found", "status": 404}
-    return active_matches[match_id]["initial_map"]
 
 # Mount static web assets
 static_dir = os.path.join(os.path.dirname(__file__), "static")

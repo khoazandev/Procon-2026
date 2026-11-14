@@ -1,5 +1,4 @@
 import random
-import pytest
 from fastapi.testclient import TestClient
 
 from core.terrain import TerrainType, RoadState
@@ -35,7 +34,7 @@ def test_final_day_daily_unique_chains_sum_accumulation():
     engine = SimulationEngine(game_map, agents, match_days=2, steps_per_day=[10, 10])
 
     # Day 1: Collect chain 0 at cell 1
-    engine.execute_agent_action(0, AgentAction(AgentActionType.MOVE, target_cell_id=1))
+    engine.simulate_day_discrete({0: [AgentAction(AgentActionType.MOVE, target_cell_id=1)]})
     score_day1_live = engine.calculate_scores()
     assert score_day1_live.unique_chains_total == 1
     assert score_day1_live.daily_unique_chains_sum == 1
@@ -44,11 +43,11 @@ def test_final_day_daily_unique_chains_sum_accumulation():
     engine.advance_day()
     assert engine.current_day == 2
 
-    # Day 2 (Final Day): Collect chain 1 at cell 2 (without calling advance_to_next_day afterwards)
-    engine.execute_agent_action(0, AgentAction(AgentActionType.MOVE, target_cell_id=2))
+    # Day 2 (Final Day): Move 1 -> 2 collects chain 0 at t=1 (departing cell 1) and chain 1 at t=2
+    engine.simulate_day_discrete({0: [AgentAction(AgentActionType.MOVE, target_cell_id=2)]})
     score_final = engine.calculate_scores()
     assert score_final.unique_chains_total == 2
-    assert score_final.daily_unique_chains_sum == 2  # 1 (Day 1) + 1 (Day 2) = 2!
+    assert score_final.daily_unique_chains_sum == 3  # 1 (Day 1) + 2 (Day 2: chains 0 & 1)
 
 
 def test_multi_patrol_high_stock_spot_harvesting():

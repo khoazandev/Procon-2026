@@ -1,13 +1,9 @@
-import time
-import pytest
 from core.terrain import TerrainType
 from core.map import GameMap, UdonSpot
 from core.agent import AgentType, AgentState, AgentAction, AgentActionType
 from core.simulator import SimulationEngine
 from core.match_cache import PreFlightValidator
-from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
 from solver.two_phase_orchestrator import TwoPhaseOrchestrator, DailyGoalEvaluator
-from solver.anytime_local_search import AnytimeLocalSearchOptimizer, precompute_distance_matrix
 
 
 def test_phase_1_multi_stop_unlocked_and_fuel_constrained():

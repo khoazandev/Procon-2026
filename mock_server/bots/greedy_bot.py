@@ -1,5 +1,5 @@
 from collections import deque
-from typing import Dict, List, Optional
+from typing import Dict, List
 from core.map import GameMap
 from core.coordinates import cell_id_to_xy, hex_distance
 from core.agent import AgentState, AgentAction, AgentActionType, AgentType

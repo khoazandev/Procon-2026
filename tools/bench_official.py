@@ -35,7 +35,9 @@ class LivePipeline:
 
 def run_map(config, teams=10, budget_sec=2.0):
     gm, starts, params = parse_config(config)
-    roles = allocate_fleet_roles(gm, dict(enumerate(starts)))
+    roles = allocate_fleet_roles(
+        gm, dict(enumerate(starts)), day_steps=params.day_steps, fuel_limit=params.fuel_limit
+    )
     kinds = [int(roles[i]) for i in range(len(starts))]
     ids = [f"T{i}" for i in range(teams)]
     eng = MultiTeamSimulationEngine(

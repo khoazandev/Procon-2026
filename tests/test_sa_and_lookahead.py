@@ -58,9 +58,9 @@ def _plain_map(w, h, spots):
     return GameMap(width=w, height=h, terrain_grid=[TerrainType.PLAIN] * (w * h), spots=spots)
 
 
-def test_fast_team_score_matches_exact_simulation_without_refuel():
+def test_walk_tour_matches_exact_simulation_without_refuel():
     from solver.anytime_local_search import (
-        precompute_distance_matrix, reconstruct_plan_from_tour, evaluate_team_score, fast_team_score,
+        precompute_distance_matrix, reconstruct_plan_from_tour, evaluate_team_score, walk_tour,
     )
     spots = {
         2: UdonSpot(spot_id=0, cell_id=2, chain_id=0, max_stock=1, current_stock=1),
@@ -76,21 +76,24 @@ def test_fast_team_score_matches_exact_simulation_without_refuel():
     tours = {1: [0, 2, 4], 2: [20, 22]}
     plans = {pid: reconstruct_plan_from_tour(pid, t, dm, gm, 30) for pid, t in tours.items()}
 
-    fast = fast_team_score(
-        tours, {1: 12, 2: 12}, {1: set(), 2: set()}, dm,
-        {c: s.chain_id for c, s in spots.items()}, {c: s.current_stock for c, s in spots.items()},
-        set(), 0, {5}, 30,
-    )
+    spot_chain = {c: s.chain_id for c, s in spots.items()}
+    left = {c: s.current_stock for c, s in spots.items()}
+    chains = set()
+    s1, _, u1 = walk_tour(tours[1], dm, spot_chain, left, set(), chains)
+    s2, _, u2 = walk_tour(tours[2], dm, spot_chain, left, set(), chains)
+    fast = (len({5} | chains), len(chains), u1 + u2, -(s1 + s2))
     assert fast == evaluate_team_score(plans, patrols, gm, {5}, 30)
 
 
-def test_fast_team_score_rejects_tour_over_fuel():
-    from solver.anytime_local_search import precompute_distance_matrix, fast_team_score
+def test_sa_rejects_tour_over_fuel():
+    from solver.anytime_local_search import AnytimeLocalSearchOptimizer, precompute_distance_matrix
     spots = {4: UdonSpot(spot_id=0, cell_id=4, chain_id=0, max_stock=1, current_stock=1)}
     gm = _plain_map(10, 10, spots)
+    patrol = AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=0, fuel=1, max_fuel=12)
     dm = precompute_distance_matrix(gm, [0, 4])
-    score = fast_team_score({1: [0, 4]}, {1: 1}, {1: set()}, dm, {4: 0}, {4: 1}, set(), 0, set(), 30)
-    assert score is None
+    opt = AnytimeLocalSearchOptimizer(gm, set(), dm)
+    res = opt.optimize([patrol], {1: [AgentAction(AgentActionType.WAIT, wait_steps=1)]}, max_steps=30, deadline=time.perf_counter() + 0.05)
+    assert res is None
 
 
 def test_sa_replace_move_swaps_in_new_chain_when_tour_is_full():
@@ -146,9 +149,12 @@ def test_orchestrator_keeps_base_refuel_plan_when_a_patrol_is_frozen(monkeypatch
         2: AgentState(agent_id=2, agent_type=AgentType.PATROL, cell_id=64, fuel=12, max_fuel=12),
     }
     engine = SimulationEngine(gm, agents, match_days=2, steps_per_day=[30, 30])
-    # Distinctive base refuel schedule (2 moves + wait) that the intercept re-planner would not reproduce.
     base_refuel = _move(4, 5) + [AgentAction(AgentActionType.WAIT, wait_steps=26)]
-    base = {0: base_refuel, 1: [AgentAction(AgentActionType.WAIT, wait_steps=1)], 2: [AgentAction(AgentActionType.WAIT, wait_steps=1)]}
+    base = {
+        0: base_refuel,
+        1: [AgentAction(AgentActionType.WAIT, wait_steps=1)],
+        2: [AgentAction(AgentActionType.WAIT, wait_steps=1)],
+    }
 
     class StubOptimizer:
         def __init__(self, *a, **k):
@@ -166,9 +172,7 @@ def test_orchestrator_keeps_base_refuel_plan_when_a_patrol_is_frozen(monkeypatch
 
 def _lookahead_map():
     """16x8. Row 0: cells 0..7 ROAD, cell 8 PLAIN spot A (chain 0).
-    Column 0: cells 16, 32 PLAIN, cell 48 PLAIN spot B (chain 1). Everything else POND.
-    From cell 0: A costs 8 steps today, 32 if all roads JAM (delta 24);
-    B costs 1+2+2 = 5 today, 4+2+2 = 8 if JAM (delta 3)."""
+    Column 0: cells 16, 32 PLAIN, cell 48 PLAIN spot B (chain 1). Everything else POND."""
     w, h = 16, 8
     grid = [TerrainType.POND] * (w * h)
     for c in range(8):
@@ -179,7 +183,6 @@ def _lookahead_map():
         8: UdonSpot(spot_id=0, cell_id=8, chain_id=0, max_stock=1, current_stock=1),
         48: UdonSpot(spot_id=1, cell_id=48, chain_id=1, max_stock=1, current_stock=1),
     }
-    # Day-1 state: every road SMOOTH (1 step), which d_now = 8 relies on.
     road_states = {c: RoadState.SMOOTH for c in range(8)}
     return GameMap(width=w, height=h, terrain_grid=grid, spots=spots, road_states=road_states)
 
@@ -187,7 +190,7 @@ def _lookahead_map():
 def test_road_deferral_delta_values():
     from solver.flying_rendezvous import road_deferral_delta
     gm = _lookahead_map()
-    assert all(gm.get_movement_cost(c).steps == 1 for c in range(8))  # SMOOTH roads
+    assert all(gm.get_movement_cost(c).steps == 1 for c in range(8))
     assert road_deferral_delta(gm, [0]) == {8: 24, 48: 3}
 
 
@@ -203,10 +206,5 @@ def test_lookahead_prefers_road_dependent_new_chain_early_and_nearest_on_final_d
         )
         return plan[1][-1].target_cell_id
 
-    # Day 1: A = 18000 + 50 - 400 + 960 = 18610 > B = 18000 + 50 - 150 + 120 = 18020
     assert first_target(1) == 8
-    # Day 3 (final, no bonus): A = 17650 < B = 17900
     assert first_target(3) == 48
-
-
-

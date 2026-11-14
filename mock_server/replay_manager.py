@@ -1,6 +1,6 @@
 import json
 from dataclasses import dataclass, field, asdict
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any
 
 SUPPORTED_SCHEMA_VERSIONS = {"1.0.0"}
 

@@ -1,1 +1,0 @@
-[{"name": "Case-1", "input": "3 5\n", "expected": "8\n"}, {"name": "Case-2", "input": "10 20\n", "expected": "30\n"}, {"name": "Case-3", "input": "100 -50\n", "expected": "50\n"}]

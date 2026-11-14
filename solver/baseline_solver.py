@@ -20,7 +20,6 @@ class BaselineSolver:
             actions = []
             if agent.agent_type == AgentType.PATROL and target_spots:
                 # Find nearest uncollected spot
-                best_spot = None
                 best_path = None
                 for spot in target_spots:
                     path = find_shortest_path_a_star(
@@ -34,7 +33,6 @@ class BaselineSolver:
                         path = find_shortest_path_a_star(engine.game_map, agent.cell_id, spot.cell_id)
                     if path and (best_path is None or len(path) < len(best_path)):
                         best_path = path
-                        best_spot = spot
 
                 if best_path and len(best_path) > 1:
                     curr_cell = agent.cell_id

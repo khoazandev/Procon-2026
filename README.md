@@ -1,92 +1,108 @@
-# 🍜 HEXUDON - Procon 2026 Solver
-> **NAPROCK 18th International Programming Contest (Takamatsu, Kagawa, Japan), Competition Section "HEXUDON"**
-> Official statement: `Đề thi Procon_Tiếng Việt.pdf`
+# 🍜 HEXUDON — Procon 2026 Official Client & Solver
+
+> **NAPROCK 18th International Programming Contest & Procon Việt Nam 2026 — Phần thi đối kháng "HEXUDON"**
+> Tài liệu chính thức: `official/vn/2026_Procon_Problem_VI.pdf` · `official/jp/docs/` · `official/README.md`
 
 ---
 
-## 1. Tổng quan
+## 1. Tổng quan & Luật chuẩn
 
-Client thi đấu cho bài HEXUDON: điều khiển xe tuần tra (thu udon) và xe tiếp nhiên liệu trên bản đồ lục giác, tối đa hóa theo đúng thứ tự xếp hạng của đề:
+Hệ thống điều khiển đội xe **tuần tra** (`PATROL`, thu thập mì udon) và **tiếp nhiên liệu** (`REFUEL`, nạp xăng khi đứng chung ô) trên lưới lục giác **even-r** (hàng chẵn lệch phải, theo Q1 chính thức), tối ưu theo đúng thứ tự xếp hạng của đề thi:
 
-1. Số loại udon (chuỗi) khác nhau trong cả trận
-2. Tổng số loại udon khác nhau theo từng ngày
-3. Tổng số phần udon
-4. Tổng thời gian phản hồi (thấp hơn thắng)
+1. **Tiêu chí 1**: Tổng số thương hiệu (chuỗi) udon khác nhau thu thập được trong cả trận.
+2. **Tiêu chí 2**: Tổng lũy kế số chuỗi udon khác nhau thu thập được mỗi ngày.
+3. **Tiêu chí 3**: Tổng số phần udon thu thập được trong cả trận.
+4. **Tiêu chí 4**: Tổng thời gian phản hồi lũy kế thấp nhất cho phương án hợp lệ cuối cùng mỗi ngày.
 
-Các luật then chốt mà code tuân theo:
-- Chi phí di chuyển tính theo **ô đang đứng**: Đồng bằng 2 bước/1 xăng, Núi 3/2, Đường 1/2/4 bước (thông thoáng/đông/tắc) và 2 xăng, Ao không đi được.
-- Kho udon tại mỗi điểm **độc lập theo từng đội** và **nạp đầy lại mỗi ngày**. Đối thủ chỉ ảnh hưởng tới ta qua mức kẹt đường (chung cho mọi đội).
-- Nhiên liệu **không** tự nạp lại sang ngày mới; xe tiếp nhiên liệu đứng chung ô ≥ 1 bước sẽ nạp đầy bình.
+Các quy tắc cốt lõi được kiểm chứng khớp 100% từng bước với server chính thức Việt Nam & Nhật Bản:
+- **Chi phí theo ô xuất phát**: Đồng bằng `2 bước / 1 xăng`, Núi `3 bước / 2 xăng`, Đường `1 / 2 / 4 bước` (Thông thoáng / Đông / Tắc) và `2 xăng`, Ao không thể đi vào.
+- **Thứ tự xử lý mỗi bước** (Q6): Trừ xăng khi cập đích → Di chuyển → Nhận udon (ưu tiên ID xe nhỏ hơn) → Tiếp đầy bình xăng nếu có xe tiếp nhiên liệu chung ô → Cộng lượt lưu trú đường.
+- **Tồn kho & Nhiên liệu**: Tồn kho udon riêng biệt cho từng đội và nạp lại đầu ngày; xăng xe tuần tra giữ nguyên qua ngày mới; trạng thái kẹt đường tính chung trên toàn bộ các đội trong 2 ngày gần nhất.
 
-## 2. Luồng thi đấu thật
+---
 
-```
-http_client.py (ProconHTTPClient)
-  └─ client.py (ProconClient, PLAN_AUTO_ADAPTIVE)
+## 2. Kiến trúc luồng thi đấu
+
+```text
+http_client.py (run_match) + server_api.py (VNServer / JPServer / login_vn)
+  ├─ Chọn vai trò đội xe trước trận: solver/fleet_role_allocator.py (BFS 1-median / 2-median)
+  └─ client.py (ProconClient)
        └─ solver/two_phase_orchestrator.py
             ├─ Phase 1 (< 50 ms): apex_champion_solver → flying_rendezvous
-            │                     (+ dynamic_intercept_planner, pathfinding)
-            │                     → cross_day_positioner (định vị cuối ngày)
-            └─ Phase 2 (thời gian còn lại): anytime_local_search
-                 chỉ gửi đè khi (chuỗi, tô) tốt hơn hẳn Phase 1
+            │                     + dynamic_intercept_planner + cross_day_positioner
+            └─ Phase 2 (Anytime): anytime_local_search (Cheapest Insertion + Multi-Wave SA)
+                                  + dynamic_intercept_planner + cross_day_positioner
+                                  (chỉ gửi đè khi cải thiện thực sự thứ hạng ngày)
 ```
+
+---
 
 ## 3. Cấu trúc mã nguồn
 
+```text
+Procon-2026/
+├── core/                             # Mô hình luật chuẩn & giao thức wire
+│   ├── coordinates.py                # Tọa độ lục giác even-r, cube, hướng 0..5, khoảng cách
+│   ├── terrain.py                    # Địa hình & bảng chi phí theo ô xuất phát
+│   ├── map.py                        # GameMap, UdonSpot
+│   ├── agent.py                      # AgentState, AgentAction, AgentType
+│   ├── traffic.py                    # Tính trạng thái đường (SMOOTH / CONGESTED / JAM)
+│   ├── simulator.py                  # Bộ mô phỏng chuẩn duy nhất (simulate_day, SimulationEngine)
+│   ├── wire.py                       # Chuyển đổi JSON chính thức <-> mô hình nội bộ
+│   └── match_cache.py                # PreFlightValidator kiểm tra hợp lệ tuyệt đối trước khi gửi
+├── solver/                           # Bộ giải VRP đa xe kết hợp tiếp nhiên liệu
+│   ├── fleet_role_allocator.py       # Phân bổ PATROL / REFUEL trước trận (1-median / 2-median)
+│   ├── two_phase_orchestrator.py     # Điều phối 2 pha theo ngân sách thời gian & chốt an toàn
+│   ├── apex_champion_solver.py       # Bộ lập kế hoạch cơ sở (PLAN_ALPHA_BLITZ / PLAN_AUTO_ADAPTIVE)
+│   ├── flying_rendezvous.py          # Săn chuỗi đa điểm + hẹn gặp tiếp xăng lưu động
+│   ├── dynamic_intercept_planner.py  # Đón lõng quỹ đạo & nối chuyến tiếp xăng đa xe
+│   ├── cross_day_positioner.py       # Định vị liên ngày, ghép cặp nạp xăng cuối ngày & vét kho ngày cuối
+│   ├── anytime_local_search.py       # Tối ưu VRP / Simulated Annealing đa đợt theo deadline
+│   ├── pathfinding.py                # A* lục giác có ràng buộc bước đi & nhiên liệu
+│   └── baseline_solver.py            # Đối thủ cơ sở dùng trong giả lập
+├── tools/                            # Công cụ benchmark & kiểm chứng E2E
+│   ├── bench_official.py             # Benchmark trên 18 bản đồ chính thức (so với điểm đội vô địch)
+│   ├── jp_e2e.py                     # Chạy trận E2E trực tiếp với binary server Nhật Bản
+│   └── verify_replay.py              # Đối chiếu replay server Việt Nam từng bước với simulate_day
+├── official/                         # Đề thi, Q&A Q1–Q62, OpenAPI VN, 18 bản đồ & server Nhật
+├── mock_server/                      # Giả lập đấu trường nhiều đội & xuất/nạp replay
+├── visualizer/                       # Giao diện Web Arena trực quan hóa trận đấu (FastAPI + Canvas)
+├── tests/                            # Bộ kiểm thử đơn vị, tích hợp & E2E
+├── server_api.py                     # Adapter HTTP chuẩn cho VNServer, JPServer và đăng nhập JWT
+├── client.py                         # Cầu nối trạng thái trận đấu & tiền kiểm phương án
+├── http_client.py                    # Trình chạy trận đấu chính thức (CLI)
+└── run_arena.py                      # Đấu trường giả lập CLI (8team / 2map / 1000)
 ```
-procon-2026/
-├── core/                         # Luật & mô phỏng
-│   ├── coordinates.py            # Tọa độ lục giác (odd-r, cube), láng giềng, khoảng cách
-│   ├── terrain.py                # Địa hình & chi phí theo ô xuất phát (Bảng 1 của đề)
-│   ├── map.py                    # GameMap, UdonSpot
-│   ├── agent.py                  # AgentState, AgentAction
-│   ├── traffic.py                # Lưu lượng giao thông 2 ngày / số đội → trạng thái đường
-│   ├── simulator.py              # Mô phỏng & chấm điểm theo tiêu chí của đề
-│   ├── match_cache.py            # PreFlightValidator, lưu trạng thái mỗi ngày
-│   └── time_budget.py            # Ngân sách thời gian phản hồi
-├── solver/
-│   ├── two_phase_orchestrator.py # Điều phối Phase 1 / Phase 2
-│   ├── apex_champion_solver.py   # Lập kế hoạch ngày (PLAN_ALPHA_BLITZ, PLAN_AUTO_ADAPTIVE)
-│   ├── flying_rendezvous.py      # Săn nhiều điểm + tiếp nhiên liệu giữa ngày
-│   ├── dynamic_intercept_planner.py # Lịch hẹn gặp xe tiếp nhiên liệu
-│   ├── cross_day_positioner.py   # Định vị cuối ngày, vét kho ngày cuối
-│   ├── anytime_local_search.py   # Phase 2: tìm kiếm cục bộ
-│   ├── fleet_role_allocator.py   # Chọn vai trò xe trước trận
-│   ├── pathfinding.py            # A* lục giác có ràng buộc bước/xăng
-│   └── baseline_solver.py        # Đối thủ mẫu cho benchmark
-├── mock_server/                  # Giả lập server nhiều đội
-│   ├── multi_team_engine.py      # Mô phỏng nhiều đội, kẹt đường dùng chung, kho riêng
-│   ├── map_generator.py          # Sinh bản đồ liên thông 8x8..32x32
-│   ├── replay_manager.py         # Xuất/nạp replay JSON
-│   └── bots/                     # Đối thủ: random, greedy, A*, Apex clone
-├── visualizer/                   # Web arena (FastAPI + Canvas)
-├── docs/superpowers/specs/       # Thiết kế đã duyệt
-├── tests/                        # PyTest
-├── run_arena.py                  # Đấu trường CLI
-├── client.py                     # Client thi đấu
-└── http_client.py                # HTTP client tới server chính thức
-```
 
-## 4. Sử dụng
+---
 
-```bash
-# Server Việt Nam (luyện tập tự chơi)
-python http_client.py --server vn --url https://hexudon.hairbui76.id.vn --token <JWT> --game-id <ID> --practice
-# Server Việt Nam (trận thật)
-python http_client.py --server vn --url <URL> --token <JWT> --game-id <ID>
-# Server chính thức của Nhật chạy local (xem tools/jp_e2e.py)
-python http_client.py --server jp --url http://127.0.0.1:8080 --token token-p0
+## 4. Hướng dẫn sử dụng
 
-# Đấu trường CLI
-python run_arena.py --mode 8team     # 7 đội đồng thời trên map 32x32
-python run_arena.py --mode 1000      # 1000 trận với BaselineSolver
-python run_arena.py --mode 2map      # 2 bản đồ 32x32 với A* bot
+```powershell
+# 1. Thi đấu trên Server Việt Nam (đăng nhập bằng tài khoản đội hoặc truyền --token <JWT>)
+# Chế độ luyện tập tự chơi (--practice):
+python http_client.py --server vn --url https://hexudon.hairbui76.id.vn --username <TK> --password <MK> --game-id <GAME_ID> --practice --practice-budget 2.0
 
-# Web arena
+# Chế độ luyện tập đối kháng chung (--competitive):
+python http_client.py --server vn --url https://hexudon.hairbui76.id.vn --username <TK> --password <MK> --game-id <GAME_ID> --competitive
+
+# Chế độ thi đấu chính thức (live):
+python http_client.py --server vn --url https://hexudon.hairbui76.id.vn --token <JWT> --game-id <GAME_ID>
+
+# 2. Thi đấu với Server chính thức Nhật Bản chạy local
+python http_client.py --server jp --url http://127.0.0.1:8080 --token <PROCON_TOKEN>
+
+# 3. Kiểm chứng độ khớp 100% từng bước giữa Replay Server VN và simulate_day
+python tools/verify_replay.py --url https://hexudon.hairbui76.id.vn --username <TK> --password <MK> --game-id <GAME_ID>
+
+# 4. Benchmark trên toàn bộ 18 bản đồ chính thức & E2E Server Nhật
+python tools/bench_official.py --budget 2.0
+python tools/jp_e2e.py
+
+# 5. Đấu trường giả lập & Giao diện trực quan Web Arena
+python run_arena.py --mode 8team
 python -m uvicorn visualizer.app:app --reload --port 8000
 
-# Kiểm thử
-python -m pytest -q
+# 6. Chạy toàn bộ bộ kiểm thử (bao gồm E2E với binary server Nhật)
+$env:HEXUDON_E2E="1"; python -m pytest -q
 ```
-
-> Lưu ý: `--mode 1000` đang dùng 3 ngày/trận, ngoài khoảng 4–10 ngày của đề, và đối thủ BaselineSolver quá yếu nên tỉ lệ thắng ở đó không phản ánh thực chiến.

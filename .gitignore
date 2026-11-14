@@ -15,6 +15,7 @@ ENV/
 .superpowers/
 
 .bench/
+scratch/
 
 # Official JP local server binary (re-download from procon.gr.jp, see official/README.md)
 official/jp/server/*.exe
