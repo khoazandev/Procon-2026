@@ -207,3 +207,63 @@ def test_bilevel_solver_five_day_match_zero_invalid_days():
     sc = eng.calculate_scores()
     assert sc.unique_chains_total == 8
     assert sc.daily_unique_chains_sum >= 36
+
+
+from tools.bench_vn import run_vn_map
+
+
+def test_bench_vn_runner_smoke():
+    entry = {
+        "name": "Q_SYNTH",
+        "qid": "00000000-0000-0000-0000-000000000001",
+        "ceiling": 6,
+        "config": {
+            "daySeconds": [10.0, 10.0],
+            "daySteps": [24, 24],
+            "map": {
+                "width": 6,
+                "height": 4,
+                "cells": [[0] * 6 for _ in range(4)],
+            },
+            "spots": [
+                {"pos": 1, "brand": 1, "stocks": 5},
+                {"pos": 10, "brand": 2, "stocks": 5},
+                {"pos": 20, "brand": 3, "stocks": 5},
+            ],
+            "agents": [0, 5, 15],
+            "busyThreshold": 2,
+            "jammedThreshold": 4,
+            "fuelLimits": 30,
+            "players": 1,
+        },
+        "top1": {
+            "rank": 1,
+            "team_id": 1,
+            "team_name": "TopTeam",
+            "chains": 3,
+            "daily": 5,
+            "udons": 6,
+            "response_time": 1.0,
+            "days_submitted": 2,
+        },
+        "leaderboard": [
+            {
+                "rank": 1,
+                "team_id": 1,
+                "team_name": "TopTeam",
+                "chains": 3,
+                "daily": 5,
+                "udons": 6,
+                "response_time": 1.0,
+                "days_submitted": 2,
+            }
+        ],
+    }
+    res_bi = run_vn_map(entry, solver_spec="bilevel", budget_sec=0.12, workers=1)
+    assert res_bi["invalid_days"] == 0
+    assert res_bi["daily"] == 6
+    assert res_bi["projected_rank"] == 1
+
+    res_cur = run_vn_map(entry, solver_spec="current", budget_sec=0.12, workers=1)
+    assert res_cur["invalid_days"] == 0
+    assert len(res_cur["per_day"]) == 2
