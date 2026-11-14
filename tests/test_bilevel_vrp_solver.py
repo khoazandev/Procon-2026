@@ -98,3 +98,112 @@ def test_step_weighted_role_allocator_avoids_mountain_trapped_spawn():
     assert sum(1 for r in roles.values() if r == AgentType.REFUEL) == 1
     assert roles[1] == AgentType.REFUEL
     assert roles[0] == AgentType.PATROL
+
+
+from core.simulator import SimulationEngine
+from core.traffic import TrafficTracker
+from solver.bilevel_vrp_solver import BiLevelVRPSolver
+
+
+def test_bilevel_solver_refuels_multiple_patrols_in_one_day():
+    w, h = 10, 6
+    terrain = [TerrainType.PLAIN] * (w * h)
+    spot_coords = [
+        (1, 0), (4, 0), (8, 0),
+        (2, 2), (5, 2), (8, 2),
+        (1, 4), (4, 4), (7, 4), (9, 5),
+    ]
+    spots = {
+        y * w + x: UdonSpot(spot_id=i, cell_id=y * w + x, chain_id=i, max_stock=5, current_stock=5)
+        for i, (x, y) in enumerate(spot_coords)
+    }
+    gm = GameMap(width=w, height=h, terrain_grid=terrain, spots=spots, road_states={})
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=2 * w + 1, fuel=6, max_fuel=40),
+        1: AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=2 * w + 6, fuel=8, max_fuel=40),
+        2: AgentState(agent_id=2, agent_type=AgentType.PATROL, cell_id=4 * w + 5, fuel=8, max_fuel=40),
+        3: AgentState(agent_id=3, agent_type=AgentType.REFUEL, cell_id=2 * w + 4, fuel=40, max_fuel=40),
+    }
+    eng = SimulationEngine(game_map=gm, agents=agents, match_days=5, steps_per_day=[46] * 5)
+    solver = BiLevelVRPSolver(time_budget_sec=0.45, workers=1, include_legacy_baseline=False)
+    plan = solver.plan_day(eng)
+    padded = pad_plan(gm, agents, plan, day_steps=46)
+    res = simulate_day(gm, agents, padded, day_steps=46, strict=True)
+    assert res.valid, res.error
+    end_patrol_fuel_sum = res.fuels[0] + res.fuels[1] + res.fuels[2]
+    # Started with only 6+8+8=22 total patrol fuel; >42 remaining after collecting chains proves >=2 refuels!
+    assert end_patrol_fuel_sum > 42, f"Expected >=2 patrol refuels, got fuels={res.fuels}"
+    assert len(res.chains) >= 6
+
+
+def test_bilevel_solver_harvests_free_pre_refuel_udons():
+    w, h = 8, 5
+    terrain = [TerrainType.PLAIN] * (w * h)
+    spot_coords = [(1, 1), (3, 1), (6, 1), (2, 3), (5, 3)]
+    spots = {
+        y * w + x: UdonSpot(spot_id=i, cell_id=y * w + x, chain_id=i, max_stock=5, current_stock=5)
+        for i, (x, y) in enumerate(spot_coords)
+    }
+    gm = GameMap(width=w, height=h, terrain_grid=terrain, spots=spots, road_states={})
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=30, max_fuel=30),
+        1: AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=7, fuel=30, max_fuel=30),
+        2: AgentState(agent_id=2, agent_type=AgentType.REFUEL, cell_id=2 * w + 3, fuel=30, max_fuel=30),
+    }
+    eng = SimulationEngine(game_map=gm, agents=agents, match_days=4, steps_per_day=[38] * 4)
+    solver = BiLevelVRPSolver(time_budget_sec=0.35, workers=1, include_legacy_baseline=False)
+    plan = solver.plan_day(eng)
+    padded = pad_plan(gm, agents, plan, day_steps=38)
+    res = simulate_day(gm, agents, padded, day_steps=38, strict=True)
+    assert res.valid, res.error
+    assert len(res.chains) == 5
+    assert res.udons >= 7
+    assert max(res.fuels[0], res.fuels[1]) == 30
+
+
+def test_bilevel_solver_five_day_match_zero_invalid_days():
+    w, h = 9, 6
+    terrain = [TerrainType.PLAIN] * (w * h)
+    for x in range(1, 8):
+        terrain[2 * w + x] = TerrainType.ROAD
+    spot_coords = [(1, 0), (4, 0), (7, 0), (1, 3), (4, 3), (7, 3), (2, 5), (6, 5)]
+    spots = {
+        y * w + x: UdonSpot(spot_id=i, cell_id=y * w + x, chain_id=i, max_stock=5, current_stock=5)
+        for i, (x, y) in enumerate(spot_coords)
+    }
+    road_ids = {2 * w + x for x in range(1, 8)}
+    gm = GameMap(width=w, height=h, terrain_grid=terrain, spots=spots, road_states={c: RoadState.SMOOTH for c in road_ids})
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=24, max_fuel=24),
+        1: AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=8, fuel=24, max_fuel=24),
+        2: AgentState(agent_id=2, agent_type=AgentType.PATROL, cell_id=45, fuel=24, max_fuel=24),
+        3: AgentState(agent_id=3, agent_type=AgentType.REFUEL, cell_id=22, fuel=24, max_fuel=24),
+    }
+    day_steps = [38, 40, 36, 40, 42]
+    eng = SimulationEngine(game_map=gm, agents=agents, match_days=5, steps_per_day=day_steps)
+    tracker = TrafficTracker(1.0, 2.0)
+    solver = BiLevelVRPSolver(
+        time_budget_sec=0.25,
+        workers=1,
+        busy_threshold=1.0,
+        jam_threshold=2.0,
+        players=1,
+        include_legacy_baseline=False,
+    )
+    for idx, steps in enumerate(day_steps):
+        d = idx + 1
+        eng.game_map.road_states = tracker.compute_road_states(day=d, road_cell_ids=road_ids, num_teams=1)
+        plan = solver.plan_day(eng)
+        padded = pad_plan(eng.game_map, eng.agents, plan, day_steps=steps)
+        r = simulate_day(eng.game_map, eng.agents, padded, day_steps=steps, strict=True)
+        assert r.valid, f"Day {d} invalid: {r.error}"
+        for cid, cnt in r.stays.items():
+            if cid in road_ids and cnt:
+                tracker.record_stop(day=d, cell_id=cid, steps=cnt)
+        eng.apply_day_result(r)
+        if d < len(day_steps):
+            eng.advance_day()
+
+    sc = eng.calculate_scores()
+    assert sc.unique_chains_total == 8
+    assert sc.daily_unique_chains_sum >= 36
