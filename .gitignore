@@ -26,6 +26,7 @@ official/jp/server/*.exe
 fast_core/bin/*.dll
 fast_core/rust/target/
 rust_v2/bin/*.dll
+rust_v2/bin/*.exe
 rust_v2/target/
 *.o
 *.exp

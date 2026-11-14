@@ -1,11 +1,15 @@
 [package]
 name = "hexudon_v2"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 
 [lib]
 name = "hexudon_v2"
-crate-type = ["cdylib"]
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "hexudon"
+path = "src/main.rs"
 
 [profile.release]
 opt-level = 3
