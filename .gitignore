@@ -16,6 +16,15 @@ ENV/
 
 .bench/
 scratch/
+.collab/from_*.md
+.collab/scoreboard.jsonl
 
 # Official JP local server binary (re-download from procon.gr.jp, see official/README.md)
 official/jp/server/*.exe
+
+# Native C++/Rust build artifacts
+fast_core/bin/*.dll
+fast_core/rust/target/
+*.o
+*.exp
+*.lib
