@@ -628,9 +628,13 @@ def allocate_step_weighted_roles(
         and rollout_budget_sec > 0.05
     ):
         try:
-            from fast_core.bridge import get_winner_engine
+            from solver.rust_v2_bridge import get_rust_v2_engine
 
-            eng = get_winner_engine()
+            eng = get_rust_v2_engine()
+            if eng is None:
+                from fast_core.bridge import get_winner_engine
+
+                eng = get_winner_engine()
             if eng is not None:
                 bfs_dists = {aid: _bfs_hops_map(game_map, cid) for aid, cid in agent_starting_cells.items()}
                 ranked_bfs = sorted(
@@ -671,6 +675,7 @@ def allocate_step_weighted_roles(
                 per_day_ms = max(78.0, min(105.0, (rollout_budget_sec * 1150.0) / max(1, len(cand_tanker_sets) * n_days)))
                 deadline = time.perf_counter() + max(0.30, rollout_budget_sec * 1.65)
                 road_cells = {c for c, t in enumerate(game_map.terrain_grid) if t == TerrainType.ROAD}
+                has_v2 = hasattr(eng, "solve_day_v2")
 
                 best_key: Optional[Tuple[int, int, int, int]] = None
                 best_roles: Optional[Dict[int, AgentType]] = None
@@ -705,27 +710,49 @@ def allocate_step_weighted_roles(
                     }
                     sim = SimulationEngine(gm_copy, ag_copy, n_days, list(day_steps))
                     tracker = TrafficTracker(busy, jammed)
+                    prev_road_stays: Dict[int, int] = {}
                     ok_all = True
                     for d in range(1, n_days + 1):
-                        plan, _ = eng.solve_day(
-                            gm_copy,
-                            sim.agents,
-                            day_steps[d - 1],
-                            d,
-                            n_days,
-                            day_steps[d:],
-                            all_collected_chains=sim.all_collected_chains,
-                            time_budget_ms=per_day_ms,
-                            seed=313 + idx_c * 29 + d,
-                            num_threads=8,
-                        )
+                        if has_v2:
+                            plan, _ = eng.solve_day_v2(
+                                gm_copy,
+                                sim.agents,
+                                day_steps[d - 1],
+                                d,
+                                n_days,
+                                day_steps[d:],
+                                all_collected_chains=sim.all_collected_chains,
+                                prev_road_stays=prev_road_stays if d >= 2 else None,
+                                busy_threshold=busy,
+                                jam_threshold=jammed,
+                                players=eff_players,
+                                time_budget_ms=per_day_ms,
+                                seed=313 + idx_c * 29 + d,
+                                num_threads=8,
+                            )
+                        else:
+                            plan, _ = eng.solve_day(
+                                gm_copy,
+                                sim.agents,
+                                day_steps[d - 1],
+                                d,
+                                n_days,
+                                day_steps[d:],
+                                all_collected_chains=sim.all_collected_chains,
+                                time_budget_ms=per_day_ms,
+                                seed=313 + idx_c * 29 + d,
+                                num_threads=8,
+                            )
                         res = simulate_day(gm_copy, sim.agents, plan, day_steps[d - 1], strict=True)
                         if not res.valid:
                             ok_all = False
                             break
+                        cur_road_stays: Dict[int, int] = {}
                         for cid, cnt in res.stays.items():
                             if cid in road_cells and cnt:
                                 tracker.record_stop(d, cid, cnt)
+                                cur_road_stays[cid] = cnt
+                        prev_road_stays = cur_road_stays
                         sim.apply_day_result(res)
                         if d < n_days:
                             sim.advance_day()

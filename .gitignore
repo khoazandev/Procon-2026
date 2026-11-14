@@ -25,6 +25,8 @@ official/jp/server/*.exe
 # Native C++/Rust build artifacts
 fast_core/bin/*.dll
 fast_core/rust/target/
+rust_v2/bin/*.dll
+rust_v2/target/
 *.o
 *.exp
 *.lib

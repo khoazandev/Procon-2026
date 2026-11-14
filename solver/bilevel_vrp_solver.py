@@ -1635,13 +1635,23 @@ def _solve_schedule_worker(
     return out
 
 
-def _get_native_engine():
+def _get_native_engine(allow_legacy_fallback: bool = True):
     try:
-        from fast_core.bridge import get_winner_engine
+        from solver.rust_v2_bridge import get_rust_v2_engine
 
-        return get_winner_engine()
+        v2 = get_rust_v2_engine()
+        if v2 is not None:
+            return v2
     except Exception:
-        return None
+        pass
+    if allow_legacy_fallback:
+        try:
+            from fast_core.bridge import get_winner_engine
+
+            return get_winner_engine()
+        except Exception:
+            return None
+    return None
 
 
 def _extract_dense_spot_tours_from_plan(
@@ -2057,6 +2067,7 @@ def _scavenge_patrol_tails_and_resweep(
     match_days: int,
     danger_line: int,
     eve_of_bottleneck: bool = False,
+    fragile_roads: bool = False,
 ) -> Optional[Dict[int, List[AgentAction]]]:
     """
     Deterministic Tail Scavenger + EOD Re-Sweep:
@@ -2291,14 +2302,18 @@ def _scavenge_patrol_tails_and_resweep(
                             elif pid in must_keep_claimed and after_f < max(danger_line, (p.max_fuel * 58) // 100):
                                 continue
 
+                        new_chain_bonus = 100_000_000 if s1_sp.chain_id not in covered_chains else 0
+                        tight_horizon = p.max_fuel < 85
+                        is_park_upgrade = new_has_unique_park and not orig_has_unique_park
                         if not can_eod_refuel:
                             if after_f < max(4, danger_line) or df > 10:
                                 continue
+                            if tight_horizon and new_chain_bonus == 0 and not (is_park_upgrade and df <= 3):
+                                continue
 
-                        new_chain_bonus = 100_000_000 if s1_sp.chain_id not in covered_chains else 0
-                        if eve_of_bottleneck and new_chain_bonus == 0:
-                            # On the eve of a <=75-step bottleneck day on a congestible map, force off-road eco edges
-                            # and skip any loop that still touches a ROAD cell!
+                        if (eve_of_bottleneck or fragile_roads) and new_chain_bonus == 0 and not (fragile_roads and is_park_upgrade and not eve_of_bottleneck):
+                            # On bottleneck eve or hyper-fragile roads, force off-road eco edges
+                            # and skip any redundant-Udon loop that still touches a ROAD cell!
                             all_eco_mask = (1 << (len(leg_seq) - 1)) - 1
                             eco_acts, eco_s, eco_f = _expand_leg_moves_hybrid(ctx.fast, ctx.eco, leg_seq, all_eco_mask)
                             if eco_s > rem_s or eco_f > rem_f:
@@ -2319,9 +2334,10 @@ def _scavenge_patrol_tails_and_resweep(
                             spk_sp = game_map.spots[spk_cell]
                             if left_stock.get(spk_cell, 0) > 0 and spk_sp.spot_id not in collected_by_p[pid]:
                                 extra_udons += 1
-                        park_upgrade = 135_000 if (new_has_unique_park and not orig_has_unique_park) else 0
-                        fuel_cost_pen = 0 if can_eod_refuel else df * 3_500
-                        gain = new_chain_bonus + extra_udons * 100_000 + park_upgrade - fuel_cost_pen - ds * 20
+                        park_upgrade = 135_000 if is_park_upgrade else 0
+                        udon_scav_w = 24_000 if tight_horizon else (45_000 if fragile_roads else 90_000)
+                        fuel_cost_pen = 0 if can_eod_refuel else df * (5_000 if tight_horizon else 3_500)
+                        gain = new_chain_bonus + extra_udons * udon_scav_w + park_upgrade - fuel_cost_pen - ds * 20
                         if gain > best_loop_gain:
                             best_loop_gain = gain
                             best_loop = (leg_seq, em, ds, df, spk_cell)
@@ -2606,11 +2622,24 @@ def _canonical_plan_score(
         return new_all * 10_000_000_000 + daily_c * 100_000_000 + r.udons * 100_000
 
     max_f = agents[patrol_ids[0]].max_fuel
+    cur_steps = steps_per_day[current_day - 1] if (steps_per_day and 1 <= current_day <= len(steps_per_day)) else 75
     next_steps = steps_per_day[current_day] if (steps_per_day and current_day < len(steps_per_day)) else 75
     fut_sum = sum(steps_per_day[current_day:]) if (steps_per_day and current_day < len(steps_per_day)) else next_steps * (match_days - current_day)
 
+    eff_players = max(1, int(players))
+    fragile_roads = (busy_th * eff_players <= 2.5) and (jam_th * eff_players > 2.5)
+    tight_horizon = max_f < 85
+    if tight_horizon:
+        udon_w = 24_000
+    elif fragile_roads:
+        udon_w = 40_000 if next_steps <= 75 else 68_000
+    else:
+        udon_w = 90_000
+    low_f_w = 15_500
+    mid_f_w = 4_200 if tight_horizon else 1_800
+
     danger_line = min(max_f, max(6, (next_steps * 45) // 100))
-    starve_line = min(20, max(6, (next_steps * 24) // 100))
+    starve_line = min(danger_line, min(20, max(6, (next_steps * 24) // 100)))
     safe_line = min(max_f, max(danger_line + 10, (fut_sum * 55) // 100))
 
     terrain = game_map.terrain_grid
@@ -2629,18 +2658,18 @@ def _canonical_plan_score(
         if ef < starve_line:
             fuel_score += ef * 28_000
         elif ef < danger_line:
-            fuel_score += starve_line * 28_000 + (ef - starve_line) * 8_500
+            fuel_score += starve_line * 28_000 + (ef - starve_line) * low_f_w
         elif ef < safe_line:
             fuel_score += (
                 starve_line * 28_000
-                + (danger_line - starve_line) * 8_500
-                + (ef - danger_line) * 1_500
+                + (danger_line - starve_line) * low_f_w
+                + (ef - danger_line) * mid_f_w
             )
         else:
             fuel_score += (
                 starve_line * 28_000
-                + (danger_line - starve_line) * 8_500
-                + (safe_line - danger_line) * 1_500
+                + (danger_line - starve_line) * low_f_w
+                + (safe_line - danger_line) * mid_f_w
                 + (ef - safe_line) * 120
             )
         if ef == 0:
@@ -2662,7 +2691,6 @@ def _canonical_plan_score(
     extra_same_chain_spots = max(0, parked_spots_cnt - len(parked_all_chains))
 
     # Exact 2-day TrafficTracker self-congestion / self-jam penalty for tomorrow (`current_day + 1`)
-    eff_players = max(1, int(players))
     newly_jammed = 0
     newly_busy = 0
     road_stay_sum = 0
@@ -2677,15 +2705,23 @@ def _canonical_plan_score(
             elif flow_after >= busy_th and flow_base < busy_th:
                 newly_busy += 1
 
-    # Tighter tomorrow step budget -> higher cost of jamming highways!
+    # Tighter tomorrow step budget or hyper-fragile road thresholds -> higher cost of jamming highways!
     eve_bottleneck = (busy_th * eff_players <= 6.5) and (next_steps <= 75)
-    if eve_bottleneck:
-        jam_unit_pen = 40_000
-        busy_unit_pen = 8_500
-        road_stay_unit = 260
+    if fragile_roads and next_steps <= 75:
+        jam_unit_pen = 62_000
+        busy_unit_pen = 16_500
+        road_stay_unit = 360
+    elif fragile_roads:
+        jam_unit_pen = 68_000
+        busy_unit_pen = 9_500
+        road_stay_unit = 240
+    elif eve_bottleneck:
+        jam_unit_pen = 36_000
+        busy_unit_pen = 7_500
+        road_stay_unit = 220
     else:
-        jam_unit_pen = 16_000 if next_steps < 80 else 9_000
-        busy_unit_pen = 2_600 if next_steps < 80 else 1_200
+        jam_unit_pen = 14_000 if next_steps < 80 else 8_000
+        busy_unit_pen = 2_200 if next_steps < 80 else 1_100
         road_stay_unit = 90
     traffic_pen = newly_jammed * jam_unit_pen + newly_busy * busy_unit_pen + road_stay_sum * road_stay_unit
 
@@ -2694,8 +2730,8 @@ def _canonical_plan_score(
         + daily_c * 100_000_000
         + len(parked_new_chains) * 220_000
         + len(parked_all_chains) * 145_000
-        + extra_same_chain_spots * 55_000
-        + r.udons * 100_000
+        + extra_same_chain_spots * 45_000
+        + r.udons * udon_w
         + fuel_score
         + min_ef * 1_500
         - zero_fuel_cnt * 180_000
@@ -2837,15 +2873,18 @@ class BiLevelVRPSolver:
         patrol_ids = [aid for aid in sorted(agents) if agents[aid].agent_type == AgentType.PATROL]
         max_f = agents[patrol_ids[0]].max_fuel if patrol_ids else 100
         next_steps = steps_per_day[day] if day < len(steps_per_day) else 75
+        eff_pl = max(1, players)
+        fragile_roads = (day < match_days) and (busy_th * eff_pl <= 2.5) and (jam_th * eff_pl > 2.5)
         danger_line = min(max_f, max(6, (next_steps * 45) // 100)) if day < match_days else 0
 
         candidates: List[Dict[int, List[AgentAction]]] = []
-        native_eng = _get_native_engine() if self.include_legacy_baseline else None
+        native_eng = _get_native_engine(allow_legacy_fallback=self.include_legacy_baseline)
         elapsed = time.perf_counter() - t0
         rem_budget = max(0.02, self.time_budget_sec - elapsed - 0.015)
 
         if native_eng is not None and rem_budget >= 0.16 and len(gm.spots) > 0:
             fut_steps = steps_per_day[day:]
+            has_v2 = hasattr(native_eng, "solve_day_v2")
             (
                 spots_list,
                 spot_id_to_dense,
@@ -2857,12 +2896,14 @@ class BiLevelVRPSolver:
             # 1. Sub-2ms Hungarian MCMF + Flying Rendezvous seed (`ApexChampionSolver`, zero upfront Dijkstra lag!)
             alpha_plan: Optional[Dict[int, List[AgentAction]]] = None
             alpha_warm: Optional[List[List[int]]] = None
+            raw_alpha_warm: Optional[List[List[int]]] = None
             try:
                 from solver.apex_champion_solver import ApexChampionSolver, TacticalPlanMode
 
                 raw_alpha = ApexChampionSolver(TacticalPlanMode.PLAN_ALPHA_BLITZ).plan_day(
                     engine, apply_positioning=False
                 )
+                raw_alpha_warm = _extract_dense_spot_tours_from_plan(gm, agents, raw_alpha, spot_id_to_dense)
                 alpha_plan = CrossDayPositioner.extend_daily_plans(
                     game_map=gm,
                     agents=agents,
@@ -2876,27 +2917,55 @@ class BiLevelVRPSolver:
             except Exception:
                 alpha_plan = None
                 alpha_warm = None
+                raw_alpha_warm = None
 
-            # 2. Full-Depth Primary Native C++20/Rust Island ALNS/SA Wave 1
+            # 2. Full-Depth Primary Native Rust v2 Island ALNS/SA Wave 1
             eve_of_bottleneck = (day < match_days) and (busy_th * max(1, players) <= 6.5) and (next_steps <= 75)
             tight_today = day_steps <= 75
             num_active_chains = len({s.chain_id for s in spots_list if s.current_stock > 0})
-            left_now = max(0.04, (t0 + self.time_budget_sec - 0.025) - time.perf_counter())
-            w1_frac = 0.85 if (eve_of_bottleneck or tight_today or left_now < 0.55) else 0.74
+            post_reserve = min(0.22, max(0.12, self.time_budget_sec * 0.12))
+            left_now = max(0.04, (t0 + self.time_budget_sec - post_reserve) - time.perf_counter())
+            if left_now < 0.45:
+                w1_frac = 0.88
+            elif tight_today:
+                # Leave >=0.45s for MILP + Wave 2 rescue when today's step budget is tight!
+                w1_frac = 0.72
+            else:
+                w1_frac = 0.80
             w1_ms = max(20.0, left_now * w1_frac * 1000.0)
-            nat_plan_1, nat_meta_1 = native_eng.solve_day(
-                gm,
-                agents,
-                day_steps,
-                day,
-                match_days,
-                future_day_steps=fut_steps,
-                warm_tours=alpha_warm,
-                all_collected_chains=all_chains,
-                time_budget_ms=w1_ms,
-                seed=self.seed + day * 97,
-                num_threads=0,
-            )
+            if has_v2:
+                nat_plan_1, nat_meta_1 = native_eng.solve_day_v2(
+                    gm,
+                    agents,
+                    day_steps,
+                    day,
+                    match_days,
+                    future_day_steps=fut_steps,
+                    warm_tours=alpha_warm,
+                    warm_tours_2=raw_alpha_warm if raw_alpha_warm != alpha_warm else None,
+                    all_collected_chains=all_chains,
+                    prev_road_stays=prev_stays if day >= 2 else None,
+                    busy_threshold=busy_th,
+                    jam_threshold=jam_th,
+                    players=players,
+                    time_budget_ms=w1_ms,
+                    seed=self.seed + day * 97,
+                    num_threads=0,
+                )
+            else:
+                nat_plan_1, nat_meta_1 = native_eng.solve_day(
+                    gm,
+                    agents,
+                    day_steps,
+                    day,
+                    match_days,
+                    future_day_steps=fut_steps,
+                    warm_tours=alpha_warm,
+                    all_collected_chains=all_chains,
+                    time_budget_ms=w1_ms,
+                    seed=self.seed + day * 97,
+                    num_threads=0,
+                )
 
             raw_seeds: List[Dict[int, List[AgentAction]]] = []
             if alpha_plan is not None:
@@ -2909,10 +2978,10 @@ class BiLevelVRPSolver:
             )
 
             # 3. Conditional Tight-Day Chain Rescue Wave 2 (when chains < active ceiling!)
-            left_w2 = (t0 + self.time_budget_sec - 0.16) - time.perf_counter()
+            left_w2 = (t0 + self.time_budget_sec - post_reserve) - time.perf_counter()
             if w1_daily_chains < num_active_chains and left_w2 >= 0.09:
                 milp_warm = None
-                if left_w2 >= 0.22 and len(spots_list) >= 6:
+                if left_w2 >= 0.20 and len(spots_list) >= 6:
                     try:
                         from solver_exact.milp_seeder import generate_milp_warm_tours
 
@@ -2932,21 +3001,41 @@ class BiLevelVRPSolver:
                         )
                     except Exception:
                         milp_warm = None
-                w2_ms = max(20.0, ((t0 + self.time_budget_sec - 0.16) - time.perf_counter()) * 1000.0)
+                w2_ms = max(20.0, ((t0 + self.time_budget_sec - post_reserve) - time.perf_counter()) * 1000.0)
                 if w2_ms >= 25.0:
-                    nat_plan_2, _ = native_eng.solve_day(
-                        gm,
-                        agents,
-                        day_steps,
-                        day,
-                        match_days,
-                        future_day_steps=fut_steps,
-                        warm_tours=milp_warm,
-                        all_collected_chains=all_chains,
-                        time_budget_ms=w2_ms,
-                        seed=self.seed + day * 9973 + 41,
-                        num_threads=0,
-                    )
+                    if has_v2:
+                        nat_plan_2, _ = native_eng.solve_day_v2(
+                            gm,
+                            agents,
+                            day_steps,
+                            day,
+                            match_days,
+                            future_day_steps=fut_steps,
+                            warm_tours=milp_warm,
+                            warm_tours_2=alpha_warm,
+                            all_collected_chains=all_chains,
+                            prev_road_stays=prev_stays if day >= 2 else None,
+                            busy_threshold=busy_th,
+                            jam_threshold=jam_th,
+                            players=players,
+                            time_budget_ms=w2_ms,
+                            seed=self.seed + day * 9973 + 41,
+                            num_threads=0,
+                        )
+                    else:
+                        nat_plan_2, _ = native_eng.solve_day(
+                            gm,
+                            agents,
+                            day_steps,
+                            day,
+                            match_days,
+                            future_day_steps=fut_steps,
+                            warm_tours=milp_warm,
+                            all_collected_chains=all_chains,
+                            time_budget_ms=w2_ms,
+                            seed=self.seed + day * 9973 + 41,
+                            num_threads=0,
+                        )
                     raw_seeds.append(nat_plan_2)
 
             # 4. Pre-Sweep Tankers FIRST (`< 3ms`) so ONE fast 2-mode `ctx` covers ALL refuel & patrol end cells!
@@ -3001,6 +3090,7 @@ class BiLevelVRPSolver:
                     match_days,
                     danger_line,
                     eve_of_bottleneck=eve_of_bottleneck,
+                    fragile_roads=fragile_roads,
                 )
                 if scav is not None:
                     candidates.append(scav)
@@ -3012,9 +3102,10 @@ class BiLevelVRPSolver:
                         if dec is not None:
                             candidates.append(dec)
 
-            # 6. Stage 2 Closed-Loop Free-Fuel Udon Explosion (skipped on `eve_of_bottleneck` to protect highways!)
+            # 6. Stage 2 Closed-Loop Free-Fuel Udon Explosion (skipped on tight-fuel/bottleneck non-final days!)
+            skip_s2 = (not is_final) and (eve_of_bottleneck or max_f < 85)
             left_s2 = (t0 + self.time_budget_sec - 0.015) - time.perf_counter()
-            if not eve_of_bottleneck and left_s2 >= 0.035 and candidates:
+            if not skip_s2 and left_s2 >= 0.035 and candidates:
                 best_mid = nat_plan_1
                 best_mid_sc = None
                 for c in candidates:

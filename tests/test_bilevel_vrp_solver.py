@@ -353,3 +353,74 @@ def test_bench_vn_runner_smoke():
     res_cur = run_vn_map(entry, solver_spec="current", budget_sec=0.12, workers=1)
     assert res_cur["invalid_days"] == 0
     assert len(res_cur["per_day"]) == 2
+
+
+from solver.rust_v2_bridge import get_rust_v2_engine
+
+
+def test_rust_v2_engine_multi_patrol_eod_sweep_and_traffic_awareness():
+    v2 = get_rust_v2_engine()
+    assert v2 is not None, "Expected compiled rust_v2/bin/hexudon_v2.dll"
+
+    # 1. Verify Rust v2 internal Stage 4 sweeps >=2 parked low-fuel patrols sequentially in ONE day!
+    w, h = 8, 4
+    spots = {
+        1: UdonSpot(spot_id=0, cell_id=1, chain_id=0, max_stock=5, current_stock=5),
+        6: UdonSpot(spot_id=1, cell_id=6, chain_id=1, max_stock=5, current_stock=5),
+        25: UdonSpot(spot_id=2, cell_id=25, chain_id=2, max_stock=5, current_stock=5),
+    }
+    gm = GameMap(width=w, height=h, terrain_grid=[TerrainType.PLAIN] * (w * h), spots=spots, road_states={})
+    agents = {
+        0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=6, max_fuel=40),
+        1: AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=7, fuel=6, max_fuel=40),
+        2: AgentState(agent_id=2, agent_type=AgentType.PATROL, cell_id=24, fuel=6, max_fuel=40),
+        3: AgentState(agent_id=3, agent_type=AgentType.REFUEL, cell_id=3, fuel=40, max_fuel=40),
+    }
+    plan_v2, meta_v2 = v2.solve_day_v2(
+        gm,
+        agents,
+        day_steps=32,
+        current_day=1,
+        total_days=5,
+        future_day_steps=[70, 70, 70, 70],
+        time_budget_ms=120.0,
+        seed=2026,
+        num_threads=4,
+    )
+    res_v2 = simulate_day(gm, agents, plan_v2, day_steps=32, strict=True)
+    assert res_v2.valid, res_v2.error
+    assert meta_v2["lang"] == "rust_v2"
+    full_patrols = sum(1 for pid in (0, 1, 2) if res_v2.fuels[pid] == 40)
+    assert full_patrols >= 2, f"Expected >=2 patrols swept to full tank inside Rust v2, got {res_v2.fuels}"
+
+    # 2. Verify proactive 2-day jam avoidance on about-to-jam CONGESTED ROAD
+    terrain2 = [TerrainType.PLAIN] * (5 * 3)
+    for x in range(1, 4):
+        terrain2[x] = TerrainType.ROAD
+    gm2 = GameMap(
+        width=5,
+        height=3,
+        terrain_grid=terrain2,
+        spots={4: UdonSpot(spot_id=0, cell_id=4, chain_id=1, max_stock=3, current_stock=3)},
+        road_states={x: RoadState.CONGESTED for x in range(1, 4)},
+    )
+    ag2 = {0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=40, max_fuel=40)}
+    plan_jam, _ = v2.solve_day_v2(
+        gm2,
+        ag2,
+        day_steps=16,
+        current_day=2,
+        total_days=8,
+        future_day_steps=[70] * 6,
+        prev_road_stays={1: 2, 2: 2, 3: 2},
+        busy_threshold=1.0,
+        jam_threshold=2.0,
+        players=1,
+        time_budget_ms=60.0,
+        seed=7,
+        num_threads=2,
+    )
+    r_jam = simulate_day(gm2, ag2, plan_jam, day_steps=16, strict=True)
+    assert r_jam.valid, r_jam.error
+    assert r_jam.udons == 1
+    assert sum(r_jam.stays.get(x, 0) for x in range(1, 4)) == 0
