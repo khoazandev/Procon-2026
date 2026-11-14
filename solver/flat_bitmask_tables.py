@@ -4,15 +4,19 @@ Designed with contiguous integer buffers for direct 1-to-1 portability to Rust.
 """
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass
 import heapq
 import itertools
+import time
 from typing import Dict, List, Optional, Set, Tuple
 
 from core.agent import AgentState, AgentType
 from core.coordinates import cell_id_to_xy, hex_distance
 from core.map import GameMap
+from core.simulator import SimulationEngine, simulate_day
 from core.terrain import RoadState, TerrainType
+from core.traffic import TrafficTracker
 from solver.fleet_role_allocator import determine_optimal_refuel_count
 
 INF_COST: int = 999_999
@@ -49,7 +53,9 @@ class DayBitmaskContext:
     all_stocks_abundant: bool
     node_own_spot_bit: List[int]
     node_own_chain_bit: List[int]
+    nearest_spots: List[Tuple[int, ...]]
     fast: FlatModeMatrix
+    bal: FlatModeMatrix
     eco: FlatModeMatrix
     tanker: FlatModeMatrix
 
@@ -204,6 +210,8 @@ def build_day_bitmask_context(
     jam_threshold: float = 4.0,
     players: int = 2,
     max_plain_hubs: int = 8,
+    extra_hub_cells: Optional[List[int]] = None,
+    fast_eco_only: bool = False,
 ) -> DayBitmaskContext:
     w, h = game_map.width, game_map.height
     num_cells = w * h
@@ -220,7 +228,9 @@ def build_day_bitmask_context(
         fuel_cost[c] = mc.fuel
         adj[c] = tuple(nb for nb in game_map.get_neighbors(c) if terrain[nb] != TerrainType.POND)
 
-    # 2-day sliding-window TrafficTracker self-jamming virtual penalty on non-final days
+    # 2-day sliding-window TrafficTracker self-jamming virtual penalty on non-final days:
+    # Calibrated so SMOOTH ROAD (1s) stays faster than PLAIN (2s), while CONGESTED ROAD (2s)
+    # about to cross jam_threshold detours cleanly onto PLAIN (2s, 1f, 0 road stays).
     road_pen = [0] * num_cells
     if current_day < match_days:
         rem_factor = (match_days - current_day) / max(1, match_days - 1)
@@ -228,11 +238,14 @@ def build_day_bitmask_context(
         prev = prev_day_road_stays if (current_day > 1 and prev_day_road_stays) else {}
         for c in range(num_cells):
             if terrain[c] == TerrainType.ROAD:
-                proj_flow = (prev.get(c, 0) + step_cost[c]) / eff_players
+                sc_c = step_cost[c]
+                proj_flow = (prev.get(c, 0) + sc_c) / eff_players
                 if proj_flow >= jam_threshold:
-                    road_pen[c] = int(round(3500.0 * rem_factor))
+                    # Heavy enough on CONGESTED (2000+650 > PLAIN 2000), gentle enough on SMOOTH (1000+550 < 2000)
+                    base_pen = 750.0 if sc_c >= 2 else 450.0
+                    road_pen[c] = int(round(base_pen * rem_factor))
                 elif proj_flow >= busy_threshold:
-                    road_pen[c] = int(round(1200.0 * rem_factor))
+                    road_pen[c] = int(round(120.0 * rem_factor))
 
     # Active stocked spots sorted deterministically by spot_id
     stocked_spots = sorted(
@@ -330,6 +343,10 @@ def build_day_bitmask_context(
         _add_node(agents[aid].cell_id)
     spot_node_indices = [_add_node(c) for c in spot_cells]
     extra_hub_indices = [_add_node(c) for c in selected_plain_hubs]
+    if extra_hub_cells:
+        for ec in extra_hub_cells:
+            if 0 <= ec < num_cells and terrain[ec] != TerrainType.POND:
+                extra_hub_indices.append(_add_node(ec))
 
     # Rendezvous hubs are STRICTLY restricted to PLAIN cells (spots on PLAIN + central PLAIN cells)
     hub_set: List[int] = []
@@ -346,6 +363,7 @@ def build_day_bitmask_context(
     fast_mat = _run_node_apsp(
         num_cells, adj, step_cost, fuel_cost, road_pen, cell_spot_bit, cell_chain_bit, node_cells, fuel_weight_milli=0
     )
+    # Eco mode (1.15s/fuel): prefers PLAIN (2s+1.15=3.15) over SMOOTH ROAD (1s+2.30=3.30) when fuel is critical
     eco_mat = _run_node_apsp(
         num_cells,
         adj,
@@ -355,20 +373,42 @@ def build_day_bitmask_context(
         cell_spot_bit,
         cell_chain_bit,
         node_cells,
-        fuel_weight_milli=2200,
+        fuel_weight_milli=1150,
     )
-    tanker_mat = _run_node_apsp(
-        num_cells,
-        adj,
-        step_cost,
-        fuel_cost,
-        road_pen,
-        cell_spot_bit,
-        cell_chain_bit,
-        node_cells,
-        fuel_weight_milli=0,
-        zero_fuel=True,
-    )
+    if fast_eco_only:
+        bal_mat = fast_mat
+        tanker_mat = fast_mat
+    else:
+        # Balanced mode (0.35s/fuel): uses SMOOTH ROAD (1s+2*0.35=1.70 < PLAIN 2.35), skips CONGESTED ROAD (2.70 > 2.35)
+        bal_mat = _run_node_apsp(
+            num_cells,
+            adj,
+            step_cost,
+            fuel_cost,
+            road_pen,
+            cell_spot_bit,
+            cell_chain_bit,
+            node_cells,
+            fuel_weight_milli=350,
+        )
+        tanker_mat = _run_node_apsp(
+            num_cells,
+            adj,
+            step_cost,
+            fuel_cost,
+            road_pen,
+            cell_spot_bit,
+            cell_chain_bit,
+            node_cells,
+            fuel_weight_milli=0,
+            zero_fuel=True,
+        )
+
+    nearest_spots: List[Tuple[int, ...]] = []
+    for u in range(num_nodes):
+        base_u = u * num_nodes
+        ordered_s = sorted(spot_node_indices, key=lambda s: fast_mat.steps[base_u + s])
+        nearest_spots.append(tuple(ordered_s))
 
     return DayBitmaskContext(
         num_nodes=num_nodes,
@@ -388,7 +428,9 @@ def build_day_bitmask_context(
         all_stocks_abundant=all_stocks_abundant,
         node_own_spot_bit=node_own_spot_bit,
         node_own_chain_bit=node_own_chain_bit,
+        nearest_spots=nearest_spots,
         fast=fast_mat,
+        bal=bal_mat,
         eco=eco_mat,
         tanker=tanker_mat,
     )
@@ -425,25 +467,122 @@ def _dijkstra_blended_steps(game_map: GameMap, start_cell: int) -> Dict[int, flo
     return dist
 
 
+def compute_cell_shortest_path(
+    game_map: GameMap,
+    src: int,
+    dst: int,
+    *,
+    zero_fuel: bool = False,
+    avoid_roads: bool = False,
+) -> Tuple[int, int, int, Tuple[int, ...]]:
+    """
+    Exact cell-to-cell shortest path returning `(steps, fuel, road_stays, path_cells)`.
+    When `avoid_roads=True`, strongly prefers PLAIN over ROAD when step slack allows,
+    minimizing road congestion for upcoming days.
+    """
+    if src == dst:
+        return 0, 0, 0, (src,)
+    terrain = game_map.terrain_grid
+    if terrain[src] == TerrainType.POND or terrain[dst] == TerrainType.POND:
+        return INF_COST, INF_COST, 0, ()
+
+    n = game_map.width * game_map.height
+    best = [10**18] * n
+    parent = [-1] * n
+    steps_arr = [INF_COST] * n
+    fuel_arr = [INF_COST] * n
+    rstays_arr = [0] * n
+
+    best[src] = 0
+    steps_arr[src] = 0
+    fuel_arr[src] = 0
+    pq: List[Tuple[int, int]] = [(0, src)]
+
+    while pq:
+        d, u = heapq.heappop(pq)
+        if d > best[u]:
+            continue
+        if u == dst:
+            break
+        mc = game_map.get_movement_cost(u)
+        sc = mc.steps
+        fc = 0 if zero_fuel else mc.fuel
+        ns = steps_arr[u] + sc
+        nf = fuel_arr[u] + fc
+        for v in game_map.get_neighbors(u):
+            if terrain[v] == TerrainType.POND:
+                continue
+            v_is_road = terrain[v] == TerrainType.ROAD
+            # Arrival at v records 1 stay; leaving v later (if v != dst) records (v_steps - 1) additional stays
+            add_rs = 0
+            if v_is_road:
+                v_steps = game_map.get_movement_cost(v).steps if v != dst else 1
+                add_rs = v_steps
+            nrs = rstays_arr[u] + add_rs
+            if avoid_roads:
+                # Prefer 0 road stays primary (up to ~2.2x step trade-off), then steps, then fuel
+                ew = sc * 1000 + fc * 350 + (add_rs * 1650 if v_is_road else 0)
+            else:
+                ew = sc * 1000 + fc * 10 + (add_rs * 3 if v_is_road else 0)
+            nd = d + ew
+            if nd < best[v]:
+                best[v] = nd
+                parent[v] = u
+                steps_arr[v] = ns
+                fuel_arr[v] = nf
+                rstays_arr[v] = nrs
+                heapq.heappush(pq, (nd, v))
+
+    if steps_arr[dst] >= INF_COST:
+        return INF_COST, INF_COST, 0, ()
+
+    rev = [dst]
+    cur = dst
+    while cur != src:
+        cur = parent[cur]
+        if cur < 0:
+            return INF_COST, INF_COST, 0, ()
+        rev.append(cur)
+    rev.reverse()
+    return steps_arr[dst], fuel_arr[dst], rstays_arr[dst], tuple(rev)
+
+
+def _bfs_hops_map(game_map: GameMap, start_cell: int) -> Dict[int, int]:
+    terrain = game_map.terrain_grid
+    if terrain[start_cell] == TerrainType.POND:
+        return {}
+    dist: Dict[int, int] = {start_cell: 0}
+    q = deque([start_cell])
+    while q:
+        u = q.popleft()
+        nd = dist[u] + 1
+        for nb in game_map.get_neighbors(u):
+            if terrain[nb] != TerrainType.POND and nb not in dist:
+                dist[nb] = nd
+                q.append(nb)
+    return dist
+
+
 def allocate_step_weighted_roles(
     game_map: GameMap,
     agent_starting_cells: Dict[int, int],
     day_steps: Optional[List[int]] = None,
     fuel_limit: Optional[int] = None,
+    *,
+    players: int = 4,
+    busy: float = 8.0,
+    jammed: float = 16.0,
+    rollout: bool = True,
+    rollout_budget_sec: float = 0.85,
 ) -> Dict[int, AgentType]:
     """
-    Allocates PATROL and REFUEL roles using exact 1-median / 2-median over terrain step costs
-    instead of unweighted hex hop counts, preventing mountain-trapped tanker spawns.
+    Allocates PATROL and REFUEL roles using multi-candidate native match rollout (with exact
+    `players` 2-day TrafficTracker physics) when `fast_core` is available, falling back cleanly
+    to exact 1-median / 2-median over terrain step costs.
     """
     num_agents = len(agent_starting_cells)
     if num_agents == 0:
         return {}
-
-    num_refuels = determine_optimal_refuel_count(
-        game_map.width, game_map.height, num_agents, day_steps=day_steps, fuel_limit=fuel_limit
-    )
-    if num_refuels == 0:
-        return {aid: AgentType.PATROL for aid in agent_starting_cells}
 
     spots = list(game_map.spots.values())
     cx = game_map.width / 2.0
@@ -455,8 +594,18 @@ def allocate_step_weighted_roles(
 
     step_dists = {aid: _dijkstra_blended_steps(game_map, cid) for aid, cid in agent_starting_cells.items()} if spots else {}
 
-    if num_refuels == 2 and spots and num_agents >= 2:
-        best_pair = min(
+    ranked_step = sorted(
+        agent_starting_cells.keys(),
+        key=lambda aid: (
+            sum(step_dists[aid].get(sp.cell_id, 999999.0) for sp in spots) if spots else center_dist[aid],
+            center_dist[aid],
+            aid,
+        ),
+    )
+
+    best_pair_step: Optional[Tuple[int, int]] = None
+    if spots and num_agents >= 2:
+        best_pair_step = min(
             itertools.combinations(sorted(agent_starting_cells), 2),
             key=lambda pair: (
                 sum(
@@ -468,17 +617,141 @@ def allocate_step_weighted_roles(
                 pair[1],
             ),
         )
-        refuel_ids = set(best_pair)
+
+    if (
+        rollout
+        and day_steps
+        and fuel_limit is not None
+        and fuel_limit < 2 * sum(day_steps)
+        and len(spots) >= 8
+        and num_agents >= 3
+        and rollout_budget_sec > 0.05
+    ):
+        try:
+            from fast_core.bridge import get_winner_engine
+
+            eng = get_winner_engine()
+            if eng is not None:
+                bfs_dists = {aid: _bfs_hops_map(game_map, cid) for aid, cid in agent_starting_cells.items()}
+                ranked_bfs = sorted(
+                    agent_starting_cells.keys(),
+                    key=lambda aid: (
+                        sum(bfs_dists[aid].get(sp.cell_id, 999999) for sp in spots),
+                        center_dist[aid],
+                        aid,
+                    ),
+                )
+
+                cand_tanker_sets: List[Tuple[int, ...]] = []
+
+                def _push_cand(t_set: Tuple[int, ...]) -> None:
+                    norm = tuple(sorted(t_set))
+                    if norm not in cand_tanker_sets:
+                        cand_tanker_sets.append(norm)
+
+                total_steps = sum(day_steps)
+                # Only test unambiguous top 1-medians (step-weighted vs BFS) + 2-median / 0-tanker!
+                _push_cand((ranked_step[0],))
+                _push_cand((ranked_bfs[0],))
+
+                if num_agents >= 5 and total_steps > 1.80 * fuel_limit and best_pair_step is not None:
+                    _push_cand(best_pair_step)
+                if total_steps <= 2.05 * fuel_limit:
+                    _push_cand(())
+
+                if len(cand_tanker_sets) == 1:
+                    only_tk = set(cand_tanker_sets[0])
+                    return {
+                        aid: (AgentType.REFUEL if aid in only_tk else AgentType.PATROL)
+                        for aid in sorted(agent_starting_cells)
+                    }
+
+                n_days = len(day_steps)
+                eff_players = max(1, int(players))
+                per_day_ms = max(78.0, min(105.0, (rollout_budget_sec * 1150.0) / max(1, len(cand_tanker_sets) * n_days)))
+                deadline = time.perf_counter() + max(0.30, rollout_budget_sec * 1.65)
+                road_cells = {c for c, t in enumerate(game_map.terrain_grid) if t == TerrainType.ROAD}
+
+                best_key: Optional[Tuple[int, int, int, int]] = None
+                best_roles: Optional[Dict[int, AgentType]] = None
+
+                for idx_c, tk_tuple in enumerate(cand_tanker_sets):
+                    if time.perf_counter() >= deadline and best_roles is not None:
+                        break
+                    tk_set = set(tk_tuple)
+                    cand_roles = {
+                        aid: (AgentType.REFUEL if aid in tk_set else AgentType.PATROL)
+                        for aid in sorted(agent_starting_cells)
+                    }
+                    gm_copy = GameMap(
+                        width=game_map.width,
+                        height=game_map.height,
+                        terrain_grid=list(game_map.terrain_grid),
+                        spots={
+                            cid: type(sp)(sp.spot_id, sp.cell_id, sp.chain_id, sp.max_stock, sp.max_stock)
+                            for cid, sp in game_map.spots.items()
+                        },
+                        road_states={},
+                    )
+                    ag_copy = {
+                        aid: AgentState(
+                            agent_id=aid,
+                            agent_type=cand_roles[aid],
+                            cell_id=agent_starting_cells[aid],
+                            fuel=fuel_limit,
+                            max_fuel=fuel_limit,
+                        )
+                        for aid in sorted(agent_starting_cells)
+                    }
+                    sim = SimulationEngine(gm_copy, ag_copy, n_days, list(day_steps))
+                    tracker = TrafficTracker(busy, jammed)
+                    ok_all = True
+                    for d in range(1, n_days + 1):
+                        plan, _ = eng.solve_day(
+                            gm_copy,
+                            sim.agents,
+                            day_steps[d - 1],
+                            d,
+                            n_days,
+                            day_steps[d:],
+                            all_collected_chains=sim.all_collected_chains,
+                            time_budget_ms=per_day_ms,
+                            seed=313 + idx_c * 29 + d,
+                            num_threads=8,
+                        )
+                        res = simulate_day(gm_copy, sim.agents, plan, day_steps[d - 1], strict=True)
+                        if not res.valid:
+                            ok_all = False
+                            break
+                        for cid, cnt in res.stays.items():
+                            if cid in road_cells and cnt:
+                                tracker.record_stop(d, cid, cnt)
+                        sim.apply_day_result(res)
+                        if d < n_days:
+                            sim.advance_day()
+                            gm_copy.road_states = tracker.compute_road_states(d + 1, road_cells, eff_players)
+                    if not ok_all:
+                        continue
+                    ms = sim.calculate_scores()
+                    key = (ms.unique_chains_total, ms.daily_unique_chains_sum, ms.total_udons, -len(tk_tuple))
+                    if best_key is None or key > best_key:
+                        best_key = key
+                        best_roles = cand_roles
+                if best_roles is not None:
+                    return best_roles
+        except Exception:
+            pass
+
+    num_refuels = determine_optimal_refuel_count(
+        game_map.width, game_map.height, num_agents, day_steps=day_steps, fuel_limit=fuel_limit
+    )
+    if num_refuels == 0:
+        return {aid: AgentType.PATROL for aid in agent_starting_cells}
+
+    if num_refuels == 2 and best_pair_step is not None:
+        refuel_ids = set(best_pair_step)
     else:
-        ranked = sorted(
-            agent_starting_cells.keys(),
-            key=lambda aid: (
-                sum(step_dists[aid].get(sp.cell_id, 999999.0) for sp in spots) if spots else center_dist[aid],
-                center_dist[aid],
-                aid,
-            ),
-        )
-        refuel_ids = set(ranked[: min(num_refuels, num_agents)])
+        refuel_ids = set(ranked_step[: min(num_refuels, num_agents)])
 
     return {
         aid: (AgentType.REFUEL if aid in refuel_ids else AgentType.PATROL)

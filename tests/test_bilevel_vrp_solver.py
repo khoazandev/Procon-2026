@@ -102,7 +102,93 @@ def test_step_weighted_role_allocator_avoids_mountain_trapped_spawn():
 
 from core.simulator import SimulationEngine
 from core.traffic import TrafficTracker
-from solver.bilevel_vrp_solver import BiLevelVRPSolver
+from solver.bilevel_vrp_solver import (
+    BiLevelVRPSolver,
+    _decongest_plan_for_tomorrow,
+    _exact_eod_parked_sweep,
+)
+
+
+def test_exact_eod_parked_sweep_refuels_multiple_parked_patrols():
+    w, h = 6, 3
+    gm = GameMap(width=w, height=h, terrain_grid=[TerrainType.PLAIN] * (w * h), spots={}, road_states={})
+    p0 = AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=5, max_fuel=40)
+    p1 = AgentState(agent_id=1, agent_type=AgentType.PATROL, cell_id=5, fuel=6, max_fuel=40)
+    p2 = AgentState(agent_id=2, agent_type=AgentType.PATROL, cell_id=17, fuel=4, max_fuel=40)
+    r3 = AgentState(agent_id=3, agent_type=AgentType.REFUEL, cell_id=2, fuel=40, max_fuel=40)
+    agents = {0: p0, 1: p1, 2: p2, 3: r3}
+    day_steps = 20
+
+    swept, claimed = _exact_eod_parked_sweep(
+        game_map=gm,
+        refuels=[r3],
+        patrols=[p0, p1, p2],
+        tanker_prefixes={3: ([], 2, 0)},
+        patrol_stops={0: (0, 2, 5), 1: (5, 3, 6), 2: (17, 4, 4)},
+        already_full_patrols=set(),
+        day_steps=day_steps,
+        danger_line=15,
+    )
+    assert claimed == {0, 1, 2}
+    plan = pad_plan(
+        gm,
+        agents,
+        {
+            0: [AgentAction(AgentActionType.WAIT, wait_steps=day_steps)],
+            1: [AgentAction(AgentActionType.WAIT, wait_steps=day_steps)],
+            2: [AgentAction(AgentActionType.WAIT, wait_steps=day_steps)],
+            3: swept[3],
+        },
+        day_steps=day_steps,
+    )
+    res = simulate_day(gm, agents, plan, day_steps=day_steps, strict=True)
+    assert res.valid, res.error
+    assert res.fuels[0] == 40 and res.fuels[1] == 40 and res.fuels[2] == 40
+
+
+def test_decongest_plan_for_tomorrow_reroutes_risky_road_onto_plain():
+    w, h = 5, 3
+    terrain = [TerrainType.PLAIN] * (w * h)
+    for x in range(1, 4):
+        terrain[x] = TerrainType.ROAD
+    spots = {4: UdonSpot(spot_id=0, cell_id=4, chain_id=1, max_stock=3, current_stock=3)}
+    gm = GameMap(
+        width=w,
+        height=h,
+        terrain_grid=terrain,
+        spots=spots,
+        road_states={x: RoadState.SMOOTH for x in range(1, 4)},
+    )
+    agents = {0: AgentState(agent_id=0, agent_type=AgentType.PATROL, cell_id=0, fuel=40, max_fuel=40)}
+    day_steps = 14
+    road_plan = {
+        0: [
+            AgentAction(AgentActionType.MOVE, target_cell_id=1),
+            AgentAction(AgentActionType.MOVE, target_cell_id=2),
+            AgentAction(AgentActionType.MOVE, target_cell_id=3),
+            AgentAction(AgentActionType.MOVE, target_cell_id=4),
+        ]
+    }
+    r_before = simulate_day(gm, agents, pad_plan(gm, agents, road_plan, day_steps), day_steps, strict=True)
+    assert r_before.valid and sum(r_before.stays.get(x, 0) for x in range(1, 4)) > 0
+
+    rerouted = _decongest_plan_for_tomorrow(
+        base_plan=road_plan,
+        game_map=gm,
+        agents=agents,
+        day_steps=day_steps,
+        current_day=1,
+        match_days=5,
+        danger_line=10,
+        prev_stays={},
+        busy_th=1.0,
+        players=1,
+    )
+    assert rerouted is not None
+    r_after = simulate_day(gm, agents, rerouted, day_steps, strict=True)
+    assert r_after.valid, r_after.error
+    assert r_after.chains == r_before.chains and r_after.udons == r_before.udons
+    assert sum(r_after.stays.get(x, 0) for x in range(1, 4)) == 0
 
 
 def test_bilevel_solver_refuels_multiple_patrols_in_one_day():

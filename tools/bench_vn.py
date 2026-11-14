@@ -55,12 +55,24 @@ def _build_solver_and_roles(
 
     if solver_spec == "current":
         roles = allocate_fleet_roles(
-            game_map, start_dict, day_steps=params.day_steps, fuel_limit=params.fuel_limit
+            game_map,
+            start_dict,
+            day_steps=params.day_steps,
+            fuel_limit=params.fuel_limit,
+            players=players,
+            busy=params.busy,
+            jammed=params.jammed,
         )
         solver: Any = LivePipeline(budget_sec)
     elif solver_spec == "bilevel":
         roles = allocate_step_weighted_roles(
-            game_map, start_dict, day_steps=params.day_steps, fuel_limit=params.fuel_limit
+            game_map,
+            start_dict,
+            day_steps=params.day_steps,
+            fuel_limit=params.fuel_limit,
+            players=players,
+            busy=params.busy,
+            jammed=params.jammed,
         )
         solver = BiLevelVRPSolver(
             time_budget_sec=budget_sec,
@@ -74,7 +86,13 @@ def _build_solver_and_roles(
         mod = importlib.import_module(mod_name)
         cls = getattr(mod, cls_name)
         roles = allocate_step_weighted_roles(
-            game_map, start_dict, day_steps=params.day_steps, fuel_limit=params.fuel_limit
+            game_map,
+            start_dict,
+            day_steps=params.day_steps,
+            fuel_limit=params.fuel_limit,
+            players=players,
+            busy=params.busy,
+            jammed=params.jammed,
         )
         sig = inspect.signature(cls)
         kwargs: Dict[str, Any] = {}
@@ -222,8 +240,10 @@ def run_jp_suite(
             solver_spec, gm, starts, params, budget_sec=budget_sec, workers=workers, effective_players=teams
         )
         ids = [f"T{i}" for i in range(teams)]
-        # Opponent teams keep standard roles for apples-to-apples comparison with bench_official.py
-        opp_roles = allocate_fleet_roles(gm, dict(enumerate(starts)), day_steps=params.day_steps, fuel_limit=params.fuel_limit)
+        # Opponent teams keep standard static roles for fast apples-to-apples comparison with bench_official.py
+        opp_roles = allocate_fleet_roles(
+            gm, dict(enumerate(starts)), day_steps=params.day_steps, fuel_limit=params.fuel_limit, rollout=False
+        )
         opp_kinds = [int(opp_roles[i]) for i in range(len(starts))]
         teams_agents = {"T0": build_agents(starts, kinds, params.fuel_limit)}
         for tid in ids[1:]:
