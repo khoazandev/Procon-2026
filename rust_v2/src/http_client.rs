@@ -2,18 +2,20 @@ use std::fmt;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering as AtomicOrd};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::grid::{BitMask256, GridInfo, MAX_CELLS};
 use crate::json::{parse_json, to_json_string, JsonVal};
 use crate::polish::score_config_plan;
+use crate::repr::CrowdStateHistory;
 use crate::roles::allocate_fleet_roles;
 use crate::seeder::{seed_day_fast, TacticalStyle};
 use crate::sim::{simulate_day_trace, FlatPlan};
-use crate::solver::solve_day_full;
+use crate::solver::{solve_day_matheuristic, MatheuristicOptions};
 use crate::wire::{
-    encode_wire_plan, make_emergency_wait_plan, parse_day_info, parse_match_config,
+    encode_wire_plan, make_emergency_wait_plan, parse_day_info, parse_match_config, parse_others,
 };
 
 #[derive(Debug)]
@@ -904,6 +906,28 @@ pub fn run_live_match(
     threads: usize,
     verbose: bool,
 ) -> Result<LiveMatchReport, ApiError> {
+    run_live_match_with_cluster(
+        api,
+        margin_sec,
+        poll_ms,
+        practice_budget_sec,
+        threads,
+        verbose,
+        None,
+    )
+}
+
+pub fn run_live_match_with_cluster(
+    api: &mut dyn MatchServerApi,
+    margin_sec: f64,
+    poll_ms: u64,
+    practice_budget_sec: f64,
+    threads: usize,
+    verbose: bool,
+    commander: Option<&crate::cluster::ClusterCommander>,
+) -> Result<LiveMatchReport, ApiError> {
+    static NEXT_MATCH_EPOCH: AtomicU32 = AtomicU32::new(1);
+    let match_epoch = NEXT_MATCH_EPOCH.fetch_add(1, AtomicOrd::Relaxed).max(1);
     let poll_dur = Duration::from_millis(poll_ms.max(1));
 
     // 1. Poll match configuration
@@ -933,7 +957,11 @@ pub fn run_live_match(
     };
 
     let cfg = parse_match_config(&cfg_json).map_err(ApiError::Parse)?;
+    let mut crowd_hist = CrowdStateHistory::new();
     let kinds = allocate_fleet_roles(&cfg, 350.0);
+    if let Some(cmd) = commander {
+        cmd.broadcast_match_init(match_epoch, &to_json_string(&cfg_json), &kinds);
+    }
     if let Err(e) = submit_kinds_with_retry(api, &kinds, Duration::from_secs(5), verbose) {
         if verbose {
             eprintln!("[live] submit_kinds skipped/failed: {}", e);
@@ -1019,6 +1047,13 @@ pub fn run_live_match(
         }
 
         let road_state = info.build_road_state(cfg.num_cells);
+        let prev_stays_opt = if has_prev_stays {
+            Some(&prev_road_stays[..cfg.num_cells])
+        } else {
+            None
+        };
+        let parsed_others = parse_others(&info.others, cfg.num_cells);
+        crowd_hist.update(&cfg, day, &road_state, &parsed_others, prev_stays_opt);
         let grid = Box::new(GridInfo::new(
             cfg.width,
             cfg.height,
@@ -1114,11 +1149,6 @@ pub fn run_live_match(
             );
         }
 
-        let prev_stays_opt = if has_prev_stays {
-            Some(&prev_road_stays[..cfg.num_cells])
-        } else {
-            None
-        };
         let mut base_score = score_config_plan(
             &cfg,
             prev_stays_opt,
@@ -1179,7 +1209,7 @@ pub fn run_live_match(
         let mut p2_better: Option<FlatPlan> = None;
         if rem_ms >= 40.0 {
             let day_seed = 2026u64.wrapping_add((day as u64).wrapping_mul(97));
-            let summary = solve_day_full(
+            let summary = solve_day_matheuristic(
                 &cfg,
                 &road_state,
                 prev_stays_opt,
@@ -1192,6 +1222,14 @@ pub fn run_live_match(
                 rem_ms,
                 day_seed,
                 threads,
+                MatheuristicOptions {
+                    crowd_hist: Some(&crowd_hist),
+                    parsed_others: &parsed_others,
+                    commander,
+                    match_epoch,
+                    enable_gpu_mc: true,
+                    enable_early_stop: matches!(api.mode(), MatchMode::Live | MatchMode::Competitive),
+                },
             );
             let tr2 = simulate_day_trace(
                 &grid,
@@ -1218,7 +1256,9 @@ pub fn run_live_match(
                     current_day_1idx,
                     &tr2,
                 );
-                debug_assert_eq!(p2_score, summary.canonical_score);
+                if cfg.players < 6 {
+                    debug_assert_eq!(p2_score, summary.canonical_score);
+                }
                 if p2_score > base_score || (api.mode() == MatchMode::Live && accepted_plan.is_none()) {
                     p2_better = Some(summary.plan);
                 }
@@ -2033,5 +2073,143 @@ mod tests {
         assert_eq!(sc_empty, 204);
         assert!(body_empty.is_empty());
         assert!(parse_curl_stdout(b"\n__HTTP_STATUS__:000", b"timeout", false).is_err());
+    }
+
+    #[test]
+    fn test_run_live_match_with_cluster_2pc_loopback_e2e() {
+        let cfg_raw = make_loopback_12x12_config_json();
+        let cfg = parse_match_config(&parse_json(&cfg_raw).unwrap()).unwrap();
+
+        struct ClusterLiveState {
+            cfg_raw: String,
+            cfg: MatchConfig,
+            kinds: Vec<i32>,
+            current_day: i32,
+            agent_cells: Vec<i32>,
+            agent_fuels: Vec<i32>,
+            tracker: TrafficTracker,
+        }
+        let state = Arc::new(Mutex::new(ClusterLiveState {
+            cfg_raw,
+            cfg: cfg.clone(),
+            kinds: vec![0; cfg.num_agents],
+            current_day: 0,
+            agent_cells: cfg.agent_starts.clone(),
+            agent_fuels: vec![cfg.fuel_limit; cfg.num_agents],
+            tracker: TrafficTracker::new(cfg.busy, cfg.jammed),
+        }));
+
+        let st_bg = Arc::clone(&state);
+        let server = LoopbackServer::spawn(move |req, stream| {
+            let mut st = st_bg.lock().unwrap();
+            match (req.method.as_str(), req.target.as_str()) {
+                ("GET", "/api/game/config?game_id=g_2pc") => {
+                    let body = st.cfg_raw.clone();
+                    write_mock_resp(stream, 200, "OK", &body, false);
+                }
+                ("POST", "/api/game/agent-types") => {
+                    let body = parse_json(&req.body).unwrap();
+                    let arr = body.get("types").and_then(|v| v.as_arr()).unwrap();
+                    st.kinds = arr.iter().map(|x| x.as_i32().unwrap()).collect();
+                    write_mock_resp(stream, 200, "OK", r#"{"ok":true}"#, false);
+                }
+                ("GET", "/api/game/day?game_id=g_2pc") => {
+                    let d = st.current_day;
+                    let rs = st.tracker.compute_road_state(
+                        (d + 1) as usize,
+                        st.cfg.num_cells,
+                        &st.cfg.is_road,
+                        st.cfg.players,
+                    );
+                    let mut body = build_day_json(d, &st.agent_cells, &st.agent_fuels, &st.kinds, &rs);
+                    // Inject live `others` array to exercise CrowdStateHistory::update
+                    if let Some(idx) = body.rfind('}') {
+                        body.replace_range(
+                            idx..=idx,
+                            r#","others":[{"id":7,"agents":[{"pos":0,"fuel":40,"kind":"patrol"}]}]}"#,
+                        );
+                    }
+                    write_mock_resp(stream, 200, "OK", &body, false);
+                }
+                ("POST", "/api/game/competitive/actions") => {
+                    let body = parse_json(&req.body).unwrap();
+                    let day = body.get("day").and_then(|v| v.as_i32()).unwrap();
+                    let wire = parse_wire_actions_json(body.get("actions").unwrap());
+                    let d = day as usize;
+                    let rs = st.tracker.compute_road_state(
+                        d + 1,
+                        st.cfg.num_cells,
+                        &st.cfg.is_road,
+                        st.cfg.players,
+                    );
+                    let grid = Box::new(GridInfo::new(
+                        st.cfg.width,
+                        st.cfg.height,
+                        &st.cfg.terrain,
+                        &rs,
+                    ));
+                    let flat = decode_wire_plan(&grid, &st.agent_cells, &wire).unwrap();
+                    let tr = simulate_day_trace(
+                        &grid,
+                        st.cfg.day_steps[d],
+                        st.cfg.fuel_limit,
+                        st.cfg.num_spots,
+                        st.cfg.num_agents,
+                        &st.cfg.cell_spot,
+                        &st.cfg.spot_chain,
+                        &st.cfg.spot_stock,
+                        &st.kinds,
+                        &st.agent_cells,
+                        &st.agent_fuels,
+                        None,
+                        &flat,
+                        true,
+                    );
+                    assert!(tr.valid, "2-PC competitive plan must be strictly valid");
+                    let is_road = st.cfg.is_road.clone();
+                    st.tracker.record_stays(d + 1, &tr.stays, &is_road);
+                    let na = st.cfg.num_agents;
+                    st.agent_cells.copy_from_slice(&tr.end_cells[..na]);
+                    st.agent_fuels.copy_from_slice(&tr.end_fuels[..na]);
+                    st.current_day += 1;
+                    write_mock_resp(
+                        stream,
+                        200,
+                        "OK",
+                        r#"{"valid":true,"accepted":true,"revision":1}"#,
+                        false,
+                    );
+                }
+                ("GET", "/api/game/result?game_id=g_2pc") => {
+                    write_mock_resp(stream, 200, "OK", r#"{"status":"finished"}"#, false);
+                }
+                _ => write_mock_resp(stream, 404, "Not Found", r#"{}"#, false),
+            }
+        });
+
+        let cmd = crate::cluster::ClusterCommander::bind("127.0.0.1:0").unwrap();
+        let worker = crate::cluster::spawn_worker_background(cmd.local_addr(), 1);
+        let tw = Instant::now();
+        while cmd.connected_workers() == 0 && tw.elapsed() < Duration::from_millis(300) {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        let mut client = VnServerClient::new(
+            &server.base_url(),
+            "tok",
+            "g_2pc",
+            MatchMode::Competitive,
+            5,
+        );
+        let report = run_live_match_with_cluster(&mut client, 0.2, 10, 0.16, 1, false, Some(&cmd))
+            .expect("2-PC cluster competitive match should succeed");
+
+        worker.stop();
+        cmd.shutdown();
+
+        assert_eq!(report.days_completed, 2);
+        assert!(report.mismatches.is_empty());
+        assert_eq!(report.unique_chains, 10);
+        assert!(report.daily_chains_sum > 0);
     }
 }

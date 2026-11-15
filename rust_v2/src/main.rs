@@ -4,7 +4,9 @@ use hexudon_v2::arena::{
     bench_jp_official, bench_vn_mock_contest, bench_vn_practice, resolve_threads,
     write_bench_results_with_budget, MapBenchRow,
 };
-use hexudon_v2::http_client::{run_live_match, JpServerClient, MatchMode, VnServerClient};
+use hexudon_v2::http_client::{
+    run_live_match_with_cluster, JpServerClient, MatchMode, VnServerClient,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServerKind {
@@ -408,7 +410,7 @@ fn resolve_out_path(repo_root: &Path, out: &Path) -> PathBuf {
 
 fn run_play(args: PlayArgs) -> Result<(), String> {
     let threads = resolve_threads(args.threads);
-    let _commander = if let Some(ref bind_addr) = args.cluster_bind {
+    let commander = if let Some(ref bind_addr) = args.cluster_bind {
         Some(hexudon_v2::cluster::ClusterCommander::bind(bind_addr)?)
     } else {
         None
@@ -423,13 +425,14 @@ fn run_play(args: PlayArgs) -> Result<(), String> {
                         .to_string()
                 })?;
             let mut client = JpServerClient::new(&args.url, &token, 100);
-            let rep = run_live_match(
+            let rep = run_live_match_with_cluster(
                 &mut client,
                 args.margin_sec,
                 150,
                 args.budget_sec,
                 threads,
                 args.verbose,
+                commander.as_ref(),
             )
             .map_err(|e| format!("JP live match error: {}", e))?;
             println!(
@@ -470,13 +473,14 @@ fn run_play(args: PlayArgs) -> Result<(), String> {
             };
 
             let mut client = VnServerClient::new(&args.url, &token, &game_id, args.mode, 120);
-            let rep = run_live_match(
+            let rep = run_live_match_with_cluster(
                 &mut client,
                 args.margin_sec,
                 200,
                 args.budget_sec,
                 threads,
                 args.verbose,
+                commander.as_ref(),
             )
             .map_err(|e| format!("VN match error: {}", e))?;
             println!(

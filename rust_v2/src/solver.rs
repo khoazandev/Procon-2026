@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering as AtomicOrd};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering as AtomicOrd};
 use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -321,10 +321,11 @@ impl SolverProblem {
                         } else {
                             4_500.0
                         };
-                        self.road_pen[c] = (base_pen * urgency).round() as u64;
+                        self.road_pen[c] = self.road_pen[c].max((base_pen * urgency).round() as u64);
                     } else if proj_flow >= self.busy_th {
                         let base_busy = if high_jam_sens { 2_800.0 } else { 1_400.0 };
-                        self.road_pen[c] = (base_busy * urgency).round() as u64;
+                        self.road_pen[c] =
+                            self.road_pen[c].max((base_busy * urgency).round() as u64);
                     }
                 }
             }
@@ -333,7 +334,7 @@ impl SolverProblem {
             if self.spot_stock[s] > 0 {
                 let sc = self.spot_cell[s] as usize;
                 if sc < n {
-                    self.spot_bonus[sc] = 140;
+                    self.spot_bonus[sc] = self.spot_bonus[sc].max(140);
                 }
             }
         }
@@ -3650,22 +3651,61 @@ pub(crate) fn solve_day_core_with_init(
     seed: u64,
     threads: usize,
 ) -> (FlatPlan, DecodedMetrics, CandidateState, u64) {
+    let (plan, metrics, state, iters, _islands, _es) = solve_day_core_ext(
+        prob,
+        warm1,
+        warm2,
+        init_state,
+        temp_scale,
+        rem_ms,
+        seed,
+        threads,
+        None,
+    );
+    (plan, metrics, state, iters)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_day_core_ext(
+    prob: &SolverProblem,
+    warm1: Option<(&[i32], &[i32])>,
+    warm2: Option<(&[i32], &[i32])>,
+    init_state: Option<&CandidateState>,
+    temp_scale: f64,
+    rem_ms: f64,
+    seed: u64,
+    threads: usize,
+    early_stop_ceiling: Option<i32>,
+) -> (FlatPlan, DecodedMetrics, CandidateState, u64, Vec<FlatPlan>, bool) {
     let t_core = Instant::now();
     let eff_ms = rem_ms.max(1.0);
     let deadline = t_core + Duration::from_micros((eff_ms * 965.0) as u64);
+    let es_ceil = early_stop_ceiling.unwrap_or(0);
+    let es_min_elapsed_us = ((eff_ms * 0.25).clamp(100.0, 380.0) * 1000.0) as u64;
+    let es_plateau_us = ((eff_ms * 0.15).clamp(70.0, 220.0) * 1000.0) as u64;
 
     struct SharedBest {
         plan: FlatPlan,
         metrics: DecodedMetrics,
         state: CandidateState,
+        sig_obj: i64,
+        sig_chains: i32,
+        sig_udons: i32,
     }
 
     let global_best_obj = AtomicI64::new(i64::MIN / 2);
+    let best_daily_chains = AtomicI64::new(0);
+    let last_improve_us = AtomicU64::new(0);
+    let early_stop_flag = AtomicBool::new(false);
     let total_iters = AtomicU64::new(0);
+    let island_plans: Mutex<Vec<FlatPlan>> = Mutex::new(Vec::with_capacity(threads.max(1)));
     let shared_best = Mutex::new(SharedBest {
         plan: FlatPlan::default(),
         metrics: DecodedMetrics::default(),
         state: CandidateState::default(),
+        sig_obj: i64::MIN / 2,
+        sig_chains: 0,
+        sig_udons: 0,
     });
 
     {
@@ -3676,10 +3716,14 @@ pub(crate) fn solve_day_core_with_init(
         decode_and_score(prob, &empty_st, &mut ws, &mut tmp_p, &mut tmp_m);
         if tmp_m.valid {
             global_best_obj.store(tmp_m.objective, AtomicOrd::Relaxed);
+            best_daily_chains.store(tmp_m.daily_chains as i64, AtomicOrd::Relaxed);
             let mut sb = shared_best.lock().unwrap();
             sb.plan = tmp_p;
             sb.metrics = tmp_m;
             sb.state = empty_st;
+            sb.sig_obj = tmp_m.objective;
+            sb.sig_chains = tmp_m.daily_chains;
+            sb.sig_udons = tmp_m.udons;
         }
         if let Some(st0) = init_state {
             let mut init_p = FlatPlan::default();
@@ -3687,10 +3731,14 @@ pub(crate) fn solve_day_core_with_init(
             decode_and_score(prob, st0, &mut ws, &mut init_p, &mut init_m);
             if init_m.valid && init_m.objective > global_best_obj.load(AtomicOrd::Relaxed) {
                 global_best_obj.store(init_m.objective, AtomicOrd::Relaxed);
+                best_daily_chains.store(init_m.daily_chains as i64, AtomicOrd::Relaxed);
                 let mut sb = shared_best.lock().unwrap();
                 sb.plan = init_p;
                 sb.metrics = init_m;
                 sb.state = st0.clone();
+                sb.sig_obj = init_m.objective;
+                sb.sig_chains = init_m.daily_chains;
+                sb.sig_udons = init_m.udons;
             }
         }
     }
@@ -3704,8 +3752,12 @@ pub(crate) fn solve_day_core_with_init(
         for tid in 0..threads.max(1) {
             let prob_ref = prob;
             let obj_ref = &global_best_obj;
+            let chains_ref = &best_daily_chains;
+            let imp_us_ref = &last_improve_us;
+            let es_flag_ref = &early_stop_flag;
             let best_ref = &shared_best;
             let iters_ref = &total_iters;
+            let islands_ref = &island_plans;
             scope.spawn(move || {
                 let mut rng =
                     SplitMix64::new(seed ^ ((tid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
@@ -3747,6 +3799,16 @@ pub(crate) fn solve_day_core_with_init(
                 let mut cand_m = DecodedMetrics::default();
 
                 decode_and_score(prob_ref, &cur_st, &mut ws, &mut cur_plan, &mut cur_m);
+                let mut island_best_obj = if cur_m.valid {
+                    cur_m.objective
+                } else {
+                    i64::MIN / 2
+                };
+                let mut island_best_plan: Option<FlatPlan> = if cur_m.valid {
+                    Some((*cur_plan).clone())
+                } else {
+                    None
+                };
                 if cur_m.valid {
                     canonicalize_state(&mut cur_st, &cur_m, prob_ref);
                 }
@@ -3754,6 +3816,16 @@ pub(crate) fn solve_day_core_with_init(
                     let mut sb = best_ref.lock().unwrap();
                     if cur_m.objective > obj_ref.load(AtomicOrd::Relaxed) {
                         obj_ref.store(cur_m.objective, AtomicOrd::Relaxed);
+                        chains_ref.store(cur_m.daily_chains as i64, AtomicOrd::Relaxed);
+                        if cur_m.daily_chains > sb.sig_chains
+                            || cur_m.udons > sb.sig_udons
+                            || cur_m.objective.saturating_sub(sb.sig_obj) >= 20_000
+                        {
+                            sb.sig_chains = cur_m.daily_chains;
+                            sb.sig_udons = cur_m.udons;
+                            sb.sig_obj = cur_m.objective;
+                            imp_us_ref.store(t_core.elapsed().as_micros() as u64, AtomicOrd::Relaxed);
+                        }
                         sb.plan = (*cur_plan).clone();
                         sb.metrics = cur_m;
                         sb.state = (*cur_st).clone();
@@ -3784,8 +3856,22 @@ pub(crate) fn solve_day_core_with_init(
                 let mut cand_st = Box::new(CandidateState::default());
 
                 loop {
-                    if (local_iters & 63) == 0 && Instant::now() >= deadline {
-                        break;
+                    if (local_iters & 63) == 0 {
+                        if es_flag_ref.load(AtomicOrd::Relaxed) || Instant::now() >= deadline {
+                            break;
+                        }
+                        if es_ceil > 0
+                            && chains_ref.load(AtomicOrd::Relaxed) >= es_ceil as i64
+                        {
+                            let now_us = t_core.elapsed().as_micros() as u64;
+                            if now_us >= es_min_elapsed_us
+                                && now_us.saturating_sub(imp_us_ref.load(AtomicOrd::Relaxed))
+                                    >= es_plateau_us
+                            {
+                                es_flag_ref.store(true, AtomicOrd::Relaxed);
+                                break;
+                            }
+                        }
                     }
                     local_iters += 1;
 
@@ -3821,6 +3907,11 @@ pub(crate) fn solve_day_core_with_init(
                         continue;
                     }
 
+                    if cand_m.objective > island_best_obj {
+                        island_best_obj = cand_m.objective;
+                        island_best_plan = Some((*cand_plan).clone());
+                    }
+
                     let delta = cand_m.objective - cur_m.objective;
                     let mut accept = delta >= 0;
                     if !accept && temp > 1.0 {
@@ -3844,6 +3935,19 @@ pub(crate) fn solve_day_core_with_init(
                             let mut sb = best_ref.lock().unwrap();
                             if cur_m.objective > obj_ref.load(AtomicOrd::Relaxed) {
                                 obj_ref.store(cur_m.objective, AtomicOrd::Relaxed);
+                                chains_ref.store(cur_m.daily_chains as i64, AtomicOrd::Relaxed);
+                                if cur_m.daily_chains > sb.sig_chains
+                                    || cur_m.udons > sb.sig_udons
+                                    || cur_m.objective.saturating_sub(sb.sig_obj) >= 20_000
+                                {
+                                    sb.sig_chains = cur_m.daily_chains;
+                                    sb.sig_udons = cur_m.udons;
+                                    sb.sig_obj = cur_m.objective;
+                                    imp_us_ref.store(
+                                        t_core.elapsed().as_micros() as u64,
+                                        AtomicOrd::Relaxed,
+                                    );
+                                }
                                 sb.plan = (*cand_plan).clone();
                                 sb.metrics = cur_m;
                                 sb.state = (*cur_st).clone();
@@ -3854,17 +3958,23 @@ pub(crate) fn solve_day_core_with_init(
                         weights[op] = (weights[op] * 0.997).max(0.2);
                     }
                 }
+                if let Some(ip) = island_best_plan {
+                    islands_ref.lock().unwrap().push(ip);
+                }
                 iters_ref.fetch_add(local_iters, AtomicOrd::Relaxed);
             });
         }
     });
 
     let sb = shared_best.into_inner().unwrap();
+    let harvested = island_plans.into_inner().unwrap();
     (
         sb.plan,
         sb.metrics,
         sb.state,
         total_iters.load(AtomicOrd::Relaxed),
+        harvested,
+        early_stop_flag.load(AtomicOrd::Relaxed),
     )
 }
 
@@ -4202,6 +4312,115 @@ pub struct DaySolveSummary {
     pub canonical_score: i64,
 }
 
+#[derive(Clone, Copy)]
+pub struct MatheuristicOptions<'a> {
+    pub crowd_hist: Option<&'a crate::repr::CrowdStateHistory>,
+    pub parsed_others: &'a [crate::wire::OpponentTeamObs],
+    pub commander: Option<&'a crate::cluster::ClusterCommander>,
+    pub match_epoch: u32,
+    pub enable_gpu_mc: bool,
+    pub enable_early_stop: bool,
+}
+
+impl<'a> Default for MatheuristicOptions<'a> {
+    fn default() -> Self {
+        Self {
+            crowd_hist: None,
+            parsed_others: &[],
+            commander: None,
+            match_epoch: 0,
+            enable_gpu_mc: true,
+            enable_early_stop: false,
+        }
+    }
+}
+
+fn build_endgame_archetypes(
+    cfg: &crate::wire::MatchConfig,
+    prob: &SolverProblem,
+    repr: &crate::repr::DayRepresentation,
+) -> Vec<crate::cluster::EndgameArchetype> {
+    let mut spot_order: Vec<(i64, u16)> = Vec::with_capacity(prob.num_spots);
+    for s in 0..prob.num_spots {
+        if prob.spot_stock[s] > 0 {
+            let sc = prob.spot_cell[s];
+            if sc >= 0 && (sc as usize) < prob.grid.n && prob.grid.is_pond[sc as usize] == 0 {
+                spot_order.push((repr.potential.spot_bridge_potential[s], sc as u16));
+            }
+        }
+    }
+    spot_order.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut out: Vec<crate::cluster::EndgameArchetype> = Vec::with_capacity(16);
+    let mut seen_cells: Vec<u16> = Vec::with_capacity(16);
+    let half_fuel = (cfg.fuel_limit / 2) as i16;
+    let full_fuel = cfg.fuel_limit as i16;
+
+    for &(_, cell_u16) in &spot_order {
+        if out.len() >= 10 {
+            break;
+        }
+        if !seen_cells.contains(&cell_u16) {
+            seen_cells.push(cell_u16);
+            out.push(crate::cluster::EndgameArchetype {
+                archetype_id: out.len() as u16,
+                end_cell: cell_u16,
+                end_fuel: half_fuel,
+            });
+        }
+    }
+
+    for &rc in &repr.potential.bridge_relays[..repr.potential.bridge_relay_cnt] {
+        if out.len() >= 16 {
+            break;
+        }
+        if rc >= 0 && (rc as usize) < prob.grid.n && cfg.terrain[rc as usize] == 0 {
+            let cu = rc as u16;
+            if !seen_cells.contains(&cu) {
+                seen_cells.push(cu);
+                out.push(crate::cluster::EndgameArchetype {
+                    archetype_id: out.len() as u16,
+                    end_cell: cu,
+                    end_fuel: full_fuel,
+                });
+            }
+        }
+    }
+
+    for &rc in &prob.relay_cells[..prob.relay_cnt] {
+        if out.len() >= 16 {
+            break;
+        }
+        if rc >= 0 && (rc as usize) < prob.grid.n && cfg.terrain[rc as usize] == 0 {
+            let cu = rc as u16;
+            if !seen_cells.contains(&cu) {
+                seen_cells.push(cu);
+                out.push(crate::cluster::EndgameArchetype {
+                    archetype_id: out.len() as u16,
+                    end_cell: cu,
+                    end_fuel: full_fuel,
+                });
+            }
+        }
+    }
+
+    for &(_, cell_u16) in &spot_order {
+        if out.len() >= 16 {
+            break;
+        }
+        if !seen_cells.contains(&cell_u16) {
+            seen_cells.push(cell_u16);
+            out.push(crate::cluster::EndgameArchetype {
+                archetype_id: out.len() as u16,
+                end_cell: cell_u16,
+                end_fuel: half_fuel,
+            });
+        }
+    }
+
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn solve_day_full(
     cfg: &crate::wire::MatchConfig,
@@ -4216,6 +4435,39 @@ pub fn solve_day_full(
     time_budget_ms: f64,
     seed: u64,
     num_threads: usize,
+) -> DaySolveSummary {
+    solve_day_matheuristic(
+        cfg,
+        road_state,
+        prev_road_stays,
+        spot_stocks,
+        match_collected_chains,
+        agent_types,
+        agent_cells,
+        agent_fuels,
+        current_day_1idx,
+        time_budget_ms,
+        seed,
+        num_threads,
+        MatheuristicOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn solve_day_matheuristic(
+    cfg: &crate::wire::MatchConfig,
+    road_state: &[i32],
+    prev_road_stays: Option<&[i32]>,
+    spot_stocks: &[i32],
+    match_collected_chains: &BitMask256,
+    agent_types: &[i32],
+    agent_cells: &[i32],
+    agent_fuels: &[i32],
+    current_day_1idx: i32,
+    time_budget_ms: f64,
+    seed: u64,
+    num_threads: usize,
+    opts: MatheuristicOptions<'_>,
 ) -> DaySolveSummary {
     let t_start = Instant::now();
     let total_days = cfg.day_steps.len().max(1) as i32;
@@ -4285,7 +4537,7 @@ pub fn solve_day_full(
     let warm1 = pack_warm_tours(cfg.num_agents, &seed_blitz.spot_tours);
     let warm2 = pack_warm_tours(cfg.num_agents, &seed_bal.spot_tours);
 
-    // 2. Build SolverProblem & precompute 5-mode parallel APSP once
+    // 2. Build 3-Tensor DayRepresentation + GPU/AVX2 Crowd MC + Single-Pass APSP
     let hw = thread::available_parallelism().map(|p| p.get()).unwrap_or(4);
     let mut threads = if num_threads > 0 {
         num_threads
@@ -4295,13 +4547,9 @@ pub fn solve_day_full(
     if time_budget_ms < 15.0 {
         threads = threads.min(4);
     }
-    let apsp_threads = if num_threads == 1 {
-        1
-    } else {
-        threads.max(hw).min(8)
-    };
+    let apsp_threads = threads.min(8);
 
-    let prob = SolverProblem::from_config(
+    let mut prob = SolverProblem::from_config(
         cfg,
         road_state,
         prev_road_stays,
@@ -4311,38 +4559,101 @@ pub fn solve_day_full(
         agent_cells,
         agent_fuels,
         current_day_1idx,
-        apsp_threads,
+        0,
     );
 
-    let post_reserve_ms = (time_budget_ms * 0.045).clamp(10.0, 55.0);
-    let elapsed_pre = t_start.elapsed().as_secs_f64() * 1000.0;
-    let rem_pre_polish = (time_budget_ms - post_reserve_ms - elapsed_pre).max(2.0);
-    let need_deep_rescue = prob.day_steps <= 75
-        && (prob.players > 1
-            || prob.fuel_limit < 90
-            || (prob.jam_th * (prob.players.max(1) as f64)) <= 4.5);
-    let w1_frac = if need_deep_rescue { 0.74 } else { 0.90 };
-    let w1_ms = (rem_pre_polish * w1_frac).max(2.0);
+    let use_repr =
+        time_budget_ms >= 45.0 || opts.commander.is_some() || opts.crowd_hist.is_some();
+    let mut repr_opt = if use_repr {
+        Some(crate::repr::DayRepresentation::build(
+            cfg,
+            road_state,
+            prev_road_stays,
+            spot_stocks,
+            match_collected_chains,
+            agent_types,
+            agent_cells,
+            current_day_1idx,
+            opts.crowd_hist,
+        ))
+    } else {
+        None
+    };
 
-    // 3. Primary Wave 1 Island ALNS/SA
-    let (w1_plan, w1_metrics, w1_st, mut total_iters) = solve_day_core(
-        &prob,
-        Some((&warm1.0, &warm1.1)),
-        Some((&warm2.0, &warm2.1)),
-        w1_ms,
-        seed,
-        threads,
-    );
+    if let Some(ref mut repr) = repr_opt {
+        if opts.enable_gpu_mc && cfg.players >= 6 && time_budget_ms >= 80.0 {
+            let mc = crate::gpu_mc::run_crowd_monte_carlo(
+                cfg,
+                &prob.grid,
+                opts.parsed_others,
+                repr.crowd.m_eff,
+                ds,
+                seed ^ 0xA5A5_2026,
+                cfg!(test),
+                10.0,
+            );
+            repr.crowd.apply_mc_summary(cfg, &mc);
+        }
 
-    let mut raw_plans: Vec<FlatPlan> = Vec::with_capacity(8);
-    raw_plans.push(seed_blitz.plan);
-    raw_plans.push(seed_bal.plan);
-    if w1_metrics.valid {
-        raw_plans.push(w1_plan.clone());
+        if !prob.is_last_day && cfg.players >= 6 {
+            for c in 0..prob.grid.n {
+                if prob.grid.is_road[c] != 0 {
+                    let r_pen = (repr.crowd.marginal_road_risk[c] / 25).min(9_500);
+                    prob.road_pen[c] = prob.road_pen[c].max(r_pen);
+                }
+            }
+            prob.eve_of_bottleneck |= repr.crowd.eve_of_bottleneck_true;
+            prob.fragile_roads |= repr.crowd.fragile_roads_true;
+        }
+
+        for s in 0..prob.num_spots {
+            if prob.spot_stock[s] > 0 {
+                let sc = prob.spot_cell[s] as usize;
+                if sc < prob.grid.n {
+                    let sb = 140
+                        + ((repr.potential.spot_bridge_potential[s].max(0) as u64) / 4_000)
+                            .min(280);
+                    prob.spot_bonus[sc] = prob.spot_bonus[sc].max(sb);
+                }
+            }
+        }
     }
 
-    // 4. Wave 2: Chain Rescue (when below ceiling) OR Exploitation Refinement (when at ceiling)
-    // Reuses precomputed prob APSP -> 0ms extra Dijkstra!
+    prob.precompute_apsp(apsp_threads);
+
+    // 2b. Non-blocking PC 2 Day Broadcast
+    if let (Some(cmd), Some(repr)) = (opts.commander, repr_opt.as_deref()) {
+        let archetypes = build_endgame_archetypes(cfg, &prob, repr);
+        cmd.broadcast_day(
+            opts.match_epoch,
+            current_day_1idx,
+            (time_budget_ms * 0.82).max(20.0) as u32,
+            road_state,
+            spot_stocks,
+            match_collected_chains,
+            agent_cells,
+            agent_fuels,
+            &repr.crowd.scenarios,
+            &archetypes,
+        );
+    }
+
+    let mut pool = crate::pool::RoutePool::new(prob.num_patrols);
+    if repr_opt.is_some() {
+        pool.insert_from_flat_plan(
+            &prob,
+            repr_opt.as_deref(),
+            &seed_blitz.plan,
+            crate::pool::SOURCE_SEEDER,
+        );
+        pool.insert_from_flat_plan(
+            &prob,
+            repr_opt.as_deref(),
+            &seed_bal.plan,
+            crate::pool::SOURCE_SEEDER,
+        );
+    }
+
     let mut active_chain_mask = BitMask256::default();
     for s in 0..prob.num_spots {
         if prob.spot_stock[s] > 0 {
@@ -4350,8 +4661,92 @@ pub fn solve_day_full(
         }
     }
     let active_chain_ceiling = active_chain_mask.popcount();
-    let rem_before_post =
-        (time_budget_ms - post_reserve_ms) - t_start.elapsed().as_secs_f64() * 1000.0;
+
+    let post_reserve_ms = (time_budget_ms * 0.045).clamp(10.0, 55.0);
+    let stitch_reserve_ms = if prob.num_patrols > 0 && time_budget_ms >= 50.0 {
+        (time_budget_ms * 0.014).clamp(8.0, 26.0)
+    } else {
+        0.0
+    };
+    let elapsed_pre = t_start.elapsed().as_secs_f64() * 1000.0;
+    let rem_pre_polish =
+        (time_budget_ms - post_reserve_ms - stitch_reserve_ms - elapsed_pre).max(2.0);
+    let beam_ms = if prob.num_patrols > 0 && rem_pre_polish >= 60.0 {
+        (rem_pre_polish * 0.05).clamp(8.0, 45.0)
+    } else {
+        0.0
+    };
+    let sa_budget_ms = (rem_pre_polish - beam_ms).max(2.0);
+    let need_deep_rescue = prob.day_steps <= 75
+        && (prob.players > 1
+            || prob.fuel_limit < 90
+            || (prob.jam_th * (prob.players.max(1) as f64)) <= 4.5);
+    let w1_frac = if need_deep_rescue { 0.74 } else { 0.90 };
+    let w1_ms = (sa_budget_ms * w1_frac).max(2.0);
+
+    let es_opt = if opts.enable_early_stop && active_chain_ceiling > 0 {
+        Some(active_chain_ceiling)
+    } else {
+        None
+    };
+
+    // 3. Primary Wave 1 Island ALNS/SA (harvesting ALL SA islands into RoutePool)
+    let (w1_plan, w1_metrics, w1_st, mut total_iters, w1_islands, w1_early_stopped) =
+        solve_day_core_ext(
+            &prob,
+            Some((&warm1.0, &warm1.1)),
+            Some((&warm2.0, &warm2.1)),
+            None,
+            1.0,
+            w1_ms,
+            seed,
+            threads,
+            es_opt,
+        );
+
+    let mut raw_plans: Vec<FlatPlan> = Vec::with_capacity(10);
+    raw_plans.push(seed_blitz.plan);
+    raw_plans.push(seed_bal.plan);
+    if w1_metrics.valid {
+        if repr_opt.is_some() {
+            pool.insert_from_flat_plan(&prob, repr_opt.as_deref(), &w1_plan, crate::pool::SOURCE_ALNS);
+        }
+        raw_plans.push(w1_plan.clone());
+    }
+    if repr_opt.is_some() {
+        for ip in &w1_islands {
+            pool.insert_from_flat_plan(&prob, repr_opt.as_deref(), ip, crate::pool::SOURCE_ALNS);
+        }
+    }
+
+    // 3b. Local Chokudai Beam Column Generation over MacroParetoGraph
+    if beam_ms >= 8.0 && prob.num_patrols > 0 {
+        if let Some(ref repr) = repr_opt {
+            let eff_beam_ms = if w1_early_stopped {
+                beam_ms.min(20.0)
+            } else {
+                beam_ms
+            };
+            let beam_cols = crate::beam::ChokudaiBeamEngine::search_patrol_columns(
+                &prob,
+                repr,
+                &crate::beam::BeamConfig {
+                    max_width: if eff_beam_ms >= 25.0 { 32 } else { 20 },
+                    max_depth: 12,
+                    time_budget_ms: eff_beam_ms,
+                    seed: seed ^ 0xB3A4_2026,
+                    source_tag: crate::pool::SOURCE_BEAM_LOCAL,
+                },
+            );
+            for col in beam_cols {
+                pool.insert(col);
+            }
+        }
+    }
+
+    // 4. Wave 2: Chain Rescue (when below ceiling) OR Exploitation Refinement (when not early-stopped)
+    let rem_before_post = (time_budget_ms - post_reserve_ms - stitch_reserve_ms)
+        - t_start.elapsed().as_secs_f64() * 1000.0;
 
     if w1_metrics.daily_chains < active_chain_ceiling && rem_before_post >= 35.0 {
         let mut rescue_mask = *match_collected_chains;
@@ -4372,8 +4767,6 @@ pub fn solve_day_full(
                 &w1_plan,
                 false,
             );
-            // Any chain missed by Wave 1 today OR never visited in the match stays 0 in rescue_mask
-            // so seed_day_fast assigns it top unseen-chain priority (+40,000) even on Day 2+!
             rescue_mask = tr_w1.daily_chain_mask;
             for k in 0..4 {
                 rescue_mask.w[k] &= match_collected_chains.w[k];
@@ -4403,13 +4796,28 @@ pub fn solve_day_full(
         );
         let warm_eco = pack_warm_tours(cfg.num_agents, &seed_eco.spot_tours);
         let warm_blitz_r = pack_warm_tours(cfg.num_agents, &seed_blitz_r.spot_tours);
+        if repr_opt.is_some() {
+            pool.insert_from_flat_plan(
+                &prob,
+                repr_opt.as_deref(),
+                &seed_eco.plan,
+                crate::pool::SOURCE_SEEDER,
+            );
+            pool.insert_from_flat_plan(
+                &prob,
+                repr_opt.as_deref(),
+                &seed_blitz_r.plan,
+                crate::pool::SOURCE_SEEDER,
+            );
+        }
         raw_plans.push(seed_eco.plan);
         raw_plans.push(seed_blitz_r.plan);
 
-        let w2_ms = ((time_budget_ms - post_reserve_ms) - t_start.elapsed().as_secs_f64() * 1000.0)
+        let w2_ms = ((time_budget_ms - post_reserve_ms - stitch_reserve_ms)
+            - t_start.elapsed().as_secs_f64() * 1000.0)
             .max(5.0);
         if w2_ms >= 10.0 {
-            let (w2_plan, w2_metrics, _w2_st, w2_iters) = solve_day_core_with_init(
+            let (w2_plan, w2_metrics, _w2_st, w2_iters, w2_islands, _) = solve_day_core_ext(
                 &prob,
                 Some((&warm_eco.0, &warm_eco.1)),
                 Some((&warm_blitz_r.0, &warm_blitz_r.1)),
@@ -4418,18 +4826,33 @@ pub fn solve_day_full(
                 w2_ms,
                 seed ^ 0x5DEECE66Du64,
                 threads,
+                es_opt,
             );
             total_iters += w2_iters;
             if w2_metrics.valid {
+                if repr_opt.is_some() {
+                    pool.insert_from_flat_plan(
+                        &prob,
+                        repr_opt.as_deref(),
+                        &w2_plan,
+                        crate::pool::SOURCE_ALNS,
+                    );
+                }
                 raw_plans.push(w2_plan);
             }
+            if repr_opt.is_some() {
+                for ip in &w2_islands {
+                    pool.insert_from_flat_plan(&prob, repr_opt.as_deref(), ip, crate::pool::SOURCE_ALNS);
+                }
+            }
         }
-    } else if w1_metrics.valid && rem_before_post >= 45.0 {
+    } else if !w1_early_stopped && w1_metrics.valid && rem_before_post >= 45.0 {
         let w1_tours = pack_state_tours(cfg.num_agents, &w1_st);
-        let w2_ms = ((time_budget_ms - post_reserve_ms) - t_start.elapsed().as_secs_f64() * 1000.0)
+        let w2_ms = ((time_budget_ms - post_reserve_ms - stitch_reserve_ms)
+            - t_start.elapsed().as_secs_f64() * 1000.0)
             .max(5.0);
         if w2_ms >= 15.0 {
-            let (w2_plan, w2_metrics, _w2_st, w2_iters) = solve_day_core_with_init(
+            let (w2_plan, w2_metrics, _w2_st, w2_iters, w2_islands, _) = solve_day_core_ext(
                 &prob,
                 Some((&w1_tours.0, &w1_tours.1)),
                 Some((&warm1.0, &warm1.1)),
@@ -4438,17 +4861,68 @@ pub fn solve_day_full(
                 w2_ms,
                 seed ^ 0x5DEECE66Du64,
                 threads,
+                None,
             );
             total_iters += w2_iters;
             if w2_metrics.valid {
+                if repr_opt.is_some() {
+                    pool.insert_from_flat_plan(
+                        &prob,
+                        repr_opt.as_deref(),
+                        &w2_plan,
+                        crate::pool::SOURCE_ALNS,
+                    );
+                }
                 raw_plans.push(w2_plan);
+            }
+            if repr_opt.is_some() {
+                for ip in &w2_islands {
+                    pool.insert_from_flat_plan(&prob, repr_opt.as_deref(), ip, crate::pool::SOURCE_ALNS);
+                }
             }
         }
     }
 
+    // 4b. Remote PC 2 Drain + AVX2 ExactSetPackingStitcher
+    let mut oracle_scores: Vec<(u16, i64)> = Vec::new();
+    if let Some(cmd) = opts.commander {
+        cmd.drain_day_results(opts.match_epoch, current_day_1idx, &mut pool, &mut oracle_scores);
+    }
+    if prob.num_patrols > 0
+        && pool.total_columns() > 0
+        && (time_budget_ms >= 50.0 || opts.commander.is_some())
+    {
+        let rem_for_stitch =
+            (time_budget_ms - post_reserve_ms * 0.5) - t_start.elapsed().as_secs_f64() * 1000.0;
+        let stitch_ms = if w1_early_stopped {
+            stitch_reserve_ms.clamp(8.0, 20.0)
+        } else {
+            stitch_reserve_ms
+                .min(rem_for_stitch.max(8.0))
+                .clamp(8.0, 28.0)
+        };
+        let oracle_opt = if oracle_scores.is_empty() {
+            None
+        } else {
+            Some(oracle_scores.as_slice())
+        };
+        if let Some(stitched) = crate::pool::ExactSetPackingStitcher::stitch_best(
+            &prob,
+            repr_opt.as_deref(),
+            &pool,
+            oracle_opt,
+            stitch_ms,
+        ) {
+            raw_plans.push(stitched.plan);
+        }
+    }
+
     // 5. Closed-Loop Post-Polish + Stage 2 Free-Fuel Boost
-    let rem_polish_ms = (time_budget_ms - t_start.elapsed().as_secs_f64() * 1000.0)
+    let mut rem_polish_ms = (time_budget_ms - t_start.elapsed().as_secs_f64() * 1000.0)
         .max(post_reserve_ms.min(8.0));
+    if w1_early_stopped {
+        rem_polish_ms = rem_polish_ms.min(post_reserve_ms.max(40.0));
+    }
     let polished = crate::polish::polish_and_boost_day(
         &prob,
         &raw_plans,
@@ -4500,6 +4974,21 @@ pub fn solve_day_full(
                 best_trace = tr;
                 best_plan = cand.clone();
             }
+        }
+    }
+
+    if let Some(cmd) = opts.commander {
+        if !prob.is_last_day {
+            let mut next_chains = *match_collected_chains;
+            next_chains.bitor_assign(&best_trace.daily_chain_mask);
+            cmd.broadcast_prewarm(
+                opts.match_epoch,
+                current_day_1idx + 1,
+                road_state,
+                &next_chains,
+                &best_trace.end_cells[..cfg.num_agents],
+                &best_trace.end_fuels[..cfg.num_agents],
+            );
         }
     }
 
@@ -4900,5 +5389,99 @@ mod tests {
             assert_eq!(full.daily_chains, full_trace.daily_chains);
             assert_eq!(full.udons, full_trace.udons);
         }
+    }
+
+    #[test]
+    fn test_solve_day_matheuristic_early_stop_and_2pc_cluster_integration() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let prac_s = std::fs::read_to_string(root.join(".bench/vn/practice_maps.json")).unwrap();
+        let prac_j = crate::json::parse_json(&prac_s).unwrap();
+        let q2 = &prac_j.get("maps").unwrap().as_arr().unwrap()[1]; // Q2: 32 chains, fast ceiling hit
+        let cfg = crate::wire::parse_match_config(q2.get("config").unwrap()).unwrap();
+        let roles = crate::roles::allocate_fleet_roles(&cfg, 80.0);
+        let rs = vec![0i32; cfg.num_cells];
+        let fuels = vec![cfg.fuel_limit; cfg.num_agents];
+
+        // 1. Verify Adaptive Early-Stop stops well before a 1500ms budget once 32/32 ceiling plateaus
+        let t0 = Instant::now();
+        let res_es = solve_day_matheuristic(
+            &cfg,
+            &rs,
+            None,
+            &cfg.spot_stock,
+            &BitMask256::default(),
+            &roles,
+            &cfg.agent_starts,
+            &fuels,
+            1,
+            1500.0,
+            2026,
+            4,
+            MatheuristicOptions {
+                enable_early_stop: true,
+                ..MatheuristicOptions::default()
+            },
+        );
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(res_es.daily_chains, cfg.num_chains as i32);
+        assert!(
+            elapsed_ms < 1100.0,
+            "Adaptive Early-Stop must save response time on ceiling hit (took {:.1}ms / 1500ms)",
+            elapsed_ms
+        );
+
+        // 2. Verify 2-PC loopback Commander + Worker integration inside solve_day_matheuristic
+        let cmd = crate::cluster::ClusterCommander::bind("127.0.0.1:0").unwrap();
+        let worker = crate::cluster::spawn_worker_background(cmd.local_addr(), 2);
+        let tw = Instant::now();
+        while cmd.connected_workers() == 0 && tw.elapsed() < Duration::from_millis(300) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let q2_raw = crate::json::to_json_string(q2.get("config").unwrap());
+        cmd.broadcast_match_init(99, &q2_raw, &roles);
+
+        let res_2pc = solve_day_matheuristic(
+            &cfg,
+            &rs,
+            None,
+            &cfg.spot_stock,
+            &BitMask256::default(),
+            &roles,
+            &cfg.agent_starts,
+            &fuels,
+            1,
+            260.0,
+            2026,
+            4,
+            MatheuristicOptions {
+                commander: Some(&cmd),
+                match_epoch: 99,
+                enable_gpu_mc: true,
+                enable_early_stop: false,
+                ..MatheuristicOptions::default()
+            },
+        );
+        worker.stop();
+        cmd.shutdown();
+
+        let g = GridInfo::new(cfg.width, cfg.height, &cfg.terrain, &rs);
+        let tr = crate::sim::simulate_day_trace(
+            &g,
+            cfg.day_steps[0],
+            cfg.fuel_limit,
+            cfg.num_spots,
+            cfg.num_agents,
+            &cfg.cell_spot,
+            &cfg.spot_chain,
+            &cfg.spot_stock,
+            &roles,
+            &cfg.agent_starts,
+            &fuels,
+            None,
+            &res_2pc.plan,
+            true,
+        );
+        assert!(tr.valid, "2-PC matheuristic strict trace failed err={}", tr.error_code);
+        assert_eq!(tr.daily_chains, cfg.num_chains as i32);
     }
 }

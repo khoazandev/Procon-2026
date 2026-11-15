@@ -202,6 +202,18 @@ fn roles_vec_from_tankers(na: usize, tankers: &[usize]) -> Vec<i32> {
 }
 
 pub fn allocate_fleet_roles(cfg: &MatchConfig, rollout_budget_ms: f64) -> Vec<i32> {
+    allocate_fleet_roles_crowd(
+        cfg,
+        rollout_budget_ms,
+        cfg.players >= 12 && rollout_budget_ms >= 40.0,
+    )
+}
+
+pub fn allocate_fleet_roles_crowd(
+    cfg: &MatchConfig,
+    rollout_budget_ms: f64,
+    enable_mc_crowd: bool,
+) -> Vec<i32> {
     let na = cfg.num_agents;
     if na <= 1 || cfg.day_steps.is_empty() {
         return vec![0; na];
@@ -255,7 +267,33 @@ pub fn allocate_fleet_roles(cfg: &MatchConfig, rollout_budget_ms: f64) -> Vec<i3
         eval_cands = cand_sets.clone();
     }
 
+    let use_mc = enable_mc_crowd && cfg.players >= 6 && rollout_budget_ms >= 40.0;
+    if use_mc && fl * 2 >= total_steps && !eval_cands.iter().any(|(kr, _)| *kr == 0) {
+        eval_cands.push((0, Vec::new()));
+    }
+
     if rollout_budget_ms >= 40.0 && eval_cands.len() >= 2 {
+        let day0_steps = cfg.day_steps[0].max(1);
+        let mc_opt = if use_mc {
+            let smooth_rs = vec![0i32; cfg.num_cells];
+            let smooth_grid =
+                Box::new(GridInfo::new(cfg.width, cfg.height, &cfg.terrain, &smooth_rs));
+            let m_rivals = (cfg.players.max(1).saturating_sub(1)) as f32;
+            Some(crate::gpu_mc::run_crowd_monte_carlo(
+                cfg,
+                &smooth_grid,
+                &[],
+                m_rivals,
+                day0_steps,
+                2026,
+                cfg!(test),
+                8.0,
+            ))
+        } else {
+            None
+        };
+        let blend_large_crowd = mc_opt.is_some() && cfg.num_cells >= 900 && cfg.players >= 12;
+
         let n_days = cfg.day_steps.len();
         let deep_rollout = rollout_budget_ms >= 200.0;
         let rollout_threads = if deep_rollout { 8 } else { 4 };
@@ -386,11 +424,23 @@ pub fn allocate_fleet_roles(cfg: &MatchConfig, rollout_budget_ms: f64) -> Vec<i3
                     );
                 }
 
-                tracker.record_stays(d, &tr.stays, &cfg.is_road);
                 let mut cur_stays = vec![0i32; cfg.num_cells];
-                for c in 0..cfg.num_cells.min(tr.stays.len()) {
-                    if cfg.is_road[c] != 0 && tr.stays[c] > 0 {
-                        cur_stays[c] = tr.stays[c].saturating_mul(stays_scale);
+                if blend_large_crowd {
+                    let mc = mc_opt.as_ref().unwrap();
+                    let ds_scale = (ds.max(0) as f32) / (day0_steps as f32);
+                    for c in 0..cfg.num_cells.min(tr.stays.len()) {
+                        if cfg.is_road[c] != 0 {
+                            let rival_s = (mc.p50_stays[c].max(0.0) * ds_scale).round() as i32;
+                            cur_stays[c] = tr.stays[c].saturating_add(rival_s);
+                        }
+                    }
+                    tracker.record_stays(d, &cur_stays, &cfg.is_road);
+                } else {
+                    tracker.record_stays(d, &tr.stays, &cfg.is_road);
+                    for c in 0..cfg.num_cells.min(tr.stays.len()) {
+                        if cfg.is_road[c] != 0 && tr.stays[c] > 0 {
+                            cur_stays[c] = tr.stays[c].saturating_mul(stays_scale);
+                        }
                     }
                 }
                 prev_stays_raw = Some(cur_stays);
@@ -566,5 +616,19 @@ mod tests {
             1,
             "daily stock replenishment must allow r=1 tanker rollout to beat r=0 over 5 days"
         );
+    }
+
+    #[test]
+    fn test_allocate_fleet_roles_crowd_large_20_team_map() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let mock_s = std::fs::read_to_string(root.join(".bench/vn/mock_contest_maps.json")).unwrap();
+        let mock_j = crate::json::parse_json(&mock_s).unwrap();
+        let maps = mock_j.get("maps").unwrap().as_arr().unwrap();
+        let q02_cfg = crate::wire::parse_match_config(maps[1].get("config").unwrap()).unwrap();
+        assert!(q02_cfg.num_cells >= 900 && q02_cfg.players >= 12);
+
+        let roles_crowd = allocate_fleet_roles_crowd(&q02_cfg, 80.0, true);
+        assert_eq!(roles_crowd.len(), q02_cfg.num_agents);
+        assert!(roles_crowd.iter().all(|&r| r == 0 || r == 1));
     }
 }
