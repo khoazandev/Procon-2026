@@ -637,6 +637,9 @@ fn col_strictly_dominates(b: &PatrolColumn, a: &PatrolColumn) -> bool {
     if a.acts_kind.is_empty() && a.end_cell == u16::MAX {
         return false;
     }
+    if b.spot_mask != a.spot_mask {
+        return false;
+    }
     let refuel_ok = if b.need_refuel_count == 0 {
         true
     } else if a.need_refuel_count == 1 && b.need_refuel_count == 1 {
@@ -660,9 +663,13 @@ fn col_strictly_dominates(b: &PatrolColumn, a: &PatrolColumn) -> bool {
     if b_net < a_net {
         return false;
     }
+    let wider_refuel_win = b.need_refuel_count == 1
+        && a.need_refuel_count == 1
+        && (b.req_latest_t - b.req_earliest_t) > (a.req_latest_t - a.req_earliest_t);
     b.chain_mask.popcount() > a.chain_mask.popcount()
         || b.udon_count > a.udon_count
         || b.need_refuel_count < a.need_refuel_count
+        || wider_refuel_win
         || b.end_fuel > a.end_fuel
         || b_net > a_net
         || b.steps_used < a.steps_used
@@ -810,22 +817,25 @@ impl RoutePool {
                 selected.push(kept[ei].clone());
             }
 
-            // Rank remaining with marginal chain coverage diversity
+            // Rank remaining with marginal chain & spot coverage diversity
             let mut covered_chains = BitMask256::default();
+            let mut covered_spots = BitMask256::default();
             while selected.len() < cap {
                 let mut best_i = None;
-                let mut best_key = (i32::MIN, i32::MIN, i32::MIN, i32::MIN, i64::MIN);
+                let mut best_key = (i32::MIN, i32::MIN, i32::MIN, i32::MIN, i32::MIN, i64::MIN);
                 for (i, c) in kept.iter().enumerate() {
                     if used[i] {
                         continue;
                     }
                     let marg = c.chain_mask.popcount_andnot(&covered_chains);
+                    let marg_sp = c.spot_mask.popcount_andnot(&covered_spots);
                     let tot_c = c.chain_mask.popcount();
                     let no_ref = if c.need_refuel_count == 0 { 1 } else { 0 };
                     let net = c.continuation_val - c.road_risk_cost;
                     let key = (
                         if marg > 0 { 1 } else { 0 },
-                        tot_c * 4 + marg * 3,
+                        if marg_sp > 0 { 1 } else { 0 },
+                        tot_c * 4 + marg * 3 + marg_sp,
                         c.udon_count as i32,
                         no_ref,
                         net,
@@ -840,6 +850,7 @@ impl RoutePool {
                 };
                 used[bi] = true;
                 covered_chains.bitor_assign(&kept[bi].chain_mask);
+                covered_spots.bitor_assign(&kept[bi].spot_mask);
                 selected.push(kept[bi].clone());
             }
             *shard = selected;
@@ -927,90 +938,111 @@ struct TopCombo {
     tie_val: i64,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_tanker_assignment_dfs(
     prob: &SolverProblem,
     reqs: &[RefuelReqSpec],
-    used_mask: u8,
-    tk_cells: &[i32; MAX_AGENTS],
-    tk_times: &[i32; MAX_AGENTS],
-    tk_sched_len: &[usize; MAX_AGENTS],
-    tk_sched: &[[(i32, i32); MAX_AGENTS]; MAX_AGENTS],
-    out_sched_len: &mut [usize; MAX_AGENTS],
-    out_sched: &mut [[(i32, i32); MAX_AGENTS]; MAX_AGENTS],
+    ti: usize,
+    cur_c: i32,
+    cur_t: i32,
+    used_mask: u16,
+    full_mask: u16,
+    tk_sched_len: &mut [usize; MAX_AGENTS],
+    tk_sched: &mut [[(i32, i32); MAX_AGENTS]; MAX_AGENTS],
 ) -> bool {
-    let n_req = reqs.len();
-    let full_mask = if n_req >= 8 { u8::MAX } else { (1u8 << n_req) - 1 };
     if used_mask == full_mask {
-        *out_sched_len = *tk_sched_len;
-        *out_sched = *tk_sched;
         return true;
     }
-
-    // Pick next unassigned request with tightest latest_t (fail-first ordering!)
-    let mut best_ri = None;
-    let mut best_lt = i32::MAX;
-    for (ri, r) in reqs.iter().enumerate() {
-        if (used_mask & (1u8 << ri)) == 0 && r.latest_t < best_lt {
-            best_lt = r.latest_t;
-            best_ri = Some(ri);
-        }
-    }
-    let Some(ri) = best_ri else {
+    if ti >= prob.num_tankers {
         return false;
-    };
-    let req = reqs[ri];
+    }
 
-    for ti in 0..prob.num_tankers {
-        let d = if prob.tk_steps.is_empty() {
-            if tk_cells[ti] == req.cell { 0 } else { INF_DIST }
-        } else {
-            prob.t_steps(tk_cells[ti], req.cell)
-        };
-        if d >= INF_DIST {
-            continue;
-        }
-        let arr_tk = tk_times[ti] + d;
-        let t_meet = 1.max(arr_tk.max(req.earliest_t));
-        if t_meet > req.latest_t || t_meet > prob.day_steps {
-            continue;
-        }
-
-        let mut nxt_cells = *tk_cells;
-        let mut nxt_times = *tk_times;
-        let mut nxt_len = *tk_sched_len;
-        let mut nxt_sched = *tk_sched;
-        let sl = nxt_len[ti];
-        if sl >= MAX_AGENTS {
-            continue;
-        }
-        nxt_cells[ti] = req.cell;
-        nxt_times[ti] = t_meet;
-        nxt_sched[ti][sl] = (req.cell, t_meet);
-        nxt_len[ti] = sl + 1;
-
-        // Also opportunistically absorb any co-located unassigned request satisfied at (req.cell, t_meet)
-        let mut extra_mask = 1u8 << ri;
-        for (rj, r2) in reqs.iter().enumerate() {
-            if (used_mask & (1u8 << rj)) == 0
-                && rj != ri
-                && r2.cell == req.cell
-                && r2.earliest_t <= t_meet
-                && t_meet <= r2.latest_t
-            {
-                extra_mask |= 1u8 << rj;
+    let sl = tk_sched_len[ti];
+    if sl < MAX_AGENTS {
+        let mut cands = [(0usize, 0i32, 0i32); MAX_AGENTS];
+        let mut n_cands = 0usize;
+        for (ri, req) in reqs.iter().enumerate() {
+            if (used_mask & (1u16 << ri)) != 0 {
+                continue;
+            }
+            let d = if prob.tk_steps.is_empty() {
+                if cur_c == req.cell { 0 } else { INF_DIST }
+            } else {
+                prob.t_steps(cur_c, req.cell)
+            };
+            if d >= INF_DIST {
+                continue;
+            }
+            let arr_tk = cur_t + d;
+            let t_meet = 1.max(arr_tk.max(req.earliest_t));
+            if t_meet <= req.latest_t && t_meet <= prob.day_steps {
+                cands[n_cands] = (ri, t_meet, req.latest_t);
+                n_cands += 1;
             }
         }
+        for i in 1..n_cands {
+            let key = cands[i];
+            let mut j = i;
+            while j > 0 && (key.1, key.2) < (cands[j - 1].1, cands[j - 1].2) {
+                cands[j] = cands[j - 1];
+                j -= 1;
+            }
+            cands[j] = key;
+        }
 
+        for &(ri, t_meet, _) in &cands[..n_cands] {
+            let req = reqs[ri];
+            let mut step_mask = 1u16 << ri;
+            for (rj, r2) in reqs.iter().enumerate() {
+                if (used_mask & (1u16 << rj)) == 0
+                    && rj != ri
+                    && r2.cell == req.cell
+                    && r2.earliest_t <= t_meet
+                    && t_meet <= r2.latest_t
+                {
+                    step_mask |= 1u16 << rj;
+                }
+            }
+
+            tk_sched[ti][sl] = (req.cell, t_meet);
+            tk_sched_len[ti] = sl + 1;
+            if search_tanker_assignment_dfs(
+                prob,
+                reqs,
+                ti,
+                req.cell,
+                t_meet,
+                used_mask | step_mask,
+                full_mask,
+                tk_sched_len,
+                tk_sched,
+            ) {
+                return true;
+            }
+            tk_sched_len[ti] = sl;
+        }
+    }
+
+    let mut next_ti = ti + 1;
+    if sl == 0 {
+        while next_ti < prob.num_tankers
+            && prob.agent_cell[prob.tanker_ids[next_ti]] == cur_c
+        {
+            next_ti += 1;
+        }
+    }
+    if next_ti < prob.num_tankers {
+        let next_start = prob.agent_cell[prob.tanker_ids[next_ti]];
         if search_tanker_assignment_dfs(
             prob,
             reqs,
-            used_mask | extra_mask,
-            &nxt_cells,
-            &nxt_times,
-            &nxt_len,
-            &nxt_sched,
-            out_sched_len,
-            out_sched,
+            next_ti,
+            next_start,
+            0,
+            used_mask,
+            full_mask,
+            tk_sched_len,
+            tk_sched,
         ) {
             return true;
         }
@@ -1019,33 +1051,38 @@ fn search_tanker_assignment_dfs(
     false
 }
 
-fn check_tankers_feasible(prob: &SolverProblem, reqs: &[RefuelReqSpec]) -> bool {
+fn find_tanker_schedule(
+    prob: &SolverProblem,
+    reqs: &[RefuelReqSpec],
+    out_sched_len: &mut [usize; MAX_AGENTS],
+    out_sched: &mut [[(i32, i32); MAX_AGENTS]; MAX_AGENTS],
+) -> bool {
+    *out_sched_len = [0usize; MAX_AGENTS];
     if reqs.is_empty() {
         return true;
     }
-    if prob.num_tankers == 0 || prob.day_steps <= 0 {
+    if prob.num_tankers == 0 || prob.day_steps <= 0 || reqs.len() > MAX_AGENTS {
         return false;
     }
-    let mut tk_cells = [0i32; MAX_AGENTS];
-    let tk_times = [0i32; MAX_AGENTS];
-    for ti in 0..prob.num_tankers {
-        tk_cells[ti] = prob.agent_cell[prob.tanker_ids[ti]];
-    }
-    let zero_len = [0usize; MAX_AGENTS];
-    let zero_sched = [[(0i32, 0i32); MAX_AGENTS]; MAX_AGENTS];
-    let mut out_len = [0usize; MAX_AGENTS];
-    let mut out_sched = [[(0i32, 0i32); MAX_AGENTS]; MAX_AGENTS];
+    let full_mask = (1u16 << reqs.len()) - 1;
+    let start_c = prob.agent_cell[prob.tanker_ids[0]];
     search_tanker_assignment_dfs(
         prob,
         reqs,
         0,
-        &tk_cells,
-        &tk_times,
-        &zero_len,
-        &zero_sched,
-        &mut out_len,
-        &mut out_sched,
+        start_c,
+        0,
+        0,
+        full_mask,
+        out_sched_len,
+        out_sched,
     )
+}
+
+fn check_tankers_feasible(prob: &SolverProblem, reqs: &[RefuelReqSpec]) -> bool {
+    let mut out_len = [0usize; MAX_AGENTS];
+    let mut out_sched = [[(0i32, 0i32); MAX_AGENTS]; MAX_AGENTS];
+    find_tanker_schedule(prob, reqs, &mut out_len, &mut out_sched)
 }
 
 fn append_tk_shortest_moves(
@@ -1104,27 +1141,8 @@ fn synthesize_stitched_flat_plan(
 
     let mut tk_sched_len = [0usize; MAX_AGENTS];
     let mut tk_sched = [[(0i32, 0i32); MAX_AGENTS]; MAX_AGENTS];
-    if req_cnt > 0 {
-        let mut tk_cells = [0i32; MAX_AGENTS];
-        let tk_times = [0i32; MAX_AGENTS];
-        for ti in 0..prob.num_tankers {
-            tk_cells[ti] = prob.agent_cell[prob.tanker_ids[ti]];
-        }
-        let zero_len = [0usize; MAX_AGENTS];
-        let zero_sched = [[(0i32, 0i32); MAX_AGENTS]; MAX_AGENTS];
-        if !search_tanker_assignment_dfs(
-            prob,
-            &reqs[..req_cnt],
-            0,
-            &tk_cells,
-            &tk_times,
-            &zero_len,
-            &zero_sched,
-            &mut tk_sched_len,
-            &mut tk_sched,
-        ) {
-            return None;
-        }
+    if !find_tanker_schedule(prob, &reqs[..req_cnt], &mut tk_sched_len, &mut tk_sched) {
+        return None;
     }
 
     let mut tk_acts: Vec<(Vec<u8>, Vec<i16>)> = Vec::with_capacity(prob.num_tankers);
@@ -2035,5 +2053,142 @@ mod tests {
             None, &st_tk.plan, true,
         );
         assert!(tr_tk.valid);
+    }
+
+    #[test]
+    fn test_out_of_latest_t_order_single_tanker_multi_refuel_stitching() {
+        use crate::json::parse_json;
+        use crate::sim::simulate_day_trace;
+        use crate::wire::{decode_wire_plan, parse_match_config};
+
+        // 1D plain grid (width=7, height=1, each move = 2 steps, 1 fuel):
+        // Cell A = 2, Cell B = 4 -> t_steps(B, A) = t_steps(A, B) = 4.
+        // Tanker (agent 2) starts at B = 4 at t = 0.
+        // Patrol 0 (agent 0) starts at cell 1 (fuel = 1), harvests Spot 0 at cell 0, needs refuel at A = 2 in [10, 12] (latest_t = 12).
+        // Patrol 1 (agent 1) starts at cell 5 (fuel = 1), harvests Spot 1 at cell 6, needs refuel at B = 4 in [5, 13] (latest_t = 13).
+        // Visiting B at t = 5 then A at t = 10 satisfies both windows (5 + 4 = 9 <= 10),
+        // whereas visiting tightest latest_t (A at t = 10) first fails A -> B (10 + 4 = 14 > 13).
+        let cfg_json = parse_json(r#"{
+          "map": {
+            "width": 7,
+            "height": 1,
+            "cells": [[0, 0, 0, 0, 0, 0, 0]]
+          },
+          "spots": [
+            {"id": 0, "x": 0, "y": 0, "brand": 0, "stocks": 1},
+            {"id": 1, "x": 6, "y": 0, "brand": 1, "stocks": 1}
+          ],
+          "agents": [1, 5, 4],
+          "daySteps": [16],
+          "fuelLimits": 20,
+          "busyThreshold": 4.0,
+          "jammedThreshold": 8.0,
+          "players": 2
+        }"#).unwrap();
+        let cfg = parse_match_config(&cfg_json).unwrap();
+        let rs = vec![0i32; cfg.num_cells];
+        let roles = [0, 0, 1];
+        let fuels = [1, 1, 20];
+        let prob = SolverProblem::from_config(
+            &cfg, &rs, None, &cfg.spot_stock, &BitMask256::default(),
+            &roles, &cfg.agent_starts, &fuels, 1, 1,
+        );
+        assert_eq!(prob.t_steps(4, 2), 4);
+        assert_eq!(prob.t_steps(2, 4), 4);
+
+        let plan_a = decode_wire_plan(
+            &prob.grid,
+            &cfg.agent_starts,
+            &[vec![-8, 2, -1, 5, 5, -1], vec![-16], vec![5, 5, -12]],
+        ).unwrap();
+        let plan_b = decode_wire_plan(
+            &prob.grid,
+            &cfg.agent_starts,
+            &[vec![-16], vec![-3, 5, -7, 2, 2], vec![-16]],
+        ).unwrap();
+
+        let mut pool = RoutePool::new(prob.num_patrols);
+        assert!(pool.insert_from_flat_plan(&prob, None, &plan_a, SOURCE_ALNS) >= 1);
+        assert!(pool.insert_from_flat_plan(&prob, None, &plan_b, SOURCE_ALNS) >= 1);
+
+        let col_p0 = pool.columns_for(0).iter().find(|c| c.udon_count == 1).expect("Patrol 0 refuel column");
+        assert_eq!((col_p0.req_cell, col_p0.req_earliest_t, col_p0.req_latest_t), (2, 10, 12));
+        let col_p1 = pool.columns_for(1).iter().find(|c| c.udon_count == 1).expect("Patrol 1 refuel column");
+        assert_eq!((col_p1.req_cell, col_p1.req_earliest_t, col_p1.req_latest_t), (4, 5, 13));
+
+        let stitched = ExactSetPackingStitcher::stitch_best(&prob, None, &pool, None, 20.0).unwrap();
+        assert_eq!(
+            stitched.daily_chains, 2,
+            "1 tanker at B=4 must visit B at t=5 (latest_t=13) BEFORE A=2 at t=10 (latest_t=12)"
+        );
+
+        let tr = simulate_day_trace(
+            &prob.grid, prob.day_steps, prob.fuel_limit, prob.num_spots, prob.num_agents,
+            &prob.cell_spot[..prob.grid.n], &prob.spot_chain[..prob.num_spots], &prob.spot_stock[..prob.num_spots],
+            &roles, &cfg.agent_starts, &fuels, None, &stitched.plan, true,
+        );
+        assert!(tr.valid, "stitched out-of-latest_t-order tanker plan invalid: err={}", tr.error_code);
+        assert_eq!(tr.daily_chains, 2);
+    }
+
+    #[test]
+    fn test_prune_dominated_preserves_distinct_spot_mask_branches_for_same_chain() {
+        use crate::json::parse_json;
+        use crate::sim::simulate_day_trace;
+        use crate::wire::{decode_wire_plan, parse_match_config};
+
+        let cfg_json = parse_json(r#"{
+          "map": {
+            "width": 5,
+            "height": 1,
+            "cells": [[0, 0, 0, 0, 0]]
+          },
+          "spots": [
+            {"id": 0, "x": 0, "y": 0, "brand": 0, "stocks": 1},
+            {"id": 1, "x": 3, "y": 0, "brand": 0, "stocks": 1}
+          ],
+          "agents": [2, 4],
+          "daySteps": [10],
+          "fuelLimits": 20,
+          "busyThreshold": 4.0,
+          "jammedThreshold": 8.0,
+          "players": 2
+        }"#).unwrap();
+        let cfg = parse_match_config(&cfg_json).unwrap();
+        let rs = vec![0i32; cfg.num_cells];
+        let prob = SolverProblem::from_config(
+            &cfg, &rs, None, &cfg.spot_stock, &BitMask256::default(),
+            &[0, 0], &cfg.agent_starts, &[20, 20], 1, 1,
+        );
+
+        let plan_p0_s2 = decode_wire_plan(&prob.grid, &cfg.agent_starts, &[vec![2, 5, -6], vec![-10]]).unwrap();
+        let plan_p0_s1 = decode_wire_plan(&prob.grid, &cfg.agent_starts, &[vec![5, 5, 2, 2, -2], vec![-10]]).unwrap();
+        let plan_p1_s2 = decode_wire_plan(&prob.grid, &cfg.agent_starts, &[vec![-10], vec![5, -8]]).unwrap();
+
+        let mut pool = RoutePool::new(prob.num_patrols);
+        assert!(pool.insert_from_flat_plan(&prob, None, &plan_p0_s2, SOURCE_SEEDER) >= 1);
+        assert!(pool.insert_from_flat_plan(&prob, None, &plan_p0_s1, SOURCE_ALNS) >= 1);
+        assert!(pool.insert_from_flat_plan(&prob, None, &plan_p1_s2, SOURCE_BEAM_LOCAL) >= 1);
+
+        pool.prune_dominated(16);
+
+        assert!(
+            pool.columns_for(0).iter().any(|c| c.spot_mask.get(0)),
+            "prune_dominated must preserve slower branch spot s1 (spot_mask={{0}})"
+        );
+        assert!(
+            pool.columns_for(0).iter().any(|c| c.spot_mask.get(1)),
+            "prune_dominated must preserve faster branch spot s2 (spot_mask={{1}})"
+        );
+
+        let stitched = ExactSetPackingStitcher::stitch_best(&prob, None, &pool, None, 15.0).unwrap();
+        assert_eq!(stitched.udons, 2, "stitcher must assign P0->s1 and P1->s2 for 2 udons");
+
+        let tr = simulate_day_trace(
+            &prob.grid, prob.day_steps, prob.fuel_limit, prob.num_spots, prob.num_agents,
+            &prob.cell_spot[..prob.grid.n], &prob.spot_chain[..prob.num_spots], &prob.spot_stock[..prob.num_spots],
+            &[0, 0], &cfg.agent_starts, &[20, 20], None, &stitched.plan, true,
+        );
+        assert!(tr.valid && tr.udons == 2);
     }
 }
