@@ -1,0 +1,1419 @@
+use std::fmt::Write as FmtWrite;
+use std::fs::{self, OpenOptions};
+use std::io::{Write as IoWrite, stdout};
+use std::path::Path;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use crate::grid::{BitMask256, GridInfo};
+use crate::json::{parse_json, to_json_string, JsonVal};
+use crate::polish::score_config_plan;
+use crate::roles::allocate_fleet_roles;
+use crate::seeder::{seed_day_fast, TacticalStyle};
+use crate::sim::{simulate_day_trace, SimTraceResult, TrafficTracker};
+use crate::solver::solve_day_full;
+use crate::wire::{make_emergency_wait_plan, parse_match_config, MatchConfig};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct MapBenchRow {
+    pub suite: String,
+    pub map_name: String,
+    pub teams: i32,
+    pub unique_chains: i32,
+    pub num_chains: i32,
+    pub daily_sum: i32,
+    pub ceiling: i32,
+    pub pct_ceiling: f64,
+    pub udons: i32,
+    pub rank: i32,
+    pub ref_top1_daily: Option<i32>,
+    pub ref_top1_udons: Option<i32>,
+    pub invalid_days: i32,
+    pub elapsed_sec: f64,
+    pub roles: Vec<i32>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ArenaMatchDetail {
+    pub day_road_states: Vec<Vec<i32>>,
+    pub total_road_stays_per_day: Vec<i64>,
+}
+
+#[derive(Clone)]
+struct TeamRuntimeState {
+    agent_cells: Vec<i32>,
+    agent_fuels: Vec<i32>,
+    match_chains: BitMask256,
+    daily_sum: i32,
+    udons: i32,
+}
+
+impl TeamRuntimeState {
+    fn new(cfg: &MatchConfig) -> Self {
+        Self {
+            agent_cells: cfg.agent_starts.clone(),
+            agent_fuels: vec![cfg.fuel_limit; cfg.num_agents],
+            match_chains: BitMask256::default(),
+            daily_sum: 0,
+            udons: 0,
+        }
+    }
+
+    fn apply_trace(&mut self, num_agents: usize, tr: &SimTraceResult) {
+        let na = num_agents.min(tr.end_cells.len()).min(self.agent_cells.len());
+        self.agent_cells[..na].copy_from_slice(&tr.end_cells[..na]);
+        self.agent_fuels[..na].copy_from_slice(&tr.end_fuels[..na]);
+        self.match_chains.bitor_assign(&tr.daily_chain_mask);
+        self.daily_sum += tr.daily_chains;
+        self.udons += tr.udons;
+    }
+}
+
+pub fn resolve_threads(threads: usize) -> usize {
+    if threads > 0 {
+        threads
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(16)
+            .min(16)
+    }
+}
+
+pub fn matches_map_filter(map_name: &str, filter: Option<&str>) -> bool {
+    let Some(raw) = filter else {
+        return true;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let name_lc = map_name.to_ascii_lowercase();
+    let mut any_tok = false;
+    for tok in trimmed.split(',') {
+        let t = tok.trim();
+        if t.is_empty() {
+            continue;
+        }
+        any_tok = true;
+        if name_lc.contains(&t.to_ascii_lowercase()) {
+            return true;
+        }
+    }
+    !any_tok
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_team0_day(
+    eff_cfg: &MatchConfig,
+    grid: &GridInfo,
+    road_state: &[i32],
+    prev_stays_opt: Option<&[i32]>,
+    t0_roles: &[i32],
+    t0_state: &TeamRuntimeState,
+    day_1idx: usize,
+    budget_sec: f64,
+    eff_threads: usize,
+) -> (SimTraceResult, i64, bool, f64) {
+    let day_t0 = Instant::now();
+    let na = eff_cfg.num_agents;
+    let day_0idx = day_1idx - 1;
+    let ds = eff_cfg.day_steps[day_0idx];
+
+    let seed_out = seed_day_fast(
+        eff_cfg,
+        road_state,
+        &eff_cfg.spot_stock,
+        &t0_state.match_chains,
+        t0_roles,
+        &t0_state.agent_cells,
+        &t0_state.agent_fuels,
+        day_1idx as i32,
+        TacticalStyle::Blitz,
+    );
+    let p1_trace = simulate_day_trace(
+        grid,
+        ds,
+        eff_cfg.fuel_limit,
+        eff_cfg.num_spots,
+        na,
+        &eff_cfg.cell_spot,
+        &eff_cfg.spot_chain,
+        &eff_cfg.spot_stock,
+        t0_roles,
+        &t0_state.agent_cells,
+        &t0_state.agent_fuels,
+        None,
+        &seed_out.plan,
+        true,
+    );
+
+    let mut best_trace: Option<SimTraceResult> = None;
+    let mut best_score = i64::MIN / 2;
+    if p1_trace.valid {
+        best_score = score_config_plan(
+            eff_cfg,
+            prev_stays_opt,
+            &t0_state.match_chains,
+            t0_roles,
+            day_1idx as i32,
+            &p1_trace,
+        );
+        best_trace = Some(p1_trace);
+    }
+
+    if budget_sec > 0.0 {
+        let day_seed = 2026u64.wrapping_add((day_0idx as u64).wrapping_mul(97));
+        let summary = solve_day_full(
+            eff_cfg,
+            road_state,
+            prev_stays_opt,
+            &eff_cfg.spot_stock,
+            &t0_state.match_chains,
+            t0_roles,
+            &t0_state.agent_cells,
+            &t0_state.agent_fuels,
+            day_1idx as i32,
+            budget_sec * 1000.0,
+            day_seed,
+            eff_threads,
+        );
+        let p2_trace = simulate_day_trace(
+            grid,
+            ds,
+            eff_cfg.fuel_limit,
+            eff_cfg.num_spots,
+            na,
+            &eff_cfg.cell_spot,
+            &eff_cfg.spot_chain,
+            &eff_cfg.spot_stock,
+            t0_roles,
+            &t0_state.agent_cells,
+            &t0_state.agent_fuels,
+            None,
+            &summary.plan,
+            true,
+        );
+        if p2_trace.valid {
+            let p2_score = score_config_plan(
+                eff_cfg,
+                prev_stays_opt,
+                &t0_state.match_chains,
+                t0_roles,
+                day_1idx as i32,
+                &p2_trace,
+            );
+            if best_trace.is_none() || p2_score > best_score {
+                best_score = p2_score;
+                best_trace = Some(p2_trace);
+            }
+        }
+    }
+
+    let (final_trace, was_invalid) = match best_trace {
+        Some(tr) => (tr, false),
+        None => {
+            let wait_plan = make_emergency_wait_plan(na, ds);
+            let mut tr = simulate_day_trace(
+                grid,
+                ds,
+                eff_cfg.fuel_limit,
+                eff_cfg.num_spots,
+                na,
+                &eff_cfg.cell_spot,
+                &eff_cfg.spot_chain,
+                &eff_cfg.spot_stock,
+                t0_roles,
+                &t0_state.agent_cells,
+                &t0_state.agent_fuels,
+                None,
+                &wait_plan,
+                true,
+            );
+            if !tr.valid {
+                tr = simulate_day_trace(
+                    grid,
+                    ds.max(0),
+                    eff_cfg.fuel_limit,
+                    eff_cfg.num_spots,
+                    na,
+                    &eff_cfg.cell_spot,
+                    &eff_cfg.spot_chain,
+                    &eff_cfg.spot_stock,
+                    t0_roles,
+                    &t0_state.agent_cells,
+                    &t0_state.agent_fuels,
+                    None,
+                    &wait_plan,
+                    false,
+                );
+            }
+            best_score = score_config_plan(
+                eff_cfg,
+                prev_stays_opt,
+                &t0_state.match_chains,
+                t0_roles,
+                day_1idx as i32,
+                &tr,
+            );
+            (tr, true)
+        }
+    };
+
+    let elapsed_ms = day_t0.elapsed().as_secs_f64() * 1000.0;
+    (final_trace, best_score, was_invalid, elapsed_ms)
+}
+
+pub(crate) fn run_multi_team_arena_with_detail(
+    suite: &str,
+    map_name: &str,
+    cfg: &MatchConfig,
+    num_teams: i32,
+    budget_sec: f64,
+    threads: usize,
+    ref_top1: Option<(i32, i32)>,
+    verbose_days: bool,
+) -> (MapBenchRow, ArenaMatchDetail) {
+    let t_start = Instant::now();
+    let eff_threads = resolve_threads(threads);
+    let n_teams = num_teams.max(1);
+    let mut eff_cfg = cfg.clone();
+    eff_cfg.players = n_teams;
+
+    let na = eff_cfg.num_agents;
+    let n_days = eff_cfg.day_steps.len();
+
+    let t0_roles = allocate_fleet_roles(&eff_cfg, 250.0);
+    let rival_roles = if n_teams > 1 {
+        allocate_fleet_roles(&eff_cfg, 0.0)
+    } else {
+        Vec::new()
+    };
+
+    let mut tracker = TrafficTracker::new(eff_cfg.busy, eff_cfg.jammed);
+    let mut t0_state = TeamRuntimeState::new(&eff_cfg);
+    let mut rivals: Vec<TeamRuntimeState> = (1..n_teams)
+        .map(|_| TeamRuntimeState::new(&eff_cfg))
+        .collect();
+
+    let mut prev_road_stays = vec![0i32; eff_cfg.num_cells];
+    let mut has_prev_stays = false;
+    let mut invalid_days = 0i32;
+    let mut detail = ArenaMatchDetail {
+        day_road_states: Vec::with_capacity(n_days),
+        total_road_stays_per_day: Vec::with_capacity(n_days),
+    };
+
+    for d in 1..=n_days {
+        let ds = eff_cfg.day_steps[d - 1];
+        let road_state = tracker.compute_road_state(d, eff_cfg.num_cells, &eff_cfg.is_road, n_teams);
+        detail.day_road_states.push(road_state.clone());
+        let grid = Box::new(GridInfo::new(
+            eff_cfg.width,
+            eff_cfg.height,
+            &eff_cfg.terrain,
+            &road_state,
+        ));
+
+        let prev_stays_opt = if has_prev_stays {
+            Some(prev_road_stays.as_slice())
+        } else {
+            None
+        };
+
+        let (t0_trace, t0_score, was_invalid, t0_ms) = solve_team0_day(
+            &eff_cfg,
+            &grid,
+            &road_state,
+            prev_stays_opt,
+            &t0_roles,
+            &t0_state,
+            d,
+            budget_sec,
+            eff_threads,
+        );
+        if was_invalid {
+            invalid_days += 1;
+        }
+
+        let mut rival_traces: Vec<SimTraceResult> = vec![SimTraceResult::default(); rivals.len()];
+        if !rivals.is_empty() {
+            let worker_cnt = eff_threads.max(1).min(rivals.len());
+            let chunk_sz = (rivals.len() + worker_cnt - 1) / worker_cnt;
+            let cfg_ref = &eff_cfg;
+            let rs_ref = road_state.as_slice();
+            let grid_ref: &GridInfo = &grid;
+            let r_roles_ref = rival_roles.as_slice();
+
+            std::thread::scope(|scope| {
+                for (ci, (st_chunk, tr_chunk)) in rivals
+                    .chunks(chunk_sz)
+                    .zip(rival_traces.chunks_mut(chunk_sz))
+                    .enumerate()
+                {
+                    let base_idx = ci * chunk_sz;
+                    scope.spawn(move || {
+                        for (off, r_state) in st_chunk.iter().enumerate() {
+                            let team_idx = base_idx + off + 1;
+                            let style = match team_idx % 3 {
+                                1 => TacticalStyle::Blitz,
+                                2 => TacticalStyle::Balanced,
+                                _ => TacticalStyle::Eco,
+                            };
+                            let seed_out = seed_day_fast(
+                                cfg_ref,
+                                rs_ref,
+                                &cfg_ref.spot_stock,
+                                &r_state.match_chains,
+                                r_roles_ref,
+                                &r_state.agent_cells,
+                                &r_state.agent_fuels,
+                                d as i32,
+                                style,
+                            );
+                            let mut tr = simulate_day_trace(
+                                grid_ref,
+                                ds,
+                                cfg_ref.fuel_limit,
+                                cfg_ref.num_spots,
+                                na,
+                                &cfg_ref.cell_spot,
+                                &cfg_ref.spot_chain,
+                                &cfg_ref.spot_stock,
+                                r_roles_ref,
+                                &r_state.agent_cells,
+                                &r_state.agent_fuels,
+                                None,
+                                &seed_out.plan,
+                                true,
+                            );
+                            if !tr.valid {
+                                let wait_p = make_emergency_wait_plan(na, ds);
+                                tr = simulate_day_trace(
+                                    grid_ref,
+                                    ds.max(0),
+                                    cfg_ref.fuel_limit,
+                                    cfg_ref.num_spots,
+                                    na,
+                                    &cfg_ref.cell_spot,
+                                    &cfg_ref.spot_chain,
+                                    &cfg_ref.spot_stock,
+                                    r_roles_ref,
+                                    &r_state.agent_cells,
+                                    &r_state.agent_fuels,
+                                    None,
+                                    &wait_p,
+                                    false,
+                                );
+                            }
+                            tr_chunk[off] = tr;
+                        }
+                    });
+                }
+            });
+        }
+
+        if verbose_days {
+            let new_c = t0_trace
+                .daily_chain_mask
+                .popcount_andnot(&t0_state.match_chains);
+            let cong = road_state.iter().filter(|&&s| s == 1).count();
+            let jam = road_state.iter().filter(|&&s| s == 2).count();
+            println!(
+                "  [{} d={}/{}] chains={}/+{} udons={} cong={}/jam={} score={} ms={:.1}",
+                map_name,
+                d,
+                n_days,
+                t0_trace.daily_chains,
+                new_c,
+                t0_trace.udons,
+                cong,
+                jam,
+                t0_score,
+                t0_ms
+            );
+            let _ = stdout().flush();
+        }
+
+        let mut day_road_stays_sum = 0i64;
+        for c in 0..eff_cfg.num_cells.min(t0_trace.stays.len()) {
+            if eff_cfg.is_road[c] != 0 {
+                day_road_stays_sum += t0_trace.stays[c] as i64;
+            }
+        }
+        tracker.record_stays(d, &t0_trace.stays, &eff_cfg.is_road);
+        for tr in &rival_traces {
+            for c in 0..eff_cfg.num_cells.min(tr.stays.len()) {
+                if eff_cfg.is_road[c] != 0 {
+                    day_road_stays_sum += tr.stays[c] as i64;
+                }
+            }
+            tracker.record_stays(d, &tr.stays, &eff_cfg.is_road);
+        }
+        detail.total_road_stays_per_day.push(day_road_stays_sum);
+
+        prev_road_stays.fill(0);
+        for c in 0..eff_cfg.num_cells.min(t0_trace.stays.len()) {
+            if eff_cfg.is_road[c] != 0 {
+                prev_road_stays[c] = t0_trace.stays[c];
+            }
+        }
+        has_prev_stays = true;
+
+        t0_state.apply_trace(na, &t0_trace);
+        for (r_state, tr) in rivals.iter_mut().zip(rival_traces.iter()) {
+            r_state.apply_trace(na, tr);
+        }
+    }
+
+    let unique_chains = t0_state.match_chains.popcount();
+    let t0_tuple = (unique_chains, t0_state.daily_sum, t0_state.udons);
+    let mut rank = 1i32;
+    for r in &rivals {
+        let r_tuple = (r.match_chains.popcount(), r.daily_sum, r.udons);
+        if r_tuple > t0_tuple {
+            rank += 1;
+        }
+    }
+
+    let num_chains = eff_cfg.num_chains as i32;
+    let ceiling = num_chains * (n_days as i32);
+    let pct_ceiling = if ceiling > 0 {
+        100.0 * (t0_state.daily_sum as f64) / (ceiling as f64)
+    } else {
+        100.0
+    };
+    let elapsed_sec = t_start.elapsed().as_secs_f64();
+
+    let row = MapBenchRow {
+        suite: suite.to_string(),
+        map_name: map_name.to_string(),
+        teams: n_teams,
+        unique_chains,
+        num_chains,
+        daily_sum: t0_state.daily_sum,
+        ceiling,
+        pct_ceiling,
+        udons: t0_state.udons,
+        rank,
+        ref_top1_daily: ref_top1.map(|x| x.0),
+        ref_top1_udons: ref_top1.map(|x| x.1),
+        invalid_days,
+        elapsed_sec,
+        roles: t0_roles,
+    };
+
+    (row, detail)
+}
+
+pub fn run_multi_team_arena_map(
+    suite: &str,
+    map_name: &str,
+    cfg: &MatchConfig,
+    num_teams: i32,
+    budget_sec: f64,
+    threads: usize,
+    ref_top1: Option<(i32, i32)>,
+    verbose_days: bool,
+) -> MapBenchRow {
+    run_multi_team_arena_with_detail(
+        suite,
+        map_name,
+        cfg,
+        num_teams,
+        budget_sec,
+        threads,
+        ref_top1,
+        verbose_days,
+    )
+    .0
+}
+
+pub fn run_vn_practice_map(
+    map_name: &str,
+    cfg: &MatchConfig,
+    budget_sec: f64,
+    threads: usize,
+    ref_top1: Option<(i32, i32)>,
+    verbose_days: bool,
+) -> MapBenchRow {
+    let t_start = Instant::now();
+    let eff_threads = resolve_threads(threads);
+    let n_teams = cfg.players.max(1);
+    let mut eff_cfg = cfg.clone();
+    eff_cfg.players = n_teams;
+
+    let na = eff_cfg.num_agents;
+    let n_days = eff_cfg.day_steps.len();
+    let t0_roles = allocate_fleet_roles(&eff_cfg, 250.0);
+
+    let mut tracker = TrafficTracker::new(eff_cfg.busy, eff_cfg.jammed);
+    let mut t0_state = TeamRuntimeState::new(&eff_cfg);
+    let mut prev_road_stays = vec![0i32; eff_cfg.num_cells];
+    let mut has_prev_stays = false;
+    let mut invalid_days = 0i32;
+
+    for d in 1..=n_days {
+        let road_state = tracker.compute_road_state(d, eff_cfg.num_cells, &eff_cfg.is_road, n_teams);
+        let grid = Box::new(GridInfo::new(
+            eff_cfg.width,
+            eff_cfg.height,
+            &eff_cfg.terrain,
+            &road_state,
+        ));
+        let prev_stays_opt = if has_prev_stays {
+            Some(prev_road_stays.as_slice())
+        } else {
+            None
+        };
+
+        let (t0_trace, t0_score, was_invalid, t0_ms) = solve_team0_day(
+            &eff_cfg,
+            &grid,
+            &road_state,
+            prev_stays_opt,
+            &t0_roles,
+            &t0_state,
+            d,
+            budget_sec,
+            eff_threads,
+        );
+        if was_invalid {
+            invalid_days += 1;
+        }
+
+        if verbose_days {
+            let new_c = t0_trace
+                .daily_chain_mask
+                .popcount_andnot(&t0_state.match_chains);
+            let cong = road_state.iter().filter(|&&s| s == 1).count();
+            let jam = road_state.iter().filter(|&&s| s == 2).count();
+            println!(
+                "  [{} d={}/{}] chains={}/+{} udons={} cong={}/jam={} score={} ms={:.1}",
+                map_name,
+                d,
+                n_days,
+                t0_trace.daily_chains,
+                new_c,
+                t0_trace.udons,
+                cong,
+                jam,
+                t0_score,
+                t0_ms
+            );
+            let _ = stdout().flush();
+        }
+
+        tracker.record_stays(d, &t0_trace.stays, &eff_cfg.is_road);
+        prev_road_stays.fill(0);
+        for c in 0..eff_cfg.num_cells.min(t0_trace.stays.len()) {
+            if eff_cfg.is_road[c] != 0 {
+                prev_road_stays[c] = t0_trace.stays[c];
+            }
+        }
+        has_prev_stays = true;
+        t0_state.apply_trace(na, &t0_trace);
+    }
+
+    let unique_chains = t0_state.match_chains.popcount();
+    let num_chains = eff_cfg.num_chains as i32;
+    let ceiling = num_chains * (n_days as i32);
+    let pct_ceiling = if ceiling > 0 {
+        100.0 * (t0_state.daily_sum as f64) / (ceiling as f64)
+    } else {
+        100.0
+    };
+
+    let rank = match ref_top1 {
+        Some((d1, u1)) => {
+            if (unique_chains, t0_state.daily_sum, t0_state.udons) >= (num_chains, d1, u1) {
+                1
+            } else {
+                2
+            }
+        }
+        None => 1,
+    };
+
+    MapBenchRow {
+        suite: "vn".to_string(),
+        map_name: map_name.to_string(),
+        teams: n_teams,
+        unique_chains,
+        num_chains,
+        daily_sum: t0_state.daily_sum,
+        ceiling,
+        pct_ceiling,
+        udons: t0_state.udons,
+        rank,
+        ref_top1_daily: ref_top1.map(|x| x.0),
+        ref_top1_udons: ref_top1.map(|x| x.1),
+        invalid_days,
+        elapsed_sec: t_start.elapsed().as_secs_f64(),
+        roles: t0_roles,
+    }
+}
+
+fn format_roles_short(roles: &[i32]) -> String {
+    roles
+        .iter()
+        .map(|&r| if r == 1 { 'T' } else { 'P' })
+        .collect()
+}
+
+fn print_table_header(title: &str) {
+    println!("\n=== {} ===", title);
+    println!(
+        "{:<16} | {:>5} | {:>5} | {:<8} | {:>7} | {:>10} | {:>6} | {:>6} | {:>9} | {:>4} | {:>3} | {:>7}",
+        "map", "size", "teams", "roles", "chains", "daily/ceil", "%ceil", "udons", "ref#1", "rank", "inv", "time"
+    );
+    println!(
+        "{:-<16}-+-{:-<5}-+-{:-<5}-+-{:-<8}-+-{:-<7}-+-{:-<10}-+-{:-<6}-+-{:-<6}-+-{:-<9}-+-{:-<4}-+-{:-<3}-+-{:-<7}",
+        "", "", "", "", "", "", "", "", "", "", "", ""
+    );
+    let _ = stdout().flush();
+}
+
+fn print_table_row(row: &MapBenchRow, width: i32, height: i32) {
+    let size_s = format!("{}x{}", width, height);
+    let roles_s = format_roles_short(&row.roles);
+    let chains_s = format!("{}/{}", row.unique_chains, row.num_chains);
+    let daily_s = format!("{}/{}", row.daily_sum, row.ceiling);
+    let pct_s = format!("{:.1}%", row.pct_ceiling);
+    let ref_s = match (row.ref_top1_daily, row.ref_top1_udons) {
+        (Some(d), Some(u)) => format!("{}/{}", d, u),
+        (Some(d), None) => format!("{}", d),
+        _ => "-".to_string(),
+    };
+    let rank_s = format!("#{}", row.rank);
+    let time_s = format!("{:.2}s", row.elapsed_sec);
+    println!(
+        "{:<16} | {:>5} | {:>5} | {:<8} | {:>7} | {:>10} | {:>6} | {:>6} | {:>9} | {:>4} | {:>3} | {:>7}",
+        row.map_name,
+        size_s,
+        row.teams,
+        roles_s,
+        chains_s,
+        daily_s,
+        pct_s,
+        row.udons,
+        ref_s,
+        rank_s,
+        row.invalid_days,
+        time_s
+    );
+    let _ = stdout().flush();
+}
+
+fn print_suite_footer(suite_label: &str, rows: &[MapBenchRow]) {
+    if rows.is_empty() {
+        println!("--- {}: 0 maps matched filter ---", suite_label);
+        return;
+    }
+    let tot_chains: i32 = rows.iter().map(|r| r.unique_chains).sum();
+    let max_chains: i32 = rows.iter().map(|r| r.num_chains).sum();
+    let tot_daily: i32 = rows.iter().map(|r| r.daily_sum).sum();
+    let tot_ceil: i32 = rows.iter().map(|r| r.ceiling).sum();
+    let mean_pct: f64 = rows.iter().map(|r| r.pct_ceiling).sum::<f64>() / (rows.len() as f64);
+    let tot_udons: i32 = rows.iter().map(|r| r.udons).sum();
+    let rank1_cnt = rows.iter().filter(|r| r.rank == 1).count();
+    let tot_inv: i32 = rows.iter().map(|r| r.invalid_days).sum();
+    let tot_sec: f64 = rows.iter().map(|r| r.elapsed_sec).sum();
+    println!(
+        "--- {} TOTAL ({} maps): chains={}/{}, daily={}/{}, mean_%ceil={:.2}%, udons={}, #1={}/{}, inv={}, time={:.2}s ---",
+        suite_label,
+        rows.len(),
+        tot_chains,
+        max_chains,
+        tot_daily,
+        tot_ceil,
+        mean_pct,
+        tot_udons,
+        rank1_cnt,
+        rows.len(),
+        tot_inv,
+        tot_sec
+    );
+    let _ = stdout().flush();
+}
+
+fn extract_top1_pair(entry: &JsonVal) -> Option<(i32, i32)> {
+    let t1 = entry.get("top1")?;
+    if t1.is_null() {
+        return None;
+    }
+    let d = t1.get("daily").and_then(|v| v.as_i32())?;
+    let u = t1.get("udons").and_then(|v| v.as_i32()).unwrap_or(0);
+    if d <= 0 && u <= 0 && t1.get("team_name").and_then(|s| s.as_str()) == Some("None") {
+        return None;
+    }
+    Some((d, u))
+}
+
+pub fn bench_vn_mock_contest(
+    repo_root: &Path,
+    budget_sec: f64,
+    threads: usize,
+    filter: Option<&str>,
+    verbose_days: bool,
+) -> Result<Vec<MapBenchRow>, String> {
+    let path = repo_root.join(".bench/vn/mock_contest_maps.json");
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+    let doc = parse_json(&raw)
+        .map_err(|e| format!("failed to parse {}: {}", path.display(), e))?;
+    let maps = doc
+        .get("maps")
+        .and_then(|v| v.as_arr())
+        .ok_or_else(|| format!("missing 'maps' array in {}", path.display()))?;
+
+    let eff_threads = resolve_threads(threads);
+    print_table_header(&format!(
+        "VN Mock Contest 20-Team Arena (budget={:.2}s/day, threads={})",
+        budget_sec, eff_threads
+    ));
+
+    let mut rows = Vec::new();
+    for entry in maps {
+        let name = entry
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "map entry missing 'name'".to_string())?;
+        if !matches_map_filter(name, filter) {
+            continue;
+        }
+        let cfg_val = entry
+            .get("config")
+            .ok_or_else(|| format!("map {} missing 'config'", name))?;
+        let cfg = parse_match_config(cfg_val)
+            .map_err(|e| format!("map {} invalid config: {}", name, e))?;
+        let ref_top1 = extract_top1_pair(entry);
+        let num_teams = cfg.players.max(2);
+        let row = run_multi_team_arena_map(
+            "mock",
+            name,
+            &cfg,
+            num_teams,
+            budget_sec,
+            eff_threads,
+            ref_top1,
+            verbose_days,
+        );
+        print_table_row(&row, cfg.width, cfg.height);
+        rows.push(row);
+    }
+
+    print_suite_footer("MOCK", &rows);
+    Ok(rows)
+}
+
+pub fn bench_vn_practice(
+    repo_root: &Path,
+    budget_sec: f64,
+    threads: usize,
+    filter: Option<&str>,
+    verbose_days: bool,
+) -> Result<Vec<MapBenchRow>, String> {
+    let path = repo_root.join(".bench/vn/practice_maps.json");
+    let raw = fs::read_to_string(&path)
+        .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+    let doc = parse_json(&raw)
+        .map_err(|e| format!("failed to parse {}: {}", path.display(), e))?;
+    let maps = doc
+        .get("maps")
+        .and_then(|v| v.as_arr())
+        .ok_or_else(|| format!("missing 'maps' array in {}", path.display()))?;
+
+    let eff_threads = resolve_threads(threads);
+    print_table_header(&format!(
+        "VN Practice Solo Benchmark (budget={:.2}s/day, threads={})",
+        budget_sec, eff_threads
+    ));
+
+    let mut rows = Vec::new();
+    for entry in maps {
+        let name = entry
+            .get("name")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| "map entry missing 'name'".to_string())?;
+        if !matches_map_filter(name, filter) {
+            continue;
+        }
+        let cfg_val = entry
+            .get("config")
+            .ok_or_else(|| format!("map {} missing 'config'", name))?;
+        let cfg = parse_match_config(cfg_val)
+            .map_err(|e| format!("map {} invalid config: {}", name, e))?;
+        let ref_top1 = extract_top1_pair(entry);
+        let mut row = run_vn_practice_map(
+            name,
+            &cfg,
+            budget_sec,
+            eff_threads,
+            ref_top1,
+            verbose_days,
+        );
+
+        if let Some(lb) = entry.get("leaderboard").and_then(|v| v.as_arr()) {
+            if !lb.is_empty() {
+                let our_key = (row.unique_chains, row.daily_sum, row.udons);
+                let mut proj_rank = 1i32;
+                for item in lb {
+                    let rc = item.get("chains").and_then(|x| x.as_i32()).unwrap_or(0);
+                    let rd = item.get("daily").and_then(|x| x.as_i32()).unwrap_or(0);
+                    let ru = item.get("udons").and_then(|x| x.as_i32()).unwrap_or(0);
+                    if (rc, rd, ru) > our_key {
+                        proj_rank += 1;
+                    }
+                }
+                row.rank = proj_rank;
+            }
+        }
+
+        print_table_row(&row, cfg.width, cfg.height);
+        rows.push(row);
+    }
+
+    print_suite_footer("VN PRACTICE", &rows);
+    Ok(rows)
+}
+
+pub fn bench_jp_official(
+    repo_root: &Path,
+    budget_sec: f64,
+    threads: usize,
+    teams_override: Option<i32>,
+    filter: Option<&str>,
+    verbose_days: bool,
+) -> Result<Vec<MapBenchRow>, String> {
+    let maps_dir = repo_root.join("official/jp/maps");
+    let rd = fs::read_dir(&maps_dir)
+        .map_err(|e| format!("failed to list {}: {}", maps_dir.display(), e))?;
+
+    let mut map_files = Vec::new();
+    for item in rd {
+        let entry = item.map_err(|e| format!("dir entry error: {}", e))?;
+        let p = entry.path();
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if !fname.to_ascii_lowercase().ends_with(".json")
+            || fname.eq_ignore_ascii_case("example_config.json")
+        {
+            continue;
+        }
+        let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        map_files.push((stem.to_string(), p));
+    }
+    map_files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let tops_path = repo_root.join("official/jp/results/top_scores.json");
+    let tops_doc = fs::read_to_string(&tops_path)
+        .ok()
+        .and_then(|s| parse_json(&s).ok());
+
+    let teams = teams_override.unwrap_or(10).max(1);
+    let eff_threads = resolve_threads(threads);
+    print_table_header(&format!(
+        "JP Official 18-Map Benchmark (teams={}, budget={:.2}s/day, threads={})",
+        teams, budget_sec, eff_threads
+    ));
+
+    let mut rows = Vec::new();
+    for (stem, path) in &map_files {
+        if !matches_map_filter(stem, filter) {
+            continue;
+        }
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
+        let val = parse_json(&raw)
+            .map_err(|e| format!("failed to parse {}: {}", path.display(), e))?;
+        let cfg = parse_match_config(&val)
+            .map_err(|e| format!("map {} invalid config: {}", stem, e))?;
+
+        let ref_top1 = tops_doc
+            .as_ref()
+            .and_then(|doc| doc.get(stem))
+            .and_then(|v| v.as_arr())
+            .and_then(|arr| arr.first())
+            .and_then(|r0| r0.as_arr())
+            .and_then(|cols| {
+                let d = cols.get(3).and_then(|x| x.as_i32())?;
+                let u = cols.get(4).and_then(|x| x.as_i32()).unwrap_or(0);
+                Some((d, u))
+            });
+
+        let row = run_multi_team_arena_map(
+            "jp",
+            stem,
+            &cfg,
+            teams,
+            budget_sec,
+            eff_threads,
+            ref_top1,
+            verbose_days,
+        );
+        print_table_row(&row, cfg.width, cfg.height);
+        rows.push(row);
+    }
+
+    print_suite_footer("JP OFFICIAL", &rows);
+    Ok(rows)
+}
+
+fn round2(x: f64) -> f64 {
+    (x * 100.0).round() / 100.0
+}
+
+fn round3(x: f64) -> f64 {
+    (x * 1000.0).round() / 1000.0
+}
+
+fn format_utc_iso8601() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", year, m, d, hh, mm, ss)
+}
+
+fn row_to_json(r: &MapBenchRow) -> JsonVal {
+    JsonVal::Obj(vec![
+        ("suite".to_string(), JsonVal::Str(r.suite.clone())),
+        ("map_name".to_string(), JsonVal::Str(r.map_name.clone())),
+        ("teams".to_string(), JsonVal::Num(r.teams as f64)),
+        (
+            "unique_chains".to_string(),
+            JsonVal::Num(r.unique_chains as f64),
+        ),
+        ("num_chains".to_string(), JsonVal::Num(r.num_chains as f64)),
+        ("daily_sum".to_string(), JsonVal::Num(r.daily_sum as f64)),
+        ("ceiling".to_string(), JsonVal::Num(r.ceiling as f64)),
+        ("pct_ceiling".to_string(), JsonVal::Num(round2(r.pct_ceiling))),
+        ("udons".to_string(), JsonVal::Num(r.udons as f64)),
+        ("rank".to_string(), JsonVal::Num(r.rank as f64)),
+        (
+            "ref_top1_daily".to_string(),
+            r.ref_top1_daily
+                .map(|v| JsonVal::Num(v as f64))
+                .unwrap_or(JsonVal::Null),
+        ),
+        (
+            "ref_top1_udons".to_string(),
+            r.ref_top1_udons
+                .map(|v| JsonVal::Num(v as f64))
+                .unwrap_or(JsonVal::Null),
+        ),
+        (
+            "invalid_days".to_string(),
+            JsonVal::Num(r.invalid_days as f64),
+        ),
+        (
+            "elapsed_sec".to_string(),
+            JsonVal::Num(round3(r.elapsed_sec)),
+        ),
+        (
+            "roles".to_string(),
+            JsonVal::Arr(r.roles.iter().map(|&v| JsonVal::Num(v as f64)).collect()),
+        ),
+    ])
+}
+
+fn suite_summary_json(rows: &[&MapBenchRow]) -> JsonVal {
+    let count = rows.len();
+    let chains: i32 = rows.iter().map(|r| r.unique_chains).sum();
+    let max_chains: i32 = rows.iter().map(|r| r.num_chains).sum();
+    let daily: i32 = rows.iter().map(|r| r.daily_sum).sum();
+    let ceiling: i32 = rows.iter().map(|r| r.ceiling).sum();
+    let mean_pct = if count > 0 {
+        round2(rows.iter().map(|r| r.pct_ceiling).sum::<f64>() / (count as f64))
+    } else {
+        0.0
+    };
+    let udons: i32 = rows.iter().map(|r| r.udons).sum();
+    let rank1 = rows.iter().filter(|r| r.rank == 1).count();
+    let inv: i32 = rows.iter().map(|r| r.invalid_days).sum();
+    let sec = round3(rows.iter().map(|r| r.elapsed_sec).sum::<f64>());
+    JsonVal::Obj(vec![
+        ("maps".to_string(), JsonVal::Num(count as f64)),
+        ("chains".to_string(), JsonVal::Num(chains as f64)),
+        ("max_chains".to_string(), JsonVal::Num(max_chains as f64)),
+        ("daily_sum".to_string(), JsonVal::Num(daily as f64)),
+        ("ceiling".to_string(), JsonVal::Num(ceiling as f64)),
+        ("mean_pct_ceiling".to_string(), JsonVal::Num(mean_pct)),
+        ("udons".to_string(), JsonVal::Num(udons as f64)),
+        ("rank1_count".to_string(), JsonVal::Num(rank1 as f64)),
+        ("invalid_days".to_string(), JsonVal::Num(inv as f64)),
+        ("elapsed_sec".to_string(), JsonVal::Num(sec)),
+    ])
+}
+
+fn write_pretty_json(val: &JsonVal, indent: usize, out: &mut String) {
+    match val {
+        JsonVal::Null | JsonVal::Bool(_) | JsonVal::Num(_) | JsonVal::Str(_) => {
+            out.push_str(&to_json_string(val));
+        }
+        JsonVal::Arr(items) => {
+            if items.is_empty() {
+                out.push_str("[]");
+                return;
+            }
+            let all_primitives = items.iter().all(|v| {
+                matches!(
+                    v,
+                    JsonVal::Null | JsonVal::Bool(_) | JsonVal::Num(_) | JsonVal::Str(_)
+                )
+            });
+            if all_primitives && items.len() <= 16 {
+                out.push_str(&to_json_string(val));
+                return;
+            }
+            out.push_str("[\n");
+            let child_pad = " ".repeat(indent + 2);
+            for (i, item) in items.iter().enumerate() {
+                out.push_str(&child_pad);
+                write_pretty_json(item, indent + 2, out);
+                if i + 1 < items.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&" ".repeat(indent));
+            out.push(']');
+        }
+        JsonVal::Obj(pairs) => {
+            if pairs.is_empty() {
+                out.push_str("{}");
+                return;
+            }
+            out.push_str("{\n");
+            let child_pad = " ".repeat(indent + 2);
+            for (i, (k, v)) in pairs.iter().enumerate() {
+                out.push_str(&child_pad);
+                out.push_str(&to_json_string(&JsonVal::Str(k.clone())));
+                out.push_str(": ");
+                write_pretty_json(v, indent + 2, out);
+                if i + 1 < pairs.len() {
+                    out.push(',');
+                }
+                out.push('\n');
+            }
+            out.push_str(&" ".repeat(indent));
+            out.push('}');
+        }
+    }
+}
+
+pub fn write_bench_results_with_budget(
+    repo_root: &Path,
+    out_path: &Path,
+    rows: &[MapBenchRow],
+    budget_sec: Option<f64>,
+) -> Result<(), String> {
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("failed to create {}: {}", parent.display(), e))?;
+        }
+    }
+
+    let ts = format_utc_iso8601();
+    let total_inv: i32 = rows.iter().map(|r| r.invalid_days).sum();
+    let total_sec = round3(rows.iter().map(|r| r.elapsed_sec).sum::<f64>());
+    let mock_rows: Vec<&MapBenchRow> = rows.iter().filter(|r| r.suite == "mock").collect();
+    let vn_rows: Vec<&MapBenchRow> = rows.iter().filter(|r| r.suite == "vn").collect();
+    let jp_rows: Vec<&MapBenchRow> = rows.iter().filter(|r| r.suite == "jp").collect();
+
+    let eff_budget = budget_sec.unwrap_or(0.0);
+
+    let mut root_pairs = vec![
+        ("timestamp".to_string(), JsonVal::Str(ts.clone())),
+        (
+            "solver".to_string(),
+            JsonVal::Str("rust_v2_standalone".to_string()),
+        ),
+        ("budget_sec".to_string(), JsonVal::Num(round3(eff_budget))),
+        ("total_maps".to_string(), JsonVal::Num(rows.len() as f64)),
+        ("invalid_days".to_string(), JsonVal::Num(total_inv as f64)),
+        ("elapsed_sec".to_string(), JsonVal::Num(total_sec)),
+    ];
+    if !mock_rows.is_empty() {
+        root_pairs.push(("mock_summary".to_string(), suite_summary_json(&mock_rows)));
+    }
+    if !vn_rows.is_empty() {
+        root_pairs.push(("vn_summary".to_string(), suite_summary_json(&vn_rows)));
+    }
+    if !jp_rows.is_empty() {
+        root_pairs.push(("jp_summary".to_string(), suite_summary_json(&jp_rows)));
+    }
+    root_pairs.push((
+        "rows".to_string(),
+        JsonVal::Arr(rows.iter().map(row_to_json).collect()),
+    ));
+
+    let doc = JsonVal::Obj(root_pairs);
+    let mut pretty = String::new();
+    write_pretty_json(&doc, 0, &mut pretty);
+    pretty.push('\n');
+    fs::write(out_path, pretty.as_bytes())
+        .map_err(|e| format!("failed to write {}: {}", out_path.display(), e))?;
+
+    let collab_dir = repo_root.join(".collab");
+    fs::create_dir_all(&collab_dir)
+        .map_err(|e| format!("failed to create {}: {}", collab_dir.display(), e))?;
+    let sb_path = collab_dir.join("scoreboard.jsonl");
+
+    let mut sb_pairs = vec![
+        ("timestamp".to_string(), JsonVal::Str(ts)),
+        (
+            "solver".to_string(),
+            JsonVal::Str("rust_v2_standalone".to_string()),
+        ),
+        ("budget_sec".to_string(), JsonVal::Num(round3(eff_budget))),
+        ("invalid_days".to_string(), JsonVal::Num(total_inv as f64)),
+    ];
+    if !mock_rows.is_empty() {
+        let mc: i32 = mock_rows.iter().map(|r| r.unique_chains).sum();
+        let md: i32 = mock_rows.iter().map(|r| r.daily_sum).sum();
+        let mceil: i32 = mock_rows.iter().map(|r| r.ceiling).sum();
+        let mu: i32 = mock_rows.iter().map(|r| r.udons).sum();
+        let mpct = round2(
+            mock_rows.iter().map(|r| r.pct_ceiling).sum::<f64>() / (mock_rows.len() as f64),
+        );
+        let mr1 = mock_rows.iter().filter(|r| r.rank == 1).count();
+        let minv: i32 = mock_rows.iter().map(|r| r.invalid_days).sum();
+        sb_pairs.push(("mock_maps".to_string(), JsonVal::Num(mock_rows.len() as f64)));
+        sb_pairs.push(("mock_chains".to_string(), JsonVal::Num(mc as f64)));
+        sb_pairs.push(("mock_daily".to_string(), JsonVal::Num(md as f64)));
+        sb_pairs.push(("mock_ceiling".to_string(), JsonVal::Num(mceil as f64)));
+        sb_pairs.push(("mock_mean_pct".to_string(), JsonVal::Num(mpct)));
+        sb_pairs.push(("mock_udons".to_string(), JsonVal::Num(mu as f64)));
+        sb_pairs.push(("mock_rank1".to_string(), JsonVal::Num(mr1 as f64)));
+        sb_pairs.push(("mock_invalid_days".to_string(), JsonVal::Num(minv as f64)));
+    }
+    if !vn_rows.is_empty() {
+        let vc: i32 = vn_rows.iter().map(|r| r.unique_chains).sum();
+        let vd: i32 = vn_rows.iter().map(|r| r.daily_sum).sum();
+        let vceil: i32 = vn_rows.iter().map(|r| r.ceiling).sum();
+        let vu: i32 = vn_rows.iter().map(|r| r.udons).sum();
+        let vpct = round2(
+            vn_rows.iter().map(|r| r.pct_ceiling).sum::<f64>() / (vn_rows.len() as f64),
+        );
+        let vr1 = vn_rows.iter().filter(|r| r.rank == 1).count();
+        let vinv: i32 = vn_rows.iter().map(|r| r.invalid_days).sum();
+        sb_pairs.push(("vn_maps".to_string(), JsonVal::Num(vn_rows.len() as f64)));
+        sb_pairs.push(("vn_chains".to_string(), JsonVal::Num(vc as f64)));
+        sb_pairs.push(("vn_daily".to_string(), JsonVal::Num(vd as f64)));
+        sb_pairs.push(("vn_ceiling".to_string(), JsonVal::Num(vceil as f64)));
+        sb_pairs.push(("vn_mean_pct".to_string(), JsonVal::Num(vpct)));
+        sb_pairs.push(("vn_udons".to_string(), JsonVal::Num(vu as f64)));
+        sb_pairs.push(("vn_rank1".to_string(), JsonVal::Num(vr1 as f64)));
+        sb_pairs.push(("vn_invalid_days".to_string(), JsonVal::Num(vinv as f64)));
+    }
+    if !jp_rows.is_empty() {
+        let jc: i32 = jp_rows.iter().map(|r| r.unique_chains).sum();
+        let jd: i32 = jp_rows.iter().map(|r| r.daily_sum).sum();
+        let jceil: i32 = jp_rows.iter().map(|r| r.ceiling).sum();
+        let ju: i32 = jp_rows.iter().map(|r| r.udons).sum();
+        let jpct = round2(
+            jp_rows.iter().map(|r| r.pct_ceiling).sum::<f64>() / (jp_rows.len() as f64),
+        );
+        let jr1 = jp_rows.iter().filter(|r| r.rank == 1).count();
+        let jinv: i32 = jp_rows.iter().map(|r| r.invalid_days).sum();
+        sb_pairs.push(("jp_maps".to_string(), JsonVal::Num(jp_rows.len() as f64)));
+        sb_pairs.push(("jp_chains".to_string(), JsonVal::Num(jc as f64)));
+        sb_pairs.push(("jp_daily".to_string(), JsonVal::Num(jd as f64)));
+        sb_pairs.push(("jp_ceiling".to_string(), JsonVal::Num(jceil as f64)));
+        sb_pairs.push(("jp_mean_pct".to_string(), JsonVal::Num(jpct)));
+        sb_pairs.push(("jp_udons".to_string(), JsonVal::Num(ju as f64)));
+        sb_pairs.push(("jp_rank1".to_string(), JsonVal::Num(jr1 as f64)));
+        sb_pairs.push(("jp_invalid_days".to_string(), JsonVal::Num(jinv as f64)));
+    }
+
+    let per_map_pairs: Vec<(String, JsonVal)> = rows
+        .iter()
+        .map(|r| {
+            let mut key = String::new();
+            if rows.iter().any(|o| o.map_name == r.map_name && o.suite != r.suite) {
+                let _ = write!(key, "{}:{}", r.suite, r.map_name);
+            } else {
+                key.push_str(&r.map_name);
+            }
+            (
+                key,
+                JsonVal::Obj(vec![
+                    ("daily".to_string(), JsonVal::Num(r.daily_sum as f64)),
+                    ("udons".to_string(), JsonVal::Num(r.udons as f64)),
+                    ("rank".to_string(), JsonVal::Num(r.rank as f64)),
+                ]),
+            )
+        })
+        .collect();
+    sb_pairs.push(("per_map".to_string(), JsonVal::Obj(per_map_pairs)));
+
+    let mut line = to_json_string(&JsonVal::Obj(sb_pairs));
+    line.push('\n');
+    let mut fh = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&sb_path)
+        .map_err(|e| format!("failed to open {}: {}", sb_path.display(), e))?;
+    fh.write_all(line.as_bytes())
+        .map_err(|e| format!("failed to append {}: {}", sb_path.display(), e))?;
+
+    Ok(())
+}
+
+pub fn write_bench_results(
+    repo_root: &Path,
+    out_path: &Path,
+    rows: &[MapBenchRow],
+) -> Result<(), String> {
+    write_bench_results_with_budget(repo_root, out_path, rows, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_20_team_arena_shared_traffic_and_ranking() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let raw = std::fs::read_to_string(root.join(".bench/vn/mock_contest_maps.json"))
+            .expect("read mock_contest_maps.json");
+        let doc = parse_json(&raw).expect("parse mock_contest_maps.json");
+        let maps = doc.get("maps").and_then(|v| v.as_arr()).expect("maps array");
+        let q11_entry = maps
+            .iter()
+            .find(|m| m.get("name").and_then(|n| n.as_str()) == Some("Q11"))
+            .expect("Q11 present");
+
+        let mut cfg = parse_match_config(q11_entry.get("config").unwrap()).expect("Q11 config");
+        assert_eq!((cfg.width, cfg.height), (25, 25));
+        assert_eq!(cfg.players, 19);
+        assert_eq!(&cfg.day_steps[..2], &[126, 110]);
+        cfg.day_steps = vec![126, 110];
+
+        let row = run_multi_team_arena_map(
+            "mock",
+            "Q11_2d",
+            &cfg,
+            19,
+            0.12,
+            4,
+            None,
+            false,
+        );
+        assert_eq!(row.suite, "mock");
+        assert_eq!(row.map_name, "Q11_2d");
+        assert_eq!(row.teams, 19);
+        assert_eq!(row.invalid_days, 0);
+        assert_eq!(row.rank, 1);
+        assert!(row.daily_sum > 0, "expected daily_sum > 0, got {}", row.daily_sum);
+        assert_eq!(row.ceiling, (cfg.num_chains as i32) * 2);
+
+        // Verify 20-team shared TrafficTracker: with busy=1.0, jammed=2.0 (official JP/Q18 thresholds),
+        // a single team crossing a road (1..3 stays / 20 < 0.2) could never congest a road alone,
+        // whereas 20 teams traversing shared roads on Day 1 push flow >= 1.0 -> congested/jammed on Day 2.
+        let mut shared_cfg = cfg.clone();
+        shared_cfg.busy = 1.0;
+        shared_cfg.jammed = 2.0;
+        let (shared_row, detail) = run_multi_team_arena_with_detail(
+            "mock",
+            "Q11_20t_traffic",
+            &shared_cfg,
+            20,
+            0.0,
+            4,
+            None,
+            false,
+        );
+        assert_eq!(shared_row.invalid_days, 0);
+        assert_eq!(detail.day_road_states.len(), 2);
+        assert!(detail.day_road_states[0].iter().all(|&s| s == 0));
+        assert!(
+            detail.total_road_stays_per_day[0] >= 20,
+            "expected >= 20 shared road stays on Day 1 across 20 teams, got {}",
+            detail.total_road_stays_per_day[0]
+        );
+        let d2_congested_or_jammed = detail.day_road_states[1].iter().filter(|&&s| s >= 1).count();
+        assert!(
+            d2_congested_or_jammed > 0,
+            "expected >= 1 congested/jammed road cell on Day 2 from 20-team shared traffic"
+        );
+    }
+
+    #[test]
+    fn test_filter_and_write_bench_results_roundtrip() {
+        assert!(matches_map_filter("Q01", None));
+        assert!(matches_map_filter("Q01", Some("")));
+        assert!(matches_map_filter("Q01", Some("q01")));
+        assert!(matches_map_filter("semi_m2", Some("r1_m1, SEMI_M2")));
+        assert!(!matches_map_filter("Q01", Some("Q2")));
+
+        let tmp = std::env::temp_dir().join(format!(
+            "hexudon_arena_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let out_file = tmp.join(".bench/test_out.json");
+        let rows = vec![MapBenchRow {
+            suite: "vn".to_string(),
+            map_name: "Q2".to_string(),
+            teams: 1,
+            unique_chains: 32,
+            num_chains: 32,
+            daily_sum: 320,
+            ceiling: 320,
+            pct_ceiling: 100.0,
+            udons: 520,
+            rank: 1,
+            ref_top1_daily: Some(320),
+            ref_top1_udons: Some(509),
+            invalid_days: 0,
+            elapsed_sec: 1.25,
+            roles: vec![0, 0, 0, 0, 1],
+        }];
+
+        write_bench_results_with_budget(&tmp, &out_file, &rows, Some(0.25))
+            .expect("write_bench_results");
+        let parsed_out =
+            parse_json(&fs::read_to_string(&out_file).expect("read out_file")).expect("valid json");
+        assert_eq!(
+            parsed_out.get("solver").and_then(|v| v.as_str()),
+            Some("rust_v2_standalone")
+        );
+        assert_eq!(parsed_out.get("invalid_days").and_then(|v| v.as_i32()), Some(0));
+
+        let sb_raw =
+            fs::read_to_string(tmp.join(".collab/scoreboard.jsonl")).expect("read scoreboard");
+        let lines: Vec<&str> = sb_raw.lines().collect();
+        assert_eq!(lines.len(), 1);
+        let sb_json = parse_json(lines[0]).expect("valid jsonl line");
+        assert_eq!(
+            sb_json.get("solver").and_then(|v| v.as_str()),
+            Some("rust_v2_standalone")
+        );
+        assert_eq!(sb_json.get("vn_daily").and_then(|v| v.as_i32()), Some(320));
+        assert_eq!(sb_json.get("invalid_days").and_then(|v| v.as_i32()), Some(0));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

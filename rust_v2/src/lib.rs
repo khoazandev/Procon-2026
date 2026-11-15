@@ -1,5 +1,6 @@
 #![allow(non_snake_case, dead_code, clippy::too_many_arguments)]
 
+pub mod arena;
 pub mod beam;
 pub mod grid;
 pub mod http_client;
