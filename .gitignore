@@ -1,30 +1,20 @@
-__pycache__/
-*.py[cod]
-*$py.class
-.pytest_cache/
-.coverage
-htmlcov/
-.venv/
-venv/
-ENV/
 .idea/
 .vscode/
-
 .cache/
-
 .superpowers/
-
-.bench/
 scratch/
+
+# Offline benchmark outputs & local datasets (.bench/vn/mock_contest_maps.json is tracked)
+.bench/
+
+# Collaboration logs
 .collab/from_*.md
 .collab/scoreboard.jsonl
 
 # Official JP local server binary (re-download from procon.gr.jp, see official/README.md)
 official/jp/server/*.exe
 
-# Native C++/Rust build artifacts
-fast_core/bin/*.dll
-fast_core/rust/target/
+# Native Rust build artifacts
 rust_v2/bin/*.dll
 rust_v2/bin/*.exe
 rust_v2/target/

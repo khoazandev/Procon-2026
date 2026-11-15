@@ -371,7 +371,7 @@ BENCHMARK OPTIONS:
   hexudon bench-vn   [--budget 2.0] [--threads 0] [--maps <SUBSTR>] [--out .bench/vn_rust.json] [--verbose-days]
   hexudon bench-jp   [--budget 2.0] [--teams 10] [--threads 0] [--maps <SUBSTR>] [--out .bench/jp_rust.json] [--verbose-days]
   hexudon bench-all  [--budget 2.0] [--threads 0] [--out .bench/rust_full_results.json] [--verbose-days]",
-        hexudon_v2::hx_version()
+        hexudon_v2::ENGINE_VERSION
     );
 }
 
@@ -504,7 +504,7 @@ fn run_cli() -> Result<(), String> {
             Ok(())
         }
         CliCommand::Version => {
-            println!("hexudon 0.3.0 (native engine v{})", hexudon_v2::hx_version());
+            println!("hexudon 0.3.0 (native engine v{})", hexudon_v2::ENGINE_VERSION);
             Ok(())
         }
         CliCommand::Play(args) => run_play(args),

@@ -33,9 +33,9 @@ try {
 }
 
 $RelDir = Join-Path $RustRoot "target\x86_64-pc-windows-gnullvm\release"
-$DllOut = Join-Path $BinDir "hexudon_v2.dll"
+$OldDll = Join-Path $BinDir "hexudon_v2.dll"
+if (Test-Path $OldDll) { Remove-Item $OldDll -Force }
 $ExeOut = Join-Path $BinDir "hexudon.exe"
-Copy-Item (Join-Path $RelDir "hexudon_v2.dll") $DllOut -Force
 Copy-Item (Join-Path $RelDir "hexudon.exe") $ExeOut -Force
 $sw.Stop()
-Write-Host ("Built {0} ({1:N0} B) & {2} ({3:N0} B) in {4:N2}s" -f $DllOut, (Get-Item $DllOut).Length, $ExeOut, (Get-Item $ExeOut).Length, $sw.Elapsed.TotalSeconds)
+Write-Host ("Built {0} ({1:N0} B) in {2:N2}s" -f $ExeOut, (Get-Item $ExeOut).Length, $sw.Elapsed.TotalSeconds)

@@ -1,108 +1,88 @@
-# 🍜 HEXUDON — Procon 2026 Official Client & Solver
+# 🍜 HEXUDON — Procon 2026 Native Rust Engine & Client
 
-> **NAPROCK 18th International Programming Contest & Procon Việt Nam 2026 — Phần thi đối kháng "HEXUDON"**
+> **NAPROCK 18th International Programming Contest & Procon Việt Nam 2026 — Phần thi đối kháng "HEXUDON"**  
 > Tài liệu chính thức: `official/vn/2026_Procon_Problem_VI.pdf` · `official/jp/docs/` · `official/README.md`
 
 ---
 
 ## 1. Tổng quan & Luật chuẩn
 
-Hệ thống điều khiển đội xe **tuần tra** (`PATROL`, thu thập mì udon) và **tiếp nhiên liệu** (`REFUEL`, nạp xăng khi đứng chung ô) trên lưới lục giác **even-r** (hàng chẵn lệch phải, theo Q1 chính thức), tối ưu theo đúng thứ tự xếp hạng của đề thi:
+Hệ thống **100% Native Rust độc lập (`zero external crates`)** điều khiển đội xe **tuần tra** (`PATROL`, thu thập mì udon) và **tiếp nhiên liệu** (`REFUEL`, nạp đầy bình xăng khi đứng chung ô) trên lưới lục giác **even-r** (hàng chẵn lệch phải), tối ưu trực tiếp theo 4 tiêu chí xếp hạng chính thức:
 
-1. **Tiêu chí 1**: Tổng số thương hiệu (chuỗi) udon khác nhau thu thập được trong cả trận.
-2. **Tiêu chí 2**: Tổng lũy kế số chuỗi udon khác nhau thu thập được mỗi ngày.
-3. **Tiêu chí 3**: Tổng số phần udon thu thập được trong cả trận.
-4. **Tiêu chí 4**: Tổng thời gian phản hồi lũy kế thấp nhất cho phương án hợp lệ cuối cùng mỗi ngày.
+1. **Tiêu chí 1:** Tổng số thương hiệu (chuỗi) udon khác nhau thu thập được trong cả trận (`unique_chains`).
+2. **Tiêu chí 2:** Tổng lũy kế số chuỗi udon khác nhau thu thập được mỗi ngày (`daily_chains_sum`).
+3. **Tiêu chí 3:** Tổng số phần udon thu thập được trong cả trận (`total_udons`).
+4. **Tiêu chí 4:** Tổng thời gian phản hồi hợp lệ cuối cùng thấp nhất mỗi ngày.
 
-Các quy tắc cốt lõi được kiểm chứng khớp 100% từng bước với server chính thức Việt Nam & Nhật Bản:
-- **Chi phí theo ô xuất phát**: Đồng bằng `2 bước / 1 xăng`, Núi `3 bước / 2 xăng`, Đường `1 / 2 / 4 bước` (Thông thoáng / Đông / Tắc) và `2 xăng`, Ao không thể đi vào.
-- **Thứ tự xử lý mỗi bước** (Q6): Trừ xăng khi cập đích → Di chuyển → Nhận udon (ưu tiên ID xe nhỏ hơn) → Tiếp đầy bình xăng nếu có xe tiếp nhiên liệu chung ô → Cộng lượt lưu trú đường.
-- **Tồn kho & Nhiên liệu**: Tồn kho udon riêng biệt cho từng đội và nạp lại đầu ngày; xăng xe tuần tra giữ nguyên qua ngày mới; trạng thái kẹt đường tính chung trên toàn bộ các đội trong 2 ngày gần nhất.
-
----
-
-## 2. Kiến trúc luồng thi đấu
-
-```text
-http_client.py (run_match) + server_api.py (VNServer / JPServer / login_vn)
-  ├─ Chọn vai trò đội xe trước trận: solver/fleet_role_allocator.py (BFS 1-median / 2-median)
-  └─ client.py (ProconClient)
-       └─ solver/two_phase_orchestrator.py
-            ├─ Phase 1 (< 50 ms): apex_champion_solver → flying_rendezvous
-            │                     + dynamic_intercept_planner + cross_day_positioner
-            └─ Phase 2 (Anytime): anytime_local_search (Cheapest Insertion + Multi-Wave SA)
-                                  + dynamic_intercept_planner + cross_day_positioner
-                                  (chỉ gửi đè khi cải thiện thực sự thứ hạng ngày)
-```
+Quy tắc mô phỏng khớp tuyệt đối với server Việt Nam & Nhật Bản:
+- **Chi phí theo ô xuất phát:** Đồng bằng `2 bước / 1 xăng`, Núi `3 bước / 2 xăng`, Đường `1 / 2 / 4 bước` (Thông thoáng / Đông / Tắc) và `2 xăng`, Ao không thể đi vào.
+- **Thứ tự xử lý mỗi bước (`Q6`):** Kết thúc di chuyển & trừ xăng → Thu thập udon (ưu tiên `agent_id` nhỏ hơn) → Tiếp đầy bình xăng nếu có xe tiếp nhiên liệu chung ô → Cộng lượt lưu trú đường (`stays`).
+- **Liên ngày:** Kho udon nạp lại đầu mỗi ngày; xăng xe giữ nguyên qua ngày mới; trạng thái đường tính chung trên tất cả các đội trong cửa sổ trượt 2 ngày gần nhất.
 
 ---
 
-## 3. Cấu trúc mã nguồn
+## 2. Cấu trúc thư mục & Kiến trúc Rust (`rust_v2/`)
 
 ```text
 Procon-2026/
-├── core/                             # Mô hình luật chuẩn & giao thức wire
-│   ├── coordinates.py                # Tọa độ lục giác even-r, cube, hướng 0..5, khoảng cách
-│   ├── terrain.py                    # Địa hình & bảng chi phí theo ô xuất phát
-│   ├── map.py                        # GameMap, UdonSpot
-│   ├── agent.py                      # AgentState, AgentAction, AgentType
-│   ├── traffic.py                    # Tính trạng thái đường (SMOOTH / CONGESTED / JAM)
-│   ├── simulator.py                  # Bộ mô phỏng chuẩn duy nhất (simulate_day, SimulationEngine)
-│   ├── wire.py                       # Chuyển đổi JSON chính thức <-> mô hình nội bộ
-│   └── match_cache.py                # PreFlightValidator kiểm tra hợp lệ tuyệt đối trước khi gửi
-├── solver/                           # Bộ giải VRP đa xe kết hợp tiếp nhiên liệu
-│   ├── fleet_role_allocator.py       # Phân bổ PATROL / REFUEL trước trận (1-median / 2-median)
-│   ├── two_phase_orchestrator.py     # Điều phối 2 pha theo ngân sách thời gian & chốt an toàn
-│   ├── apex_champion_solver.py       # Bộ lập kế hoạch cơ sở (PLAN_ALPHA_BLITZ / PLAN_AUTO_ADAPTIVE)
-│   ├── flying_rendezvous.py          # Săn chuỗi đa điểm + hẹn gặp tiếp xăng lưu động
-│   ├── dynamic_intercept_planner.py  # Đón lõng quỹ đạo & nối chuyến tiếp xăng đa xe
-│   ├── cross_day_positioner.py       # Định vị liên ngày, ghép cặp nạp xăng cuối ngày & vét kho ngày cuối
-│   ├── anytime_local_search.py       # Tối ưu VRP / Simulated Annealing đa đợt theo deadline
-│   ├── pathfinding.py                # A* lục giác có ràng buộc bước đi & nhiên liệu
-│   └── baseline_solver.py            # Đối thủ cơ sở dùng trong giả lập
-├── tools/                            # Công cụ benchmark & kiểm chứng E2E
-│   ├── bench_official.py             # Benchmark trên 18 bản đồ chính thức (so với điểm đội vô địch)
-│   ├── jp_e2e.py                     # Chạy trận E2E trực tiếp với binary server Nhật Bản
-│   └── verify_replay.py              # Đối chiếu replay server Việt Nam từng bước với simulate_day
-├── official/                         # Đề thi, Q&A Q1–Q62, OpenAPI VN, 18 bản đồ & server Nhật
-├── mock_server/                      # Giả lập đấu trường nhiều đội & xuất/nạp replay
-├── visualizer/                       # Giao diện Web Arena trực quan hóa trận đấu (FastAPI + Canvas)
-├── tests/                            # Bộ kiểm thử đơn vị, tích hợp & E2E
-├── server_api.py                     # Adapter HTTP chuẩn cho VNServer, JPServer và đăng nhập JWT
-├── client.py                         # Cầu nối trạng thái trận đấu & tiền kiểm phương án
-├── http_client.py                    # Trình chạy trận đấu chính thức (CLI)
-└── run_arena.py                      # Đấu trường giả lập CLI (8team / 2map / 1000)
+├── rust_v2/
+│   ├── Cargo.toml            # Thuần std (0 crate ngoài), fat LTO, target-cpu=native
+│   ├── build.ps1             # Script build static binary & chạy toàn bộ unit/integration tests
+│   ├── bin/hexudon.exe       # Binary CLI độc lập duy nhất (~1.3 MB)
+│   └── src/
+│       ├── main.rs           # CLI: play (VN/JP), worker (2-PC), bench-mock/vn/jp/all
+│       ├── lib.rs            # Khai báo 15 module nội bộ
+│       ├── grid.rs           # Lưới even-r, chi phí địa hình, Dijkstra APSP 3 chế độ
+│       ├── sim.rs            # SimulationEngine, BitMask256, TrafficTracker, PreFlightValidator
+│       ├── json.rs           # Bộ phân tích & tuần tự hóa JSON zero-dep
+│       ├── wire.rs           # Giao thức JSON chính thức VN/JP <-> mô hình nội bộ
+│       ├── repr.rs           # Biểu diễn 3-tensor: MacroParetoGraph, CrowdFlow, IslandBridge
+│       ├── roles.rs          # Phân bổ vai trò PATROL/REFUEL trước trận (multi-day rollout)
+│       ├── seeder.rs         # Phase 1 Safety Lock (< 2 ms: Blitz / Balanced / Eco)
+│       ├── pool.rs           # RoutePool & ExactSetPackingStitcher (AVX2)
+│       ├── beam.rs           # ChokudaiBeamEngine tìm kiếm lộ trình đa xe
+│       ├── solver.rs         # Phase 2 Multi-Island ALNS/SA, GTSP Op 9 & 4-Stage Space-Time Decoder
+│       ├── polish.rs         # Hậu xử lý: ghép nạp xăng EOD, Stage 2 Free-Fuel Boost, tránh kẹt đường
+│       ├── gpu_mc.rs         # OpenCL động (RTX 4060 2048 kịch bản Crowd MC) + AVX2 fallback
+│       ├── cluster.rs        # Giao thức TCP nhị phân HXCL 2 máy (Commander + Worker)
+│       ├── http_client.rs    # HTTP/HTTPS runner 2 pha cho JP (Procon-Token) & VN (Bearer JWT)
+│       └── arena.rs          # Đấu trường giả lập 20 đội dùng chung lưu lượng đường
+├── official/                 # Đề thi, Q&A Q1–Q62, OpenAPI VN, 18 bản đồ & server Nhật
+├── .bench/vn/                # Dữ liệu bản đồ offline VN Mock Contest (8 map) & Practice (5 map)
+└── docs/superpowers/         # Tài liệu thiết kế kiến trúc Rust & Cluster 2-PC
 ```
 
 ---
 
-## 4. Hướng dẫn sử dụng
+## 3. Hiệu năng kiểm chứng (`31/31` hạng `#1`, `0` ngày lỗi)
+
+| Bộ bản đồ | Số map | Hạng | Unique Chains | Daily Chains / Trần | Tổng Udon | Ngày lỗi |
+|---|---:|---:|---:|---:|---:|---:|
+| **VN Mock Contest** (`Q01..Q06, Q11, Q18`) | 8 | **8/8 `#1`** | `142 / 142` | **`1324 / 1324` (`100.00%`)** | `5,279` | `0` |
+| **VN Practice** (`Q1..Q5`) | 5 | **5/5 `#1`** | `160 / 160` | **`1594 / 1600` (`99.63%`)** | `2,270` | `0` |
+| **JP Official** (18 map giải Nhật) | 18 | **18/18 `#1`** | `257 / 257` | **`1214 / 1407` (`85.85%`)** | `1,521` | `0` |
+
+---
+
+## 4. Hướng dẫn Build & Sử dụng (`hexudon.exe`)
 
 ```powershell
-# 1. Thi đấu trên Server Việt Nam (đăng nhập bằng tài khoản đội hoặc truyền --token <JWT>)
-# Chế độ luyện tập tự chơi (--practice):
-python http_client.py --server vn --url https://hexudon.hairbui76.id.vn --username <TK> --password <MK> --game-id <GAME_ID> --practice --practice-budget 2.0
+# 1. Build binary độc lập + chạy toàn bộ bộ kiểm thử Rust
+powershell -ExecutionPolicy Bypass -File rust_v2\build.ps1 -Test
 
-# Chế độ luyện tập đối kháng chung (--competitive):
-python http_client.py --server vn --url https://hexudon.hairbui76.id.vn --username <TK> --password <MK> --game-id <GAME_ID> --competitive
+# 2. Thi đấu trực tiếp trên Server Việt Nam (live / practice / competitive)
+.\rust_v2\bin\hexudon.exe play --server vn --url https://hexudon.hairbui76.id.vn --username <TK> --password <MK> --game-id <GAME_ID> --mode competitive --margin 3.0 --verbose
 
-# Chế độ thi đấu chính thức (live):
-python http_client.py --server vn --url https://hexudon.hairbui76.id.vn --token <JWT> --game-id <GAME_ID>
+# 3. Thi đấu với Server chính thức Nhật Bản chạy local
+.\rust_v2\bin\hexudon.exe play --server jp --url http://127.0.0.1:3000 --token <PROCON_TOKEN> --verbose
 
-# 2. Thi đấu với Server chính thức Nhật Bản chạy local
-python http_client.py --server jp --url http://127.0.0.1:8080 --token <PROCON_TOKEN>
+# 4. Chế độ Cụm 2 Máy (Commander mở cổng --cluster-bind, máy phụ chạy worker)
+.\rust_v2\bin\hexudon.exe play --server vn --url https://hexudon.hairbui76.id.vn --token <JWT> --game-id <GAME_ID> --cluster-bind 0.0.0.0:9737 --verbose
+.\rust_v2\bin\hexudon.exe worker --connect <COMMANDER_IP>:9737
 
-# 3. Kiểm chứng độ khớp 100% từng bước giữa Replay Server VN và simulate_day
-python tools/verify_replay.py --url https://hexudon.hairbui76.id.vn --username <TK> --password <MK> --game-id <GAME_ID>
-
-# 4. Benchmark trên toàn bộ 18 bản đồ chính thức & E2E Server Nhật
-python tools/bench_official.py --budget 2.0
-python tools/jp_e2e.py
-
-# 5. Đấu trường giả lập & Giao diện trực quan Web Arena
-python run_arena.py --mode 8team
-python -m uvicorn visualizer.app:app --reload --port 8000
-
-# 6. Chạy toàn bộ bộ kiểm thử (bao gồm E2E với binary server Nhật)
-$env:HEXUDON_E2E="1"; python -m pytest -q
+# 5. Chạy Benchmark Offline (VN Mock 8 map / VN Practice 5 map / JP Official 18 map / Toàn bộ 31 map)
+.\rust_v2\bin\hexudon.exe bench-mock --budget 2.0
+.\rust_v2\bin\hexudon.exe bench-vn   --budget 2.0
+.\rust_v2\bin\hexudon.exe bench-jp   --budget 2.0 --teams 10
+.\rust_v2\bin\hexudon.exe bench-all  --budget 2.0
 ```

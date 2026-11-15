@@ -5,7 +5,7 @@ edition = "2021"
 
 [lib]
 name = "hexudon_v2"
-crate-type = ["cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [[bin]]
 name = "hexudon"
