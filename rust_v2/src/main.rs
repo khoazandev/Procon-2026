@@ -24,7 +24,14 @@ pub struct PlayArgs {
     pub margin_sec: f64,
     pub budget_sec: f64,
     pub threads: usize,
+    pub cluster_bind: Option<String>,
     pub verbose: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkerArgs {
+    pub connect: String,
+    pub threads: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,6 +49,7 @@ pub enum CliCommand {
     Help,
     Version,
     Play(PlayArgs),
+    Worker(WorkerArgs),
     BenchMock(BenchSuiteArgs),
     BenchVn(BenchSuiteArgs),
     BenchJp(BenchSuiteArgs),
@@ -154,6 +162,36 @@ fn parse_bench_args(
     }))
 }
 
+fn parse_worker_args(tokens: &[String]) -> Result<CliCommand, String> {
+    let mut connect: Option<String> = None;
+    let mut threads = 0usize;
+
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match tokens[i].as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--connect" => {
+                let c = next_val(tokens, &mut i, "--connect")?;
+                if c.trim().is_empty() {
+                    return Err("flag '--connect' must not be empty".to_string());
+                }
+                connect = Some(c.to_string());
+            }
+            "--threads" => {
+                threads = parse_usize_flag(next_val(tokens, &mut i, "--threads")?, "--threads")?;
+            }
+            other => return Err(format!("unknown option '{}' for 'worker'", other)),
+        }
+        i += 1;
+    }
+
+    let conn = connect.ok_or_else(|| "missing required flag '--connect <IP:PORT>'".to_string())?;
+    Ok(CliCommand::Worker(WorkerArgs {
+        connect: conn,
+        threads,
+    }))
+}
+
 fn parse_play_args(tokens: &[String]) -> Result<CliCommand, String> {
     let mut server: Option<ServerKind> = None;
     let mut url: Option<String> = None;
@@ -165,6 +203,7 @@ fn parse_play_args(tokens: &[String]) -> Result<CliCommand, String> {
     let mut margin_sec = 3.0f64;
     let mut budget_sec = 2.0f64;
     let mut threads = 0usize;
+    let mut cluster_bind: Option<String> = None;
     let mut verbose = false;
 
     let mut i = 0usize;
@@ -223,6 +262,13 @@ fn parse_play_args(tokens: &[String]) -> Result<CliCommand, String> {
             "--threads" => {
                 threads = parse_usize_flag(next_val(tokens, &mut i, "--threads")?, "--threads")?;
             }
+            "--cluster-bind" => {
+                let b = next_val(tokens, &mut i, "--cluster-bind")?;
+                if b.trim().is_empty() {
+                    return Err("flag '--cluster-bind' must not be empty".to_string());
+                }
+                cluster_bind = Some(b.to_string());
+            }
             "--verbose" => {
                 verbose = true;
             }
@@ -248,6 +294,7 @@ fn parse_play_args(tokens: &[String]) -> Result<CliCommand, String> {
         margin_sec,
         budget_sec,
         threads,
+        cluster_bind,
         verbose,
     }))
 }
@@ -269,6 +316,7 @@ where
         "-h" | "--help" | "help" => Ok(CliCommand::Help),
         "-V" | "--version" | "version" => Ok(CliCommand::Version),
         "play" => parse_play_args(rest),
+        "worker" => parse_worker_args(rest),
         "bench-mock" => match parse_bench_args(rest, ".bench/mock_contest.json", None, false)? {
             Some(b) => Ok(CliCommand::BenchMock(b)),
             None => Ok(CliCommand::Help),
@@ -302,6 +350,7 @@ USAGE:
 
 SUBCOMMANDS:
   play         Connect to a live JP or VN HEXUDON match server (Two-Phase Blitz + Island ALNS/SA)
+  worker       Run PC 2 Core i5 LAN Cluster Worker & Day d+1 Oracle (zero HTTP calls)
   bench-mock   Run 20-team parallel shared-traffic arena on VN Mock Contest maps (8 maps)
   bench-vn     Run solo VN Practice benchmark against captured VN leaderboard (5 maps: Q1..Q5)
   bench-jp     Run multi-team arena on Official JP Tournament maps (18 maps)
@@ -310,7 +359,10 @@ SUBCOMMANDS:
 PLAY OPTIONS:
   hexudon play --server jp|vn --url <URL> [--token <TOK>] [--username <U> --password <P>]
                [--game-id <ID>] [--mode live|practice|competitive] [--margin 3.0]
-               [--budget 2.0] [--threads 0] [--verbose]
+               [--budget 2.0] [--threads 0] [--cluster-bind <IP:PORT>] [--verbose]
+
+WORKER OPTIONS:
+  hexudon worker --connect <IP:PORT> [--threads 0]
 
 BENCHMARK OPTIONS:
   hexudon bench-mock [--budget 2.0] [--threads 0] [--maps <SUBSTR>] [--out .bench/mock_contest.json] [--verbose-days]
@@ -356,6 +408,11 @@ fn resolve_out_path(repo_root: &Path, out: &Path) -> PathBuf {
 
 fn run_play(args: PlayArgs) -> Result<(), String> {
     let threads = resolve_threads(args.threads);
+    let _commander = if let Some(ref bind_addr) = args.cluster_bind {
+        Some(hexudon_v2::cluster::ClusterCommander::bind(bind_addr)?)
+    } else {
+        None
+    };
     match args.server {
         ServerKind::Jp => {
             let token = args
@@ -447,6 +504,9 @@ fn run_cli() -> Result<(), String> {
             Ok(())
         }
         CliCommand::Play(args) => run_play(args),
+        CliCommand::Worker(w) => {
+            hexudon_v2::cluster::run_worker_blocking(&w.connect, resolve_threads(w.threads))
+        }
         CliCommand::BenchMock(b) => {
             let root = detect_repo_root();
             let out_path = resolve_out_path(&root, &b.out);
@@ -590,6 +650,7 @@ mod tests {
                 margin_sec: 3.0,
                 budget_sec: 2.0,
                 threads: 0,
+                cluster_bind: None,
                 verbose: false,
             })
         );
@@ -603,6 +664,7 @@ mod tests {
             "--margin=2.5",
             "--budget=1.2",
             "--threads=4",
+            "--cluster-bind=0.0.0.0:9737",
             "--verbose",
         ])
         .expect("parse play jp");
@@ -619,9 +681,41 @@ mod tests {
                 margin_sec: 2.5,
                 budget_sec: 1.2,
                 threads: 4,
+                cluster_bind: Some("0.0.0.0:9737".to_string()),
                 verbose: true,
             })
         );
+
+        let cmd_worker_default = parse_cli_args([
+            "hexudon",
+            "worker",
+            "--connect",
+            "192.168.137.1:9737",
+        ])
+        .expect("parse worker default");
+        assert_eq!(
+            cmd_worker_default,
+            CliCommand::Worker(WorkerArgs {
+                connect: "192.168.137.1:9737".to_string(),
+                threads: 0,
+            })
+        );
+
+        let cmd_worker_threads = parse_cli_args([
+            "hexudon",
+            "worker",
+            "--connect=127.0.0.1:9737",
+            "--threads=8",
+        ])
+        .expect("parse worker threads");
+        assert_eq!(
+            cmd_worker_threads,
+            CliCommand::Worker(WorkerArgs {
+                connect: "127.0.0.1:9737".to_string(),
+                threads: 8,
+            })
+        );
+        assert!(parse_cli_args(["hexudon", "worker"]).is_err());
 
         let cmd_mock = parse_cli_args([
             "hexudon",
