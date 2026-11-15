@@ -116,8 +116,13 @@ impl SolverProblem {
         let fragile_roads = !is_last
             && (eff_busy * (eff_players as f64) <= 2.5)
             && (eff_jam * (eff_players as f64) > 2.5);
+        let eve_cap = if eff_jam * (eff_players as f64) <= 2.5 {
+            82
+        } else {
+            75
+        };
         let eve_bottleneck =
-            !is_last && (eff_busy * (eff_players as f64) <= 6.5) && (next_ds <= 75);
+            !is_last && (eff_busy * (eff_players as f64) <= 6.5) && (next_ds <= eve_cap);
 
         let mut prob = Box::new(Self {
             grid: GridInfo::new(width, height, terrain, road_state),
@@ -302,13 +307,14 @@ impl SolverProblem {
                 0.90
             };
             let eff_players = (self.players.max(1)) as f64;
+            let high_jam_sens = self.fragile_roads || (self.jam_th * eff_players <= 2.5);
             for c in 0..n {
                 if self.grid.is_road[c] != 0 {
                     let sc_c = self.grid.step_cost[c] as i32;
                     let prev_c = if self.current_day >= 2 { self.prev_road_stays[c] } else { 0 };
                     let proj_flow = (prev_c + sc_c) as f64 / eff_players;
                     if proj_flow >= self.jam_th {
-                        let base_pen = if self.fragile_roads {
+                        let base_pen = if high_jam_sens {
                             if sc_c >= 2 { 10_500.0 } else { 7_200.0 }
                         } else if sc_c >= 2 {
                             7_500.0
@@ -317,7 +323,7 @@ impl SolverProblem {
                         };
                         self.road_pen[c] = (base_pen * urgency).round() as u64;
                     } else if proj_flow >= self.busy_th {
-                        let base_busy = if self.fragile_roads { 2_800.0 } else { 1_400.0 };
+                        let base_busy = if high_jam_sens { 2_800.0 } else { 1_400.0 };
                         self.road_pen[c] = (base_busy * urgency).round() as u64;
                     }
                 }
@@ -2180,14 +2186,28 @@ pub fn decode_and_score(
     let extra_same_chain = (park_spots_cnt - park_c).max(0);
 
     let tight_horizon = prob.fuel_limit < 85;
+    let eff_players = (prob.players.max(1)) as f64;
+    let hyper_jam_eve = prob.eve_of_bottleneck && (prob.jam_th * eff_players <= 2.5);
     let udon_w = if tight_horizon {
         22_000i64
+    } else if hyper_jam_eve {
+        34_000i64
     } else if prob.fragile_roads {
-        if prob.next_day_steps <= 75 { 38_000i64 } else { 62_000i64 }
+        if prob.next_day_steps <= 75 {
+            30_000i64
+        } else {
+            82_000i64
+        }
     } else {
         85_000i64
     };
-    let mid_f_w = if tight_horizon { 4_200i64 } else { 1_800i64 };
+    let mid_f_w = if tight_horizon {
+        4_200i64
+    } else if (hyper_jam_eve || prob.fragile_roads) && prob.next_day_steps <= 75 {
+        3_800i64
+    } else {
+        1_800i64
+    };
 
     let stl = prob.starve_fuel_line as i64;
     let dl = prob.danger_fuel_line as i64;
@@ -2206,7 +2226,6 @@ pub fn decode_and_score(
         }
     }
 
-    let eff_players = (prob.players.max(1)) as f64;
     let mut newly_jammed = 0i64;
     let mut newly_busy = 0i64;
     for i in 0..ws.touched_road_cnt {
@@ -2224,10 +2243,14 @@ pub fn decode_and_score(
         }
     }
 
-    let (jam_unit, busy_unit, road_stay_unit) = if prob.fragile_roads && prob.next_day_steps <= 75 {
-        (62_000i64, 16_500i64, 360i64)
+    let (jam_unit, busy_unit, road_stay_unit) = if hyper_jam_eve {
+        (68_000i64, 16_500i64, 380i64)
+    } else if prob.fragile_roads && prob.next_day_steps <= 75 {
+        (78_000i64, 18_000i64, 380i64)
     } else if prob.fragile_roads {
-        (68_000i64, 9_500i64, 240i64)
+        (44_000i64, 2_200i64, 100i64)
+    } else if prob.eve_of_bottleneck && prob.jam_th * eff_players >= 6.5 {
+        (36_000i64, 2_200i64, 100i64)
     } else if prob.eve_of_bottleneck {
         (36_000i64, 7_500i64, 220i64)
     } else if prob.next_day_steps < 80 {
@@ -2298,6 +2321,7 @@ fn init_regret2_candidate(
     with_refuels: bool,
     rmode: usize,
     pack_extra_udons: bool,
+    balance_makespan: bool,
     st: &mut CandidateState,
 ) {
     let mut rem_stock = [0i32; MAX_SPOTS];
@@ -2391,8 +2415,13 @@ fn init_regret2_candidate(
                         {
                             continue;
                         }
-                        if ds < best_p_d {
-                            best_p_d = ds;
+                        let slot_metric = if balance_makespan {
+                            ds * 2 + est_t[aid]
+                        } else {
+                            ds
+                        };
+                        if slot_metric < best_p_d {
+                            best_p_d = slot_metric;
                             best_p_slot = Some((s, pos, ds, df));
                         }
                     }
@@ -2438,6 +2467,49 @@ fn init_regret2_candidate(
                 est_t[aid] = (est_t[aid] + 6).min(prob.day_steps);
             } else {
                 est_f[aid] -= df.max(0);
+            }
+            if balance_makespan && st.len[aid] >= 3 && ref_used[aid] == 0 {
+                let rlen = st.len[aid] as usize;
+                let eval_rt = |rt: &[i16]| -> (i32, i32) {
+                    let mut ts = 0i32;
+                    let mut tf = 0i32;
+                    let mut cur = prob.agent_cell[aid];
+                    for &sp_i in rt {
+                        let dst = prob.spot_cell[sp_i as usize];
+                        let um = if prob.p_steps(rmode, cur, dst) < INF_DIST {
+                            rmode
+                        } else {
+                            0
+                        };
+                        let ls = prob.p_steps(um, cur, dst);
+                        let lf = prob.p_fuel(um, cur, dst);
+                        if ls >= INF_DIST {
+                            return (INF_DIST, INF_DIST);
+                        }
+                        ts += ls;
+                        tf += lf;
+                        cur = dst;
+                    }
+                    (ts, tf)
+                };
+                let (mut cur_ts, mut cur_tf) = eval_rt(&st.route[aid][..rlen]);
+                if cur_ts < INF_DIST {
+                    for i in 0..rlen - 1 {
+                        for j in i + 1..rlen {
+                            let mut cand_rt = [0i16; MAX_SPOTS];
+                            cand_rt[..rlen].copy_from_slice(&st.route[aid][..rlen]);
+                            cand_rt[i..=j].reverse();
+                            let (nts, ntf) = eval_rt(&cand_rt[..rlen]);
+                            if nts < cur_ts && ntf <= prob.agent_fuel[aid] {
+                                st.route[aid][..rlen].copy_from_slice(&cand_rt[..rlen]);
+                                cur_ts = nts;
+                                cur_tf = ntf;
+                            }
+                        }
+                    }
+                    est_t[aid] = cur_ts;
+                    est_f[aid] = (prob.agent_fuel[aid] - cur_tf).max(0);
+                }
             }
         } else {
             break;
@@ -2529,18 +2601,29 @@ fn init_island_candidate(
             return;
         }
     }
+    let pack_u = (!prob.fragile_roads || prob.next_day_steps > 78)
+        && prob.day_steps >= 70
+        && prob.fuel_limit >= 85;
     if tid == 2 {
         if let (Some(wo), Some(ws)) = (warm2_offsets, warm2_spots) {
             apply_warm_seed(prob, wo, ws, false, st);
         } else {
-            let pack_u = !prob.fragile_roads && prob.day_steps >= 70 && prob.fuel_limit >= 85;
-            init_regret2_candidate(prob, false, 0, pack_u, st);
+            init_regret2_candidate(prob, false, 0, pack_u, false, st);
         }
         return;
     }
     if tid == 3 {
-        let rmode = if prob.fragile_roads { 3 } else { 0 };
-        init_regret2_candidate(prob, true, rmode, false, st);
+        let rmode = if prob.fragile_roads && prob.next_day_steps <= 75 { 3 } else { 0 };
+        init_regret2_candidate(prob, true, rmode, false, false, st);
+        return;
+    }
+    if tid == 4 {
+        init_regret2_candidate(prob, false, 0, pack_u, false, st);
+        return;
+    }
+    if tid == 5 {
+        let rmode = if prob.fragile_roads && prob.next_day_steps <= 75 { 3 } else { 0 };
+        init_regret2_candidate(prob, true, rmode, false, true, st);
         return;
     }
 
@@ -3527,6 +3610,24 @@ pub fn mutate_candidate(
     true
 }
 
+pub(crate) fn pack_state_tours(
+    num_agents: usize,
+    st: &CandidateState,
+) -> ([i32; MAX_AGENTS + 1], Vec<i32>) {
+    let na = num_agents.min(MAX_AGENTS);
+    let mut offs = [0i32; MAX_AGENTS + 1];
+    let mut flat = Vec::new();
+    for a in 0..na {
+        offs[a] = flat.len() as i32;
+        let len = st.len[a] as usize;
+        for i in 0..len {
+            flat.push(st.route[a][i] as i32);
+        }
+    }
+    offs[na] = flat.len() as i32;
+    (offs, flat)
+}
+
 pub(crate) fn solve_day_core(
     prob: &SolverProblem,
     warm1: Option<(&[i32], &[i32])>,
@@ -3535,9 +3636,23 @@ pub(crate) fn solve_day_core(
     seed: u64,
     threads: usize,
 ) -> (FlatPlan, DecodedMetrics, CandidateState, u64) {
+    solve_day_core_with_init(prob, warm1, warm2, None, 1.0, rem_ms, seed, threads)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_day_core_with_init(
+    prob: &SolverProblem,
+    warm1: Option<(&[i32], &[i32])>,
+    warm2: Option<(&[i32], &[i32])>,
+    init_state: Option<&CandidateState>,
+    temp_scale: f64,
+    rem_ms: f64,
+    seed: u64,
+    threads: usize,
+) -> (FlatPlan, DecodedMetrics, CandidateState, u64) {
     let t_core = Instant::now();
     let eff_ms = rem_ms.max(1.0);
-    let deadline = t_core + Duration::from_micros((eff_ms * 930.0) as u64);
+    let deadline = t_core + Duration::from_micros((eff_ms * 965.0) as u64);
 
     struct SharedBest {
         plan: FlatPlan,
@@ -3566,6 +3681,18 @@ pub(crate) fn solve_day_core(
             sb.metrics = tmp_m;
             sb.state = empty_st;
         }
+        if let Some(st0) = init_state {
+            let mut init_p = FlatPlan::default();
+            let mut init_m = DecodedMetrics::default();
+            decode_and_score(prob, st0, &mut ws, &mut init_p, &mut init_m);
+            if init_m.valid && init_m.objective > global_best_obj.load(AtomicOrd::Relaxed) {
+                global_best_obj.store(init_m.objective, AtomicOrd::Relaxed);
+                let mut sb = shared_best.lock().unwrap();
+                sb.plan = init_p;
+                sb.metrics = init_m;
+                sb.state = st0.clone();
+            }
+        }
     }
 
     let warm1_off_opt = warm1.map(|(o, _)| o);
@@ -3584,16 +3711,35 @@ pub(crate) fn solve_day_core(
                     SplitMix64::new(seed ^ ((tid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
                 let mut ws = Box::new(DecodeWorkspace::new());
                 let mut cur_st = Box::new(CandidateState::default());
-                init_island_candidate(
-                    prob_ref,
-                    tid,
-                    warm1_off_opt,
-                    warm1_spots_opt,
-                    warm2_off_opt,
-                    warm2_spots_opt,
-                    &mut rng,
-                    &mut cur_st,
-                );
+                if let Some(st0) = init_state {
+                    if temp_scale <= 0.20
+                        || (tid >= 6 && (tid % 4 == 0 || (temp_scale < 0.8 && tid % 2 == 0)))
+                    {
+                        *cur_st = st0.clone();
+                    } else {
+                        init_island_candidate(
+                            prob_ref,
+                            tid,
+                            warm1_off_opt,
+                            warm1_spots_opt,
+                            warm2_off_opt,
+                            warm2_spots_opt,
+                            &mut rng,
+                            &mut cur_st,
+                        );
+                    }
+                } else {
+                    init_island_candidate(
+                        prob_ref,
+                        tid,
+                        warm1_off_opt,
+                        warm1_spots_opt,
+                        warm2_off_opt,
+                        warm2_spots_opt,
+                        &mut rng,
+                        &mut cur_st,
+                    );
+                }
 
                 let mut cur_plan = Box::new(FlatPlan::default());
                 let mut cand_plan = Box::new(FlatPlan::default());
@@ -3614,13 +3760,14 @@ pub(crate) fn solve_day_core(
                     }
                 }
 
-                let t_start_temp = match tid % 4 {
+                let base_temp = match tid % 4 {
                     0 => 4_500_000.0,
                     1 => 600_000.0,
                     2 => 160_000.0,
                     _ => 35_000.0,
                 };
                 let t_end_temp = 600.0f64;
+                let t_start_temp = (base_temp * temp_scale).max(t_end_temp * 2.0);
                 let mut weights = [
                     2.4,
                     1.0,
@@ -4167,14 +4314,18 @@ pub fn solve_day_full(
         apsp_threads,
     );
 
-    let post_reserve_ms = (time_budget_ms * 0.08).clamp(8.0, 35.0);
+    let post_reserve_ms = (time_budget_ms * 0.045).clamp(10.0, 55.0);
     let elapsed_pre = t_start.elapsed().as_secs_f64() * 1000.0;
     let rem_pre_polish = (time_budget_ms - post_reserve_ms - elapsed_pre).max(2.0);
-    let w1_frac = if prob.day_steps <= 75 { 0.74 } else { 0.80 };
+    let need_deep_rescue = prob.day_steps <= 75
+        && (prob.players > 1
+            || prob.fuel_limit < 90
+            || (prob.jam_th * (prob.players.max(1) as f64)) <= 4.5);
+    let w1_frac = if need_deep_rescue { 0.74 } else { 0.90 };
     let w1_ms = (rem_pre_polish * w1_frac).max(2.0);
 
     // 3. Primary Wave 1 Island ALNS/SA
-    let (w1_plan, w1_metrics, _w1_st, mut total_iters) = solve_day_core(
+    let (w1_plan, w1_metrics, w1_st, mut total_iters) = solve_day_core(
         &prob,
         Some((&warm1.0, &warm1.1)),
         Some((&warm2.0, &warm2.1)),
@@ -4183,14 +4334,15 @@ pub fn solve_day_full(
         threads,
     );
 
-    let mut raw_plans: Vec<FlatPlan> = Vec::with_capacity(6);
+    let mut raw_plans: Vec<FlatPlan> = Vec::with_capacity(8);
     raw_plans.push(seed_blitz.plan);
     raw_plans.push(seed_bal.plan);
     if w1_metrics.valid {
         raw_plans.push(w1_plan.clone());
     }
 
-    // 4. Conditional Wave 2 Chain Rescue (reusing prob APSP -> 0ms extra Dijkstra!)
+    // 4. Wave 2: Chain Rescue (when below ceiling) OR Exploitation Refinement (when at ceiling)
+    // Reuses precomputed prob APSP -> 0ms extra Dijkstra!
     let mut active_chain_mask = BitMask256::default();
     for s in 0..prob.num_spots {
         if prob.spot_stock[s] > 0 {
@@ -4201,8 +4353,8 @@ pub fn solve_day_full(
     let rem_before_post =
         (time_budget_ms - post_reserve_ms) - t_start.elapsed().as_secs_f64() * 1000.0;
 
-    if w1_metrics.daily_chains < active_chain_ceiling && rem_before_post >= 45.0 {
-        let mut uncov_priority_mask = *match_collected_chains;
+    if w1_metrics.daily_chains < active_chain_ceiling && rem_before_post >= 35.0 {
+        let mut rescue_mask = *match_collected_chains;
         if w1_metrics.valid {
             let tr_w1 = crate::sim::simulate_day_trace(
                 &prob.grid,
@@ -4220,29 +4372,69 @@ pub fn solve_day_full(
                 &w1_plan,
                 false,
             );
-            uncov_priority_mask.bitor_assign(&tr_w1.daily_chain_mask);
+            // Any chain missed by Wave 1 today OR never visited in the match stays 0 in rescue_mask
+            // so seed_day_fast assigns it top unseen-chain priority (+40,000) even on Day 2+!
+            rescue_mask = tr_w1.daily_chain_mask;
+            for k in 0..4 {
+                rescue_mask.w[k] &= match_collected_chains.w[k];
+            }
         }
         let seed_eco = crate::seeder::seed_day_fast(
             cfg,
             road_state,
             spot_stocks,
-            &uncov_priority_mask,
+            &rescue_mask,
             agent_types,
             agent_cells,
             agent_fuels,
             current_day_1idx,
             crate::seeder::TacticalStyle::Eco,
         );
+        let seed_blitz_r = crate::seeder::seed_day_fast(
+            cfg,
+            road_state,
+            spot_stocks,
+            &rescue_mask,
+            agent_types,
+            agent_cells,
+            agent_fuels,
+            current_day_1idx,
+            crate::seeder::TacticalStyle::Blitz,
+        );
         let warm_eco = pack_warm_tours(cfg.num_agents, &seed_eco.spot_tours);
+        let warm_blitz_r = pack_warm_tours(cfg.num_agents, &seed_blitz_r.spot_tours);
         raw_plans.push(seed_eco.plan);
+        raw_plans.push(seed_blitz_r.plan);
 
         let w2_ms = ((time_budget_ms - post_reserve_ms) - t_start.elapsed().as_secs_f64() * 1000.0)
             .max(5.0);
         if w2_ms >= 10.0 {
-            let (w2_plan, w2_metrics, _w2_st, w2_iters) = solve_day_core(
+            let (w2_plan, w2_metrics, _w2_st, w2_iters) = solve_day_core_with_init(
                 &prob,
                 Some((&warm_eco.0, &warm_eco.1)),
+                Some((&warm_blitz_r.0, &warm_blitz_r.1)),
+                None,
+                1.0,
+                w2_ms,
+                seed ^ 0x5DEECE66Du64,
+                threads,
+            );
+            total_iters += w2_iters;
+            if w2_metrics.valid {
+                raw_plans.push(w2_plan);
+            }
+        }
+    } else if w1_metrics.valid && rem_before_post >= 45.0 {
+        let w1_tours = pack_state_tours(cfg.num_agents, &w1_st);
+        let w2_ms = ((time_budget_ms - post_reserve_ms) - t_start.elapsed().as_secs_f64() * 1000.0)
+            .max(5.0);
+        if w2_ms >= 15.0 {
+            let (w2_plan, w2_metrics, _w2_st, w2_iters) = solve_day_core_with_init(
+                &prob,
+                Some((&w1_tours.0, &w1_tours.1)),
                 Some((&warm1.0, &warm1.1)),
+                Some(&w1_st),
+                0.08,
                 w2_ms,
                 seed ^ 0x5DEECE66Du64,
                 threads,

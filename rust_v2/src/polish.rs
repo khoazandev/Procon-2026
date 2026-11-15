@@ -52,19 +52,29 @@ fn score_canonical_inner(
     }
 
     let tight_horizon = fuel_limit < 85;
+    let eff_players = (players.max(1)) as f64;
+    let hyper_jam_eve = eve_of_bottleneck && (jam_th * eff_players <= 2.5);
     let udon_w = if tight_horizon {
         24_000i64
+    } else if hyper_jam_eve {
+        36_000i64
     } else if fragile_roads {
         if next_day_steps <= 75 {
-            40_000i64
+            32_000i64
         } else {
-            68_000i64
+            88_000i64
         }
     } else {
         90_000i64
     };
     let low_f_w = 15_500i64;
-    let mid_f_w = if tight_horizon { 4_200i64 } else { 1_800i64 };
+    let mid_f_w = if tight_horizon {
+        4_200i64
+    } else if (hyper_jam_eve || fragile_roads) && next_day_steps <= 75 {
+        3_800i64
+    } else {
+        1_800i64
+    };
 
     let stl = starve_line as i64;
     let dl = danger_line as i64;
@@ -123,7 +133,6 @@ fn score_canonical_inner(
     let parked_new = parked_new_chains.popcount() as i64;
     let extra_same_chain_spots = (parked_spots_cnt - parked_all).max(0);
 
-    let eff_players = (players.max(1)) as f64;
     let mut newly_jammed = 0i64;
     let mut newly_busy = 0i64;
     let mut road_stay_sum = 0i64;
@@ -150,10 +159,14 @@ fn score_canonical_inner(
         }
     }
 
-    let (jam_unit_pen, busy_unit_pen, road_stay_unit) = if fragile_roads && next_day_steps <= 75 {
-        (62_000i64, 16_500i64, 360i64)
+    let (jam_unit_pen, busy_unit_pen, road_stay_unit) = if hyper_jam_eve {
+        (68_000i64, 16_500i64, 380i64)
+    } else if fragile_roads && next_day_steps <= 75 {
+        (78_000i64, 18_000i64, 380i64)
     } else if fragile_roads {
-        (68_000i64, 9_500i64, 240i64)
+        (44_000i64, 2_200i64, 100i64)
+    } else if eve_of_bottleneck && jam_th * eff_players >= 6.5 {
+        (36_000i64, 2_200i64, 100i64)
     } else if eve_of_bottleneck {
         (36_000i64, 7_500i64, 220i64)
     } else if next_day_steps < 80 {
@@ -247,8 +260,13 @@ pub fn score_config_plan(
     let fragile_roads = !is_last
         && (eff_busy * (eff_players as f64) <= 2.5)
         && (eff_jam * (eff_players as f64) > 2.5);
+    let eve_cap = if eff_jam * (eff_players as f64) <= 2.5 {
+        82
+    } else {
+        75
+    };
     let eve_bottleneck =
-        !is_last && (eff_busy * (eff_players as f64) <= 6.5) && (next_ds <= 75);
+        !is_last && (eff_busy * (eff_players as f64) <= 6.5) && (next_ds <= eve_cap);
 
     let (starve_line, danger_line, safe_line) = if !is_last {
         let dl = cfg.fuel_limit.min(((next_ds * 45) / 100).max(6));
@@ -702,8 +720,227 @@ fn run_multi_tanker_eod_sweep(
     (tk_plans, claimed)
 }
 
-pub fn upgrade_tanker_sweep_and_chase(prob: &SolverProblem, base_plan: &FlatPlan) -> Vec<FlatPlan> {
+fn build_late_aligned_eod_sweep(prob: &SolverProblem, base_plan: &FlatPlan) -> Option<FlatPlan> {
     if prob.is_last_day || prob.num_tankers == 0 || prob.num_patrols == 0 {
+        return None;
+    }
+    let tr0 = simulate_prob_trace(prob, base_plan);
+    if !tr0.valid || tr0.trace_cells.len() <= 1 {
+        return None;
+    }
+
+    let mut base_acts: Vec<Vec<(i32, i32)>> = (0..prob.num_agents)
+        .map(|a| unpack_agent_actions(base_plan, a))
+        .collect();
+
+    let mut p_moves: Vec<Vec<(i32, i32)>> = vec![Vec::new(); MAX_AGENTS];
+    let mut p_end_c = [0i32; MAX_AGENTS];
+    let mut p_stop_t = [0i32; MAX_AGENTS];
+    for pi in 0..prob.num_patrols {
+        let aid = prob.patrol_ids[pi];
+        let (mv, ec, st) = extract_move_prefix_info(prob, aid, &base_acts[aid], &tr0);
+        p_moves[aid] = mv;
+        p_end_c[aid] = ec;
+        p_stop_t[aid] = st;
+    }
+
+    let mut t_lock = [0i32; MAX_AGENTS];
+    for ts in 1..=(prob.day_steps as usize).min(tr0.trace_cells.len() - 1) {
+        for ti in 0..prob.num_tankers {
+            let tid = prob.tanker_ids[ti];
+            let rc = tr0.trace_cells[ts][tid];
+            for pi in 0..prob.num_patrols {
+                let aid = prob.patrol_ids[pi];
+                if tr0.trace_cells[ts][aid] == rc && (ts as i32) < p_stop_t[aid] {
+                    t_lock[ti] = t_lock[ti].max(ts as i32);
+                }
+            }
+        }
+    }
+
+    let mut tk_prefixes = Vec::with_capacity(prob.num_tankers);
+    for ti in 0..prob.num_tankers {
+        let tid = prob.tanker_ids[ti];
+        tk_prefixes.push(extract_step_aligned_prefix(
+            &prob.grid,
+            prob.agent_cell[tid],
+            &base_acts[tid],
+            t_lock[ti],
+        ));
+    }
+
+    let mut p_pre_f = [0i32; MAX_AGENTS];
+    for pi in 0..prob.num_patrols {
+        let aid = prob.patrol_ids[pi];
+        p_pre_f[aid] = compute_pre_eod_fuel(prob, aid, &p_moves[aid], p_stop_t[aid], &t_lock, &tr0);
+    }
+
+    let mut claimed = [false; MAX_AGENTS];
+    let mut any_delayed = false;
+
+    for (ti, (pref_acts, start_c, start_t)) in tk_prefixes.iter().enumerate() {
+        let tc0 = *start_c;
+        let tt0 = *start_t;
+        if tt0 >= prob.day_steps {
+            continue;
+        }
+        let mut avail = [0usize; MAX_AGENTS];
+        let mut avail_len = 0usize;
+        for pi in 0..prob.num_patrols {
+            let aid = prob.patrol_ids[pi];
+            if !claimed[aid] && (prob.fuel_limit - p_pre_f[aid]) > 2 {
+                avail[avail_len] = aid;
+                avail_len += 1;
+            }
+        }
+        let mut best_val = 0i64;
+        let mut best_seq = [0usize; MAX_AGENTS];
+        let mut best_len = 0usize;
+        if avail_len > 0 && avail_len <= 8 {
+            let empty_seq = [0usize; MAX_AGENTS];
+            dfs_eod_sweep(
+                prob,
+                tc0,
+                tt0,
+                &avail[..avail_len],
+                &p_end_c,
+                &p_stop_t,
+                &p_pre_f,
+                0u8,
+                0i64,
+                &empty_seq,
+                0usize,
+                &mut best_val,
+                &mut best_seq,
+                &mut best_len,
+            );
+        }
+        if best_len == 0 {
+            continue;
+        }
+
+        let (wait_c, pre_dir, pre_step) = if prob.grid.is_road[tc0 as usize] == 0 {
+            (tc0, -1i32, 0i32)
+        } else {
+            let sc_u = prob.grid.step_cost[tc0 as usize] as i32;
+            let mut best_nb: Option<(i32, i32, i32)> = None;
+            if tt0 + sc_u <= prob.day_steps {
+                for d in 0..6 {
+                    let nb = prob.grid.neigh[tc0 as usize][d];
+                    if nb >= 0 && prob.grid.is_road[nb as usize] == 0 {
+                        let sc_nb = prob.grid.step_cost[nb as usize] as i32;
+                        if best_nb.map_or(true, |(_, _, b)| sc_nb < b) {
+                            best_nb = Some((nb, d as i32, sc_nb));
+                        }
+                    }
+                }
+            }
+            if let Some((nb, d, _)) = best_nb {
+                (nb, d, sc_u)
+            } else {
+                (tc0, -1i32, 0i32)
+            }
+        };
+
+        let sim_delay = |delay: i32| -> Option<(Vec<(i32, i32)>, [bool; MAX_AGENTS])> {
+            let mut acts = pref_acts.clone();
+            let mut tc = tc0;
+            let mut tt = tt0;
+            if delay > 0 {
+                if prob.grid.is_road[wait_c as usize] != 0 {
+                    return None;
+                }
+                if pre_dir >= 0 {
+                    acts.push((0, pre_dir));
+                    tt += pre_step;
+                    tc = wait_c;
+                }
+                push_coalesced_act(&mut acts, 1, delay);
+                tt += delay;
+            }
+            let mut loc_claimed = claimed;
+            for &aid in &best_seq[..best_len] {
+                if loc_claimed[aid] {
+                    continue;
+                }
+                let target_c = p_end_c[aid];
+                let stop_t = p_stop_t[aid];
+                tc = append_tk_path_vec(prob, tc, target_c, &mut tt, &mut acts);
+                if tc != target_c {
+                    return None;
+                }
+                let t_meet = 1.max(tt.max(stop_t));
+                if t_meet > prob.day_steps {
+                    return None;
+                }
+                if tt < t_meet {
+                    push_coalesced_act(&mut acts, 1, t_meet - tt);
+                    tt = t_meet;
+                }
+                for &aj in &avail[..avail_len] {
+                    if !loc_claimed[aj] && p_end_c[aj] == target_c && p_stop_t[aj] <= t_meet {
+                        loc_claimed[aj] = true;
+                    }
+                }
+            }
+            let ended_on_road = prob.grid.is_road[tc as usize] != 0;
+            if ended_on_road {
+                escape_road_at_eod_tk(prob, &mut tc, &mut tt, &mut acts);
+                if delay > 0 && prob.grid.is_road[tc as usize] != 0 {
+                    return None;
+                }
+            }
+            if tt > prob.day_steps {
+                return None;
+            }
+            for &aid in &best_seq[..best_len] {
+                if !loc_claimed[aid] {
+                    return None;
+                }
+            }
+            Some((acts, loc_claimed))
+        };
+
+        let Some((mut best_acts_ti, mut best_claimed_ti)) = sim_delay(0) else {
+            continue;
+        };
+        let mut best_d = 0i32;
+        if prob.grid.is_road[wait_c as usize] == 0 {
+            let mut lo = 1i32;
+            let mut hi = (prob.day_steps - tt0 - pre_step).max(0);
+            while lo <= hi {
+                let mid = (lo + hi) / 2;
+                if let Some((acts_m, cl_m)) = sim_delay(mid) {
+                    best_d = mid;
+                    best_acts_ti = acts_m;
+                    best_claimed_ti = cl_m;
+                    lo = mid + 1;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+        }
+        claimed = best_claimed_ti;
+        base_acts[prob.tanker_ids[ti]] = best_acts_ti;
+        if best_d >= 3 {
+            any_delayed = true;
+        }
+    }
+
+    if !any_delayed {
+        return None;
+    }
+    pack_and_pad_plan(
+        &prob.grid,
+        prob.num_agents,
+        prob.day_steps,
+        &prob.agent_cell[..prob.num_agents],
+        &base_acts,
+    )
+}
+
+pub fn upgrade_tanker_sweep_and_chase(prob: &SolverProblem, base_plan: &FlatPlan) -> Vec<FlatPlan> {
+    if prob.num_tankers == 0 || prob.num_patrols == 0 {
         return Vec::new();
     }
     let tr0 = simulate_prob_trace(prob, base_plan);
@@ -920,6 +1157,71 @@ fn path_touches_road(prob: &SolverProblem, mode: usize, start_c: i32, target_c: 
     cur != target_c
 }
 
+fn path_jams_any_road(
+    prob: &SolverProblem,
+    mode: usize,
+    start_c: i32,
+    target_c: i32,
+    cur_stays: &[i32],
+) -> bool {
+    let eff_players = (prob.players.max(1)) as f64;
+    let mut cur = start_c;
+    let mut guard = 0usize;
+    while cur != target_c && guard < prob.grid.n {
+        guard += 1;
+        let d = prob.p_dir(mode, cur, target_c);
+        if d < 0 {
+            return true;
+        }
+        let nb = prob.grid.neigh[cur as usize][d as usize];
+        if nb < 0 {
+            return true;
+        }
+        let nbu = nb as usize;
+        if prob.grid.is_road[nbu] != 0 {
+            let prev_c = if prob.current_day >= 2 {
+                prob.prev_road_stays[nbu]
+            } else {
+                0
+            };
+            let stay_c = cur_stays.get(nbu).copied().unwrap_or(0);
+            let add_c = (prob.grid.step_cost[nbu] as i32).max(1);
+            if ((prev_c + stay_c + add_c) as f64) / eff_players >= prob.jam_th {
+                return true;
+            }
+        }
+        cur = nb;
+    }
+    cur != target_c
+}
+
+fn record_path_road_stays(
+    prob: &SolverProblem,
+    mode: usize,
+    start_c: i32,
+    target_c: i32,
+    cur_stays: &mut [i32],
+) {
+    let mut cur = start_c;
+    let mut guard = 0usize;
+    while cur != target_c && guard < prob.grid.n {
+        guard += 1;
+        let d = prob.p_dir(mode, cur, target_c);
+        if d < 0 {
+            break;
+        }
+        let nb = prob.grid.neigh[cur as usize][d as usize];
+        if nb < 0 {
+            break;
+        }
+        let nbu = nb as usize;
+        if nbu < cur_stays.len() && prob.grid.is_road[nbu] != 0 {
+            cur_stays[nbu] += (prob.grid.step_cost[nbu] as i32).max(1);
+        }
+        cur = nb;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_mode_leg_tracked(
     prob: &SolverProblem,
@@ -982,6 +1284,7 @@ pub fn scavenge_patrol_tails(prob: &SolverProblem, base_plan: &FlatPlan) -> Opti
     rem_stock[..prob.num_spots].copy_from_slice(&tr0.end_spot_stocks[..prob.num_spots]);
     let mut agent_vis = tr0.agent_collected_spots;
     let mut cov_chains = tr0.daily_chain_mask;
+    let mut cur_stays = tr0.stays.clone();
 
     let mut base_acts: Vec<Vec<(i32, i32)>> = (0..prob.num_agents)
         .map(|a| unpack_agent_actions(base_plan, a))
@@ -1034,6 +1337,35 @@ pub fn scavenge_patrol_tails(prob: &SolverProblem, base_plan: &FlatPlan) -> Opti
     let mut changed = false;
 
     if prob.is_last_day {
+        if prob.num_tankers > 0 && tr0.trace_cells.len() > 1 {
+            let max_ts = (prob.day_steps - 1).max(0) as usize;
+            let lim_ts = max_ts.min(tr0.trace_cells.len() - 1);
+            for pi in 0..prob.num_patrols {
+                let aid = prob.patrol_ids[pi];
+                let ec = p_end_c[aid];
+                let st = p_stop_t[aid];
+                if p_pre_f[aid] >= prob.fuel_limit || (st as usize) > lim_ts {
+                    continue;
+                }
+                let start_scan = (st.max(1)) as usize;
+                for ts in start_scan..=lim_ts {
+                    let met = (0..prob.num_tankers)
+                        .any(|ti| tr0.trace_cells[ts][prob.tanker_ids[ti]] == ec);
+                    if met {
+                        let t_meet = ts as i32;
+                        let post_budget = (prob.day_steps - t_meet).min(prob.fuel_limit);
+                        if post_budget > p_pre_f[aid] {
+                            if t_meet > st {
+                                push_coalesced_act(&mut p_moves[aid], 1, t_meet - st);
+                                p_stop_t[aid] = t_meet;
+                            }
+                            p_pre_f[aid] = prob.fuel_limit;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
         loop {
             let mut round_changed = false;
             for pi in 0..prob.num_patrols {
@@ -1118,12 +1450,22 @@ pub fn scavenge_patrol_tails(prob: &SolverProblem, base_plan: &FlatPlan) -> Opti
             }
         }
 
-        let max_rounds = if prob.day_steps >= 120 { 12 } else { 4 };
         let tight_horizon = prob.fuel_limit < 85;
+        let max_rounds = if prob.day_steps >= 120 {
+            12
+        } else if prob.day_steps >= 76 {
+            8
+        } else {
+            4
+        };
         let udon_scav_w = if tight_horizon {
             24_000i64
         } else if prob.fragile_roads {
-            45_000i64
+            if prob.next_day_steps <= 75 {
+                35_000i64
+            } else {
+                85_000i64
+            }
         } else {
             90_000i64
         };
@@ -1152,9 +1494,9 @@ pub fn scavenge_patrol_tails(prob: &SolverProblem, base_plan: &FlatPlan) -> Opti
                 let orig_has_unique_park = cur_sp >= 0
                     && !other_parked_chains.get(prob.spot_chain[cur_sp as usize]);
 
-                // Gather up to 16 nearest stocked spots + any uncovered-chain spots
-                let mut s1_cands = Vec::with_capacity(24);
-                let near_lim = prob.num_spots.min(16);
+                // Gather up to 24 nearest stocked spots + any uncovered-chain spots
+                let mut s1_cands = Vec::with_capacity(32);
+                let near_lim = prob.num_spots.min(24);
                 for rk in 0..near_lim {
                     let s = prob.near_spot(cur_c, rk);
                     if rem_stock[s] > 0 && !agent_vis[aid].get(s as i32) && prob.spot_cell[s] != cur_c {
@@ -1180,12 +1522,12 @@ pub fn scavenge_patrol_tails(prob: &SolverProblem, base_plan: &FlatPlan) -> Opti
                     let s1_cell = prob.spot_cell[s1];
                     let s1_chain = prob.spot_chain[s1];
 
-                    let mut park_cells = Vec::with_capacity(8);
+                    let mut park_cells = Vec::with_capacity(14);
                     park_cells.push((s1_cell, s1_chain));
                     if cur_sp >= 0 && cur_c != s1_cell {
                         park_cells.push((cur_c, prob.spot_chain[cur_sp as usize]));
                     }
-                    let near_pk_lim = prob.num_spots.min(6);
+                    let near_pk_lim = prob.num_spots.min(12);
                     for rk in 0..near_pk_lim {
                         let sp_n = prob.near_spot(s1_cell, rk);
                         let sp_c = prob.spot_cell[sp_n];
@@ -1213,12 +1555,22 @@ pub fn scavenge_patrol_tails(prob: &SolverProblem, base_plan: &FlatPlan) -> Opti
                             0i64
                         };
                         let is_park_upgrade = new_has_unique_park && !orig_has_unique_park;
-                        let force_offroad = (prob.eve_of_bottleneck || prob.fragile_roads)
+                        let eff_p = (prob.players.max(1)) as f64;
+                        let force_offroad = prob.eve_of_bottleneck
+                            && (prob.jam_th * eff_p <= 5.2)
+                            && new_chain_bonus == 0;
+                        let forbid_jam_road = !force_offroad
+                            && (prob.fragile_roads || prob.eve_of_bottleneck)
                             && new_chain_bonus == 0
-                            && !(prob.fragile_roads && is_park_upgrade && !prob.eve_of_bottleneck);
+                            && !is_park_upgrade;
+                        if forbid_jam_road && prob.grid.is_road[spk_cell as usize] != 0 {
+                            continue;
+                        }
 
                         let mode_list: &[usize] = if force_offroad {
                             &[1, 3]
+                        } else if forbid_jam_road {
+                            &[2, 3, 1, 0]
                         } else {
                             &[0, 2, 1, 3]
                         };
@@ -1232,6 +1584,11 @@ pub fn scavenge_patrol_tails(prob: &SolverProblem, base_plan: &FlatPlan) -> Opti
                                 continue;
                             }
                             if force_offroad && path_touches_road(prob, m1, cur_c, s1_cell) {
+                                continue;
+                            }
+                            if forbid_jam_road
+                                && path_jams_any_road(prob, m1, cur_c, s1_cell, &cur_stays)
+                            {
                                 continue;
                             }
                             if !two_leg {
@@ -1254,6 +1611,13 @@ pub fn scavenge_patrol_tails(prob: &SolverProblem, base_plan: &FlatPlan) -> Opti
                                     }
                                     if force_offroad
                                         && path_touches_road(prob, m2, s1_cell, spk_cell)
+                                    {
+                                        continue;
+                                    }
+                                    if forbid_jam_road
+                                        && path_jams_any_road(
+                                            prob, m2, s1_cell, spk_cell, &cur_stays,
+                                        )
                                     {
                                         continue;
                                     }
@@ -1349,6 +1713,7 @@ pub fn scavenge_patrol_tails(prob: &SolverProblem, base_plan: &FlatPlan) -> Opti
                 }
 
                 if let Some((s1_cell, spk_cell, m1, m2, two_leg)) = best_loop {
+                    record_path_road_stays(prob, m1, cur_c, s1_cell, &mut cur_stays);
                     let rc1 = append_mode_leg_tracked(
                         prob,
                         aid,
@@ -1363,6 +1728,7 @@ pub fn scavenge_patrol_tails(prob: &SolverProblem, base_plan: &FlatPlan) -> Opti
                         &mut cov_chains,
                     );
                     let final_c = if two_leg && rc1 == s1_cell {
+                        record_path_road_stays(prob, m2, rc1, spk_cell, &mut cur_stays);
                         append_mode_leg_tracked(
                             prob,
                             aid,
@@ -1922,7 +2288,9 @@ fn eval_prefix_tour_to_refuel(
             modes.push(0);
             continue;
         }
-        let m_order: &[usize] = if prob.fragile_roads && !prob.is_last_day {
+        let m_order: &[usize] = if !prob.is_last_day
+            && (prob.eve_of_bottleneck || (prob.fragile_roads && prob.next_day_steps <= 75))
+        {
             &[2, 0, 3, 1]
         } else {
             &[0, 2, 1, 3]
@@ -2024,7 +2392,9 @@ pub fn stage2_free_fuel_boost(
     rem_ms: f64,
     seed: u64,
 ) -> Option<FlatPlan> {
-    if (!prob.is_last_day && (prob.eve_of_bottleneck || prob.fuel_limit < 85)) || rem_ms < 20.0 {
+    let eff_p = (prob.players.max(1)) as f64;
+    let hyper_jam_eve = prob.eve_of_bottleneck && (prob.jam_th * eff_p <= 2.5);
+    if (!prob.is_last_day && (hyper_jam_eve || prob.fuel_limit < 85)) || rem_ms < 4.0 {
         return None;
     }
     if prob.num_tankers == 0 || prob.num_patrols == 0 || prob.num_spots == 0 {
@@ -2036,7 +2406,7 @@ pub fn stage2_free_fuel_boost(
     }
 
     let t0 = Instant::now();
-    let deadline = t0 + Duration::from_micros(((rem_ms * 0.60).clamp(2.0, 20.0) * 1000.0) as u64);
+    let deadline = t0 + Duration::from_micros(((rem_ms * 0.70).clamp(2.0, 35.0) * 1000.0) as u64);
     let mut rng = SplitMix64::new(seed ^ 0xA5A5_5A5A_F0F0_0F0F);
 
     let mut rem_stock = [0i32; MAX_SPOTS];
@@ -2167,6 +2537,31 @@ pub fn stage2_free_fuel_boost(
         };
         let orig_pref_count = pref_spots.len();
 
+        // Pre-untangle prefix tour with 2-opt so even tight prefix tours free step slack before Phase 1!
+        if pref_spots.len() >= 3 {
+            let n_t = pref_spots.len();
+            let mut improved = true;
+            while improved && Instant::now() < deadline {
+                improved = false;
+                for i in 0..n_t - 1 {
+                    for j in i + 1..n_t {
+                        let mut cand_t = pref_spots.clone();
+                        cand_t[i..=j].reverse();
+                        if let Some((ns2, _, nm2)) = eval_prefix_tour_to_refuel(
+                            prob, start_c, start_f, t_ref, &cand_t, cell_ref,
+                        ) {
+                            if ns2 < cur_s {
+                                pref_spots = cand_t;
+                                cur_s = ns2;
+                                cur_modes = nm2;
+                                improved = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Phase 1: Greedy cheapest insertion of unvisited stocked spots into [0 .. t_ref]
         loop {
             if cur_s >= t_ref {
@@ -2237,7 +2632,7 @@ pub fn stage2_free_fuel_boost(
 
         // Phase 2: Quick randomized relocate/insert polish within deadline
         let mut iter = 0u32;
-        while pref_spots.len() >= 2 && iter < 64 && Instant::now() < deadline {
+        while pref_spots.len() >= 2 && iter < 640 && Instant::now() < deadline {
             iter += 1;
             let len = pref_spots.len();
             let i = rng.rand_int(len);
@@ -2364,22 +2759,52 @@ pub fn stage2_free_fuel_boost(
         return None;
     }
     let mut best_sc = canonical_plan_score(prob, &best_tr);
-
-    if let Some(scav) = scavenge_patrol_tails(prob, &boosted) {
-        let tr_s = simulate_prob_trace(prob, &scav);
-        if tr_s.valid {
-            let sc_s = canonical_plan_score(prob, &tr_s);
-            if sc_s > best_sc {
-                best_sc = sc_s;
-                boosted = scav;
+    let mut seeds_post = vec![boosted.clone()];
+    for sw in upgrade_tanker_sweep_and_chase(prob, &boosted) {
+        let tr_sw = simulate_prob_trace(prob, &sw);
+        if tr_sw.valid {
+            let sc_sw = canonical_plan_score(prob, &tr_sw);
+            if sc_sw > best_sc {
+                best_sc = sc_sw;
+                boosted = sw.clone();
             }
+            seeds_post.push(sw);
         }
     }
-    if !prob.is_last_day {
-        if let Some(dec) = decongest_roads_for_tomorrow(prob, &boosted) {
-            let tr_d = simulate_prob_trace(prob, &dec);
-            if tr_d.valid && canonical_plan_score(prob, &tr_d) > best_sc {
-                boosted = dec;
+
+    for sp_c in seeds_post {
+        if let Some(scav) = scavenge_patrol_tails(prob, &sp_c) {
+            let tr_s = simulate_prob_trace(prob, &scav);
+            if tr_s.valid {
+                let sc_s = canonical_plan_score(prob, &tr_s);
+                if sc_s > best_sc {
+                    best_sc = sc_s;
+                    boosted = scav.clone();
+                }
+                if !prob.is_last_day {
+                    if let Some(dec_s) = decongest_roads_for_tomorrow(prob, &scav) {
+                        let tr_ds = simulate_prob_trace(prob, &dec_s);
+                        if tr_ds.valid {
+                            let sc_ds = canonical_plan_score(prob, &tr_ds);
+                            if sc_ds > best_sc {
+                                best_sc = sc_ds;
+                                boosted = dec_s;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !prob.is_last_day {
+            if let Some(dec) = decongest_roads_for_tomorrow(prob, &sp_c) {
+                let tr_d = simulate_prob_trace(prob, &dec);
+                if tr_d.valid {
+                    let sc_d = canonical_plan_score(prob, &tr_d);
+                    if sc_d > best_sc {
+                        best_sc = sc_d;
+                        boosted = dec;
+                    }
+                }
             }
         }
     }
@@ -2440,9 +2865,44 @@ pub fn polish_and_boost_day(
     } else {
         remaining_budget_ms - elapsed_ms
     };
-    if s2_gate_ms >= 20.0 {
+    if s2_gate_ms >= 8.0 {
+        let s2_sub_ms = (s2_gate_ms * 0.55).max(6.0);
         let base_best = best_plan.clone();
-        if let Some(boosted) = stage2_free_fuel_boost(prob, &base_best, s2_gate_ms, seed) {
+        if let Some(late_base) = build_late_aligned_eod_sweep(prob, &base_best) {
+            consider(late_base.clone(), &mut best_plan, &mut best_score);
+            if let Some(boosted_late) =
+                stage2_free_fuel_boost(prob, &late_base, s2_sub_ms, seed ^ 0x1357_9BDF)
+            {
+                if let Some(scav_bl) = scavenge_patrol_tails(prob, &boosted_late) {
+                    if !prob.is_last_day {
+                        if let Some(dec_sbl) = decongest_roads_for_tomorrow(prob, &scav_bl) {
+                            consider(dec_sbl, &mut best_plan, &mut best_score);
+                        }
+                    }
+                    consider(scav_bl, &mut best_plan, &mut best_score);
+                }
+                if !prob.is_last_day {
+                    if let Some(dec_bl) = decongest_roads_for_tomorrow(prob, &boosted_late) {
+                        consider(dec_bl, &mut best_plan, &mut best_score);
+                    }
+                }
+                consider(boosted_late, &mut best_plan, &mut best_score);
+            }
+        }
+        if let Some(boosted) = stage2_free_fuel_boost(prob, &base_best, s2_sub_ms, seed) {
+            if let Some(scav_b) = scavenge_patrol_tails(prob, &boosted) {
+                if !prob.is_last_day {
+                    if let Some(dec_sb) = decongest_roads_for_tomorrow(prob, &scav_b) {
+                        consider(dec_sb, &mut best_plan, &mut best_score);
+                    }
+                }
+                consider(scav_b, &mut best_plan, &mut best_score);
+            }
+            if !prob.is_last_day {
+                if let Some(dec_b) = decongest_roads_for_tomorrow(prob, &boosted) {
+                    consider(dec_b, &mut best_plan, &mut best_score);
+                }
+            }
             consider(boosted, &mut best_plan, &mut best_score);
         }
     }
@@ -2750,5 +3210,82 @@ mod tests {
         assert_eq!(tr_boost.daily_chains, 2);
         assert_eq!(tr_boost.end_cells[0], 4);
         assert_eq!(tr_boost.end_fuels[0], 98);
+    }
+
+    #[test]
+    fn test_late_aligned_eod_sweep_unlocks_stage2_free_fuel_slack() {
+        let raw = r#"{
+          "daySeconds": [30.0, 30.0],
+          "daySteps": [30, 90],
+          "fuelLimits": 100,
+          "players": 1,
+          "busyThreshold": 4,
+          "jammedThreshold": 8,
+          "agents": [0, 4, 1],
+          "spots": [
+            {"pos": 2, "brand": 0, "stocks": 2},
+            {"pos": 5, "brand": 1, "stocks": 2},
+            {"pos": 3, "brand": 2, "stocks": 2}
+          ],
+          "map": {
+            "width": 5,
+            "height": 2,
+            "cells": [
+              [0, 0, 0, 0, 0],
+              [0, 0, 0, 0, 0]
+            ]
+          }
+        }"#;
+        let cfg = crate::wire::parse_match_config(&crate::json::parse_json(raw).unwrap()).unwrap();
+        let agent_types = [0, 0, 1];
+        let agent_fuels = [50, 50, 100];
+        let road_state = vec![0i32; cfg.num_cells];
+        let prob = SolverProblem::from_slices(
+            cfg.width,
+            cfg.height,
+            cfg.day_steps[0],
+            cfg.fuel_limit,
+            cfg.num_spots,
+            cfg.num_chains,
+            cfg.num_agents,
+            1,
+            2,
+            &cfg.terrain,
+            &road_state,
+            &cfg.cell_spot,
+            &cfg.spot_cell,
+            &cfg.spot_chain,
+            &cfg.spot_stock,
+            BitMask256::default(),
+            &agent_types,
+            &cfg.agent_starts,
+            &agent_fuels,
+            &[BitMask256::default(); 3],
+            &cfg.day_steps[1..],
+            None,
+            cfg.busy,
+            cfg.jammed,
+            cfg.players,
+            1,
+        );
+        // P0: 0 -> 1 -> 2 (4 steps, parks on spot 0), P1: 4 -> 3 (2 steps, parks on spot 2), Tk: waits
+        let raw_plan = pack_and_pad_plan(
+            &prob.grid,
+            3,
+            30,
+            &cfg.agent_starts,
+            &[
+                vec![(0, 2), (0, 2), (1, 26)],
+                vec![(0, 5), (1, 28)],
+                vec![(1, 30)],
+            ],
+        )
+        .unwrap();
+        let polished = polish_and_boost_day(&prob, &[raw_plan], 40.0, 2026);
+        let tr = simulate_prob_trace(&prob, &polished);
+        assert!(tr.valid);
+        assert_eq!(tr.daily_chains, 3, "must harvest spot 1 via late-sweep pre-refuel slack");
+        assert_eq!(tr.end_fuels[0], 100);
+        assert_eq!(tr.end_fuels[1], 100);
     }
 }

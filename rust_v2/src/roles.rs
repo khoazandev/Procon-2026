@@ -1,3 +1,5 @@
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
 use std::time::{Duration, Instant};
 
 use crate::grid::{compute_sssp_mode, BitMask256, GridInfo, INF_DIST, MAX_AGENTS, MAX_CELLS};
@@ -6,7 +8,44 @@ use crate::sim::{simulate_day_trace, TrafficTracker};
 use crate::solver::{pack_warm_tours, solve_day_core, SolverProblem};
 use crate::wire::{make_emergency_wait_plan, MatchConfig};
 
-fn compute_k_median_tanker_sets(cfg: &MatchConfig, max_r: usize) -> Vec<(usize, Vec<usize>)> {
+/// Expected match-wide tanker step cost in half-steps:
+/// PLAIN = 4 (2.0s), MOUNTAIN = 6 (3.0s), ROAD = 3 (1.5s blending SMOOTH=1s & CONGESTED=2s).
+fn compute_blended_half_steps(grid: &GridInfo, terrain: &[i32], src: usize, out: &mut [i32]) {
+    let n = grid.n.min(out.len());
+    out[..n].fill(INF_DIST);
+    if src >= n || grid.is_pond[src] != 0 {
+        return;
+    }
+    let mut heap = BinaryHeap::with_capacity(n * 2);
+    out[src] = 0;
+    heap.push(Reverse((0i32, src)));
+    while let Some(Reverse((d, u))) = heap.pop() {
+        if d > out[u] {
+            continue;
+        }
+        let w = match terrain[u] {
+            3 => 3,
+            1 => 6,
+            0 => 4,
+            _ => continue,
+        };
+        let nd = d + w;
+        for &nb in &grid.neigh[u] {
+            if nb >= 0 {
+                let v = nb as usize;
+                if v < n && nd < out[v] {
+                    out[v] = nd;
+                    heap.push(Reverse((nd, v)));
+                }
+            }
+        }
+    }
+}
+
+fn compute_k_median_tanker_sets(
+    cfg: &MatchConfig,
+    max_r: usize,
+) -> (Vec<(usize, Vec<usize>)>, Option<Vec<usize>>) {
     let na = cfg.num_agents.min(MAX_AGENTS);
     let n = cfg.num_cells;
     let smooth_rs = vec![0i32; n];
@@ -16,7 +55,22 @@ fn compute_k_median_tanker_sets(cfg: &MatchConfig, max_r: usize) -> Vec<(usize, 
         .try_into()
         .unwrap();
 
-    let mut agent_spot_steps: Vec<Vec<i32>> = Vec::with_capacity(na);
+    let cx2 = cfg.width.max(1) as i64;
+    let cy2 = cfg.height.max(1) as i64;
+    let w_i64 = cfg.width.max(1) as i64;
+    let mut center_sq = [0i64; MAX_AGENTS];
+    for a in 0..na {
+        let c = cfg.agent_starts[a].max(0) as i64;
+        let x2 = (c % w_i64) * 2;
+        let y2 = (c / w_i64) * 2;
+        let dx = x2 - cx2;
+        let dy = y2 - cy2;
+        center_sq[a] = dx * dx + dy * dy;
+    }
+
+    let mut blended_spot_steps: Vec<Vec<i32>> = Vec::with_capacity(na);
+    let mut smooth_spot_steps: Vec<Vec<i32>> = Vec::with_capacity(na);
+    let mut out_half = vec![INF_DIST; n];
     let mut out_steps = vec![INF_DIST; n];
     let mut out_fuel = vec![INF_DIST; n];
     let mut out_dir = vec![-1i8; n];
@@ -24,6 +78,7 @@ fn compute_k_median_tanker_sets(cfg: &MatchConfig, max_r: usize) -> Vec<(usize, 
     for a in 0..na {
         let src = cfg.agent_starts[a].max(0) as usize;
         if src < n {
+            compute_blended_half_steps(&grid, &cfg.terrain, src, &mut out_half);
             compute_sssp_mode(
                 &grid,
                 src,
@@ -34,14 +89,18 @@ fn compute_k_median_tanker_sets(cfg: &MatchConfig, max_r: usize) -> Vec<(usize, 
                 &mut out_fuel,
                 &mut out_dir,
             );
-            let mut dists = Vec::with_capacity(cfg.num_spots);
+            let mut bd = Vec::with_capacity(cfg.num_spots);
+            let mut sd = Vec::with_capacity(cfg.num_spots);
             for s in 0..cfg.num_spots {
                 let sc = cfg.spot_cell[s].max(0) as usize;
-                dists.push(if sc < n { out_steps[sc] } else { INF_DIST });
+                bd.push(if sc < n { out_half[sc] } else { INF_DIST });
+                sd.push(if sc < n { out_steps[sc] } else { INF_DIST });
             }
-            agent_spot_steps.push(dists);
+            blended_spot_steps.push(bd);
+            smooth_spot_steps.push(sd);
         } else {
-            agent_spot_steps.push(vec![INF_DIST; cfg.num_spots]);
+            blended_spot_steps.push(vec![INF_DIST; cfg.num_spots]);
+            smooth_spot_steps.push(vec![INF_DIST; cfg.num_spots]);
         }
     }
 
@@ -51,7 +110,7 @@ fn compute_k_median_tanker_sets(cfg: &MatchConfig, max_r: usize) -> Vec<(usize, 
     let capped_r = max_r.min(na.saturating_sub(1));
     for r in 1..=capped_r {
         let mut best_comb: Option<Vec<usize>> = None;
-        let mut best_cost = i64::MAX;
+        let mut best_key = (i64::MAX, i64::MAX);
 
         // Enumerate all r-combinations of 0..na via bitmask (na <= MAX_AGENTS == 8)
         let total_masks = 1u32 << na;
@@ -61,9 +120,11 @@ fn compute_k_median_tanker_sets(cfg: &MatchConfig, max_r: usize) -> Vec<(usize, 
             }
             let mut comb = Vec::with_capacity(r);
             let mut spawn_pen = 0i64;
+            let mut c_tie = 0i64;
             for a in 0..na {
                 if (mask & (1u32 << a)) != 0 {
                     comb.push(a);
+                    c_tie += center_sq[a];
                     let cu = cfg.agent_starts[a].max(0) as usize;
                     if cu < n {
                         spawn_pen += grid.step_cost[cu] as i64;
@@ -75,7 +136,7 @@ fn compute_k_median_tanker_sets(cfg: &MatchConfig, max_r: usize) -> Vec<(usize, 
             for s in 0..cfg.num_spots {
                 let mut min_d = INF_DIST;
                 for &a in &comb {
-                    let d = agent_spot_steps[a][s];
+                    let d = blended_spot_steps[a][s];
                     if d < min_d {
                         min_d = d;
                     }
@@ -83,13 +144,14 @@ fn compute_k_median_tanker_sets(cfg: &MatchConfig, max_r: usize) -> Vec<(usize, 
                 let eff_d = if min_d >= INF_DIST {
                     1_000_000i64
                 } else {
-                    (min_d as i64) * 10
+                    (min_d as i64) * 5
                 };
                 cost += eff_d;
             }
 
-            if cost < best_cost {
-                best_cost = cost;
+            let key = (cost, c_tie);
+            if key < best_key {
+                best_key = key;
                 best_comb = Some(comb);
             }
         }
@@ -99,7 +161,34 @@ fn compute_k_median_tanker_sets(cfg: &MatchConfig, max_r: usize) -> Vec<(usize, 
         }
     }
 
-    results
+    // Secondary smooth-road 1-median candidate (when distinct from blended 1-median)
+    let mut alt_smooth_1: Option<Vec<usize>> = None;
+    if capped_r >= 1 {
+        let mut best_a: Option<usize> = None;
+        let mut best_key = (i64::MAX, i64::MAX);
+        for a in 0..na {
+            let cu = cfg.agent_starts[a].max(0) as usize;
+            let mut cost = if cu < n { grid.step_cost[cu] as i64 } else { 0 };
+            for s in 0..cfg.num_spots {
+                let d = smooth_spot_steps[a][s];
+                cost += if d >= INF_DIST { 1_000_000i64 } else { (d as i64) * 10 };
+            }
+            let key = (cost, center_sq[a]);
+            if key < best_key {
+                best_key = key;
+                best_a = Some(a);
+            }
+        }
+        if let Some(sa) = best_a {
+            let cand1 = vec![sa];
+            let primary1 = results.iter().find(|(kr, _)| *kr == 1).map(|(_, v)| v);
+            if primary1 != Some(&cand1) {
+                alt_smooth_1 = Some(cand1);
+            }
+        }
+    }
+
+    (results, alt_smooth_1)
 }
 
 fn roles_vec_from_tankers(na: usize, tankers: &[usize]) -> Vec<i32> {
@@ -149,12 +238,17 @@ pub fn allocate_fleet_roles(cfg: &MatchConfig, rollout_budget_ms: f64) -> Vec<i3
         .max()
         .unwrap_or(max_r)
         .max(max_r);
-    let cand_sets = compute_k_median_tanker_sets(cfg, need_max_r);
+    let (cand_sets, alt_smooth_1) = compute_k_median_tanker_sets(cfg, need_max_r);
 
     let mut eval_cands: Vec<(usize, Vec<usize>)> = Vec::new();
     for &r in &allowed_r {
         if let Some((_, tks)) = cand_sets.iter().find(|(kr, _)| *kr == r) {
             eval_cands.push((r, tks.clone()));
+        }
+        if r == 1 && rollout_budget_ms >= 200.0 {
+            if let Some(ref alt1) = alt_smooth_1 {
+                eval_cands.push((1, alt1.clone()));
+            }
         }
     }
     if eval_cands.is_empty() {
@@ -163,16 +257,28 @@ pub fn allocate_fleet_roles(cfg: &MatchConfig, rollout_budget_ms: f64) -> Vec<i3
 
     if rollout_budget_ms >= 40.0 && eval_cands.len() >= 2 {
         let n_days = cfg.day_steps.len();
-        let per_day_ms = (rollout_budget_ms / ((eval_cands.len() * n_days).max(1) as f64))
-            .clamp(15.0, 55.0);
-        let deadline =
-            Instant::now() + Duration::from_secs_f64((rollout_budget_ms * 1.4 / 1000.0).max(0.10));
+        let deep_rollout = rollout_budget_ms >= 200.0;
+        let rollout_threads = if deep_rollout { 8 } else { 4 };
+        let per_day_ms = if deep_rollout {
+            ((rollout_budget_ms * 2.5) / ((eval_cands.len() * n_days).max(1) as f64))
+                .clamp(48.0, 82.0)
+        } else {
+            (rollout_budget_ms / ((eval_cands.len() * n_days).max(1) as f64)).clamp(15.0, 55.0)
+        };
+        let deadline_mult = if deep_rollout { 4.2 } else { 1.6 };
+        let deadline = Instant::now()
+            + Duration::from_secs_f64((rollout_budget_ms * deadline_mult / 1000.0).max(0.10));
 
         let mut best_key: Option<(i32, i32, i32, i32)> = None;
         let mut best_roles: Option<Vec<i32>> = None;
-        let players_scale = cfg.players.max(1);
+        let eff_players = cfg.players.max(1);
+        let (rollout_div, stays_scale) = if eff_players > 1 && cfg.num_cells < 900 {
+            (1, eff_players)
+        } else {
+            (eff_players, 1)
+        };
 
-        for (r_cnt, tk_list) in &eval_cands {
+        for (idx_c, (r_cnt, tk_list)) in eval_cands.iter().enumerate() {
             if Instant::now() >= deadline && best_roles.is_some() {
                 break;
             }
@@ -183,11 +289,12 @@ pub fn allocate_fleet_roles(cfg: &MatchConfig, rollout_budget_ms: f64) -> Vec<i3
             let mut daily_chains_sum = 0i32;
             let mut total_udons = 0i32;
             let mut tracker = TrafficTracker::new(cfg.busy, cfg.jammed);
-            let mut prev_stays_scaled: Option<Vec<i32>> = None;
+            let mut prev_stays_raw: Option<Vec<i32>> = None;
 
             for d in 1..=n_days {
                 let ds = cfg.day_steps[d - 1];
-                let road_state = tracker.compute_road_state(d, cfg.num_cells, &cfg.is_road, 1);
+                let road_state =
+                    tracker.compute_road_state(d, cfg.num_cells, &cfg.is_road, rollout_div);
 
                 let seed_out = seed_day_fast(
                     cfg,
@@ -205,24 +312,24 @@ pub fn allocate_fleet_roles(cfg: &MatchConfig, rollout_budget_ms: f64) -> Vec<i3
                 let prob = SolverProblem::from_config(
                     cfg,
                     &road_state,
-                    prev_stays_scaled.as_deref(),
+                    prev_stays_raw.as_deref(),
                     &cfg.spot_stock,
                     &match_chains,
                     &roles,
                     &agent_cells,
                     &agent_fuels,
                     d as i32,
-                    4,
+                    rollout_threads,
                 );
 
-                let day_seed = 101u64 + (*r_cnt as u64) * 17 + (d as u64);
+                let day_seed = 313u64 + (idx_c as u64) * 29 + (d as u64);
                 let (plan, _metrics, _st, _iters) = solve_day_core(
                     &prob,
                     Some((&warm_offs, &warm_spots)),
                     None,
                     per_day_ms,
                     day_seed,
-                    4,
+                    rollout_threads,
                 );
 
                 let mut tr = simulate_day_trace(
@@ -280,13 +387,13 @@ pub fn allocate_fleet_roles(cfg: &MatchConfig, rollout_budget_ms: f64) -> Vec<i3
                 }
 
                 tracker.record_stays(d, &tr.stays, &cfg.is_road);
-                let mut scaled = vec![0i32; cfg.num_cells];
+                let mut cur_stays = vec![0i32; cfg.num_cells];
                 for c in 0..cfg.num_cells.min(tr.stays.len()) {
                     if cfg.is_road[c] != 0 && tr.stays[c] > 0 {
-                        scaled[c] = tr.stays[c].saturating_mul(players_scale);
+                        cur_stays[c] = tr.stays[c].saturating_mul(stays_scale);
                     }
                 }
-                prev_stays_scaled = Some(scaled);
+                prev_stays_raw = Some(cur_stays);
 
                 agent_cells.copy_from_slice(&tr.end_cells[..na]);
                 agent_fuels.copy_from_slice(&tr.end_fuels[..na]);
