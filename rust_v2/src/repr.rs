@@ -282,6 +282,99 @@ pub struct CrowdFlowField {
     pub fragile_roads_true: bool,
 }
 
+impl CrowdFlowField {
+    pub fn apply_mc_summary(&mut self, cfg: &MatchConfig, mc: &crate::gpu_mc::CrowdMcSummary) {
+        let num_cells = cfg.num_cells.min(MAX_CELLS);
+        let players_f = (cfg.players.max(1)) as f32;
+        let t_busy = (cfg.busy.max(0.0) as f32) * players_f;
+        let t_jam = ((cfg.jammed.max(0.0) as f32) * players_f).max(t_busy);
+        let eff_denom = self.m_eff.max(1.0);
+
+        let mut road_cnt = 0usize;
+        let mut old_jam_sum = 0.0f32;
+        for c in 0..num_cells {
+            if cfg.is_road.get(c).copied().unwrap_or(0) != 0 {
+                road_cnt += 1;
+                old_jam_sum += self.p_jam_next[c];
+            }
+        }
+        let old_p_jam_mean = if road_cnt > 0 {
+            old_jam_sum / (road_cnt as f32)
+        } else {
+            0.0
+        };
+        let had_non_jam_eve = self.eve_of_bottleneck_true && (old_p_jam_mean <= 0.18);
+        let had_non_jam_fragile = self.fragile_roads_true && (old_p_jam_mean <= 0.05);
+
+        let road_cost = |stays: f32| -> u8 {
+            if stays >= t_jam {
+                4
+            } else if stays >= t_busy {
+                2
+            } else {
+                1
+            }
+        };
+
+        let mut new_jam_sum = 0.0f32;
+        let mut any_high_jam = false;
+
+        for c in 0..num_cells {
+            if cfg.is_road.get(c).copied().unwrap_or(0) != 0 {
+                let old_est_risk = self.p_jam_next[c] * 180_000.0
+                    + self.p_busy_next[c] * 50_000.0
+                    + (self.expected_rival_stays[c] / eff_denom) * 25_000.0;
+                let status_risk =
+                    ((self.marginal_road_risk[c] as f32) - old_est_risk).clamp(0.0, 120_000.0);
+
+                let pb = mc.p_busy[c].clamp(0.0, 1.0);
+                let pj = mc.p_jam[c].clamp(0.0, 1.0);
+                self.p_busy_next[c] = pb;
+                self.p_jam_next[c] = pj;
+                self.expected_rival_stays[c] = mc.p50_stays[c].max(0.0);
+
+                let jam_pct = (pj * 100.0).round().clamp(0.0, 100.0) as u8;
+                self.scenarios[0].step_cost_x4[c] = road_cost(mc.p50_stays[c]);
+                self.scenarios[1].step_cost_x4[c] = road_cost(mc.p75_stays[c]);
+                self.scenarios[2].step_cost_x4[c] = road_cost(mc.p90_stays[c]);
+                self.scenarios[0].p_jam_pct[c] = jam_pct;
+                self.scenarios[1].p_jam_pct[c] = jam_pct;
+                self.scenarios[2].p_jam_pct[c] = jam_pct;
+
+                let prob_risk = pj * 180_000.0 + pb * 50_000.0;
+                let stay_risk = (mc.p75_stays[c].max(0.0) / players_f) * 25_000.0;
+                let total_r = (status_risk + prob_risk + stay_risk).clamp(0.0, 250_000.0);
+                self.marginal_road_risk[c] = total_r.round() as u64;
+
+                new_jam_sum += pj;
+                if pj >= 0.50 {
+                    any_high_jam = true;
+                }
+            } else {
+                self.p_busy_next[c] = 0.0;
+                self.p_jam_next[c] = 0.0;
+                self.marginal_road_risk[c] = 0;
+                if mc.scenarios[0].step_cost_x4[c] != 0 || self.scenarios[0].step_cost_x4[c] == 0 {
+                    self.scenarios[0].step_cost_x4[c] = mc.scenarios[0].step_cost_x4[c];
+                    self.scenarios[1].step_cost_x4[c] = mc.scenarios[1].step_cost_x4[c];
+                    self.scenarios[2].step_cost_x4[c] = mc.scenarios[2].step_cost_x4[c];
+                }
+                self.scenarios[0].p_jam_pct[c] = 0;
+                self.scenarios[1].p_jam_pct[c] = 0;
+                self.scenarios[2].p_jam_pct[c] = 0;
+            }
+        }
+
+        let p_jam_mean = if road_cnt > 0 {
+            new_jam_sum / (road_cnt as f32)
+        } else {
+            0.0
+        };
+        self.eve_of_bottleneck_true = had_non_jam_eve || p_jam_mean > 0.18 || any_high_jam;
+        self.fragile_roads_true = had_non_jam_fragile || p_jam_mean > 0.05;
+    }
+}
+
 pub struct IslandBridgePotential {
     pub w_tom: f64,
     pub num_islands: usize,

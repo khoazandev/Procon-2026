@@ -2,6 +2,7 @@
 
 pub mod arena;
 pub mod beam;
+pub mod gpu_mc;
 pub mod grid;
 pub mod http_client;
 pub mod json;
