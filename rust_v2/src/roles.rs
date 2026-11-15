@@ -179,7 +179,6 @@ pub fn allocate_fleet_roles(cfg: &MatchConfig, rollout_budget_ms: f64) -> Vec<i3
             let roles = roles_vec_from_tankers(na, tk_list);
             let mut agent_cells = cfg.agent_starts.clone();
             let mut agent_fuels = vec![cfg.fuel_limit; na];
-            let mut spot_stocks = cfg.spot_stock.clone();
             let mut match_chains = BitMask256::default();
             let mut daily_chains_sum = 0i32;
             let mut total_udons = 0i32;
@@ -193,7 +192,7 @@ pub fn allocate_fleet_roles(cfg: &MatchConfig, rollout_budget_ms: f64) -> Vec<i3
                 let seed_out = seed_day_fast(
                     cfg,
                     &road_state,
-                    &spot_stocks,
+                    &cfg.spot_stock,
                     &match_chains,
                     &roles,
                     &agent_cells,
@@ -207,7 +206,7 @@ pub fn allocate_fleet_roles(cfg: &MatchConfig, rollout_budget_ms: f64) -> Vec<i3
                     cfg,
                     &road_state,
                     prev_stays_scaled.as_deref(),
-                    &spot_stocks,
+                    &cfg.spot_stock,
                     &match_chains,
                     &roles,
                     &agent_cells,
@@ -234,7 +233,7 @@ pub fn allocate_fleet_roles(cfg: &MatchConfig, rollout_budget_ms: f64) -> Vec<i3
                     na,
                     &cfg.cell_spot,
                     &cfg.spot_chain,
-                    &spot_stocks,
+                    &cfg.spot_stock,
                     &roles,
                     &agent_cells,
                     &agent_fuels,
@@ -251,7 +250,7 @@ pub fn allocate_fleet_roles(cfg: &MatchConfig, rollout_budget_ms: f64) -> Vec<i3
                         na,
                         &cfg.cell_spot,
                         &cfg.spot_chain,
-                        &spot_stocks,
+                        &cfg.spot_stock,
                         &roles,
                         &agent_cells,
                         &agent_fuels,
@@ -270,7 +269,7 @@ pub fn allocate_fleet_roles(cfg: &MatchConfig, rollout_budget_ms: f64) -> Vec<i3
                         na,
                         &cfg.cell_spot,
                         &cfg.spot_chain,
-                        &spot_stocks,
+                        &cfg.spot_stock,
                         &roles,
                         &agent_cells,
                         &agent_fuels,
@@ -291,7 +290,6 @@ pub fn allocate_fleet_roles(cfg: &MatchConfig, rollout_budget_ms: f64) -> Vec<i3
 
                 agent_cells.copy_from_slice(&tr.end_cells[..na]);
                 agent_fuels.copy_from_slice(&tr.end_fuels[..na]);
-                spot_stocks = tr.end_spot_stocks;
                 match_chains.bitor_assign(&tr.daily_chain_mask);
                 daily_chains_sum += tr.daily_chains;
                 total_udons += tr.udons;
@@ -418,5 +416,48 @@ mod tests {
         assert_eq!(roles.iter().sum::<i32>(), 1);
         assert_eq!(roles[0], 0, "mountain-trapped agent 0 must not be chosen as tanker");
         assert_eq!(roles[1], 1, "fast road-connected agent 1 should be chosen as tanker");
+    }
+
+    #[test]
+    fn test_allocate_fleet_roles_replenishes_daily_stocks_across_days() {
+        // 1x9 PLAIN map (step_cost=2, fuel_cost=1), 2 agents (allowed_r = [0, 1]), 5 days,
+        // 4 spots (0, 3, 5, 8) all with stocks=1 and fuelLimits=12.
+        // Without daily replenishment, Day 1 depletes all stocks to 0 so Days 2..5 yield 0 for both
+        // r=0 and r=1, causing tie-breaker -r to wrongly select r=0 (0 tankers).
+        // With daily replenishment, r=0 has only 2*12=24 total fuel across 5 days (cannot sweep all 4
+        // spots on all 5 days), whereas r=1 sweeps 0<->8 (8 fuel/day) + EOD tanker refuel every day!
+        let raw = r#"{
+          "daySeconds": [30.0, 30.0, 30.0, 30.0, 30.0],
+          "daySteps": [40, 40, 40, 40, 40],
+          "fuelLimits": 12,
+          "players": 1,
+          "busyThreshold": 4,
+          "jammedThreshold": 8,
+          "agents": [4, 4],
+          "spots": [
+            {"pos": 0, "brand": 0, "stocks": 1},
+            {"pos": 3, "brand": 1, "stocks": 1},
+            {"pos": 5, "brand": 2, "stocks": 1},
+            {"pos": 8, "brand": 3, "stocks": 1}
+          ],
+          "map": {
+            "width": 9,
+            "height": 1,
+            "cells": [
+              [0, 0, 0, 0, 0, 0, 0, 0, 0]
+            ]
+          }
+        }"#;
+        let cfg = crate::wire::parse_match_config(&crate::json::parse_json(raw).unwrap()).unwrap();
+        assert_eq!(cfg.day_steps.len(), 5);
+        assert!(cfg.spot_stock.iter().all(|&s| s == 1));
+
+        let roles = allocate_fleet_roles(&cfg, 400.0);
+        assert_eq!(roles.len(), 2);
+        assert_eq!(
+            roles.iter().sum::<i32>(),
+            1,
+            "daily stock replenishment must allow r=1 tanker rollout to beat r=0 over 5 days"
+        );
     }
 }

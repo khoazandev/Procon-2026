@@ -2054,50 +2054,62 @@ pub fn stage2_free_fuel_boost(
         let start_c = prob.agent_cell[aid];
         let start_f = prob.agent_fuel[aid];
 
-        // Find earliest action-aligned refuel co-location t_ref >= 6 (or latest if multiple WAIT frames at same refuel)
-        let mut chosen_split: Option<(i32, Vec<(i32, i32)>, Vec<(i32, i32)>, i32)> = None;
-        for ts in 6..=max_ts {
-            let pc = tr0.trace_cells[ts][aid];
+        // Scan contiguous co-location intervals [t_a, t_b] on the same cell pc and pick the
+        // latest action-aligned step ts in each interval (avoids skipping mid-day refuels when
+        // patrol departs a step_cost >= 2 cell at t_ref while trace_cells[t_ref + 1] is still pc).
+        let mut aligned_intervals: Vec<(i32, Vec<(i32, i32)>, Vec<(i32, i32)>, i32)> = Vec::new();
+        let mut t_scan = 1usize;
+        while t_scan <= max_ts {
+            let pc = tr0.trace_cells[t_scan][aid];
             let has_tk = (0..prob.num_tankers)
-                .any(|ti| tr0.trace_cells[ts][prob.tanker_ids[ti]] == pc);
+                .any(|ti| tr0.trace_cells[t_scan][prob.tanker_ids[ti]] == pc);
             if !has_tk {
+                t_scan += 1;
                 continue;
             }
-            // Extend to end of contiguous co-location wait window on pc so prefix gets maximum step slack!
-            if ts < max_ts {
-                let pc_nxt = tr0.trace_cells[ts + 1][aid];
+            let t_a = t_scan;
+            let mut t_b = t_scan;
+            while t_b < max_ts {
+                let pc_nxt = tr0.trace_cells[t_b + 1][aid];
                 let tk_nxt = (0..prob.num_tankers)
-                    .any(|ti| tr0.trace_cells[ts + 1][prob.tanker_ids[ti]] == pc_nxt);
+                    .any(|ti| tr0.trace_cells[t_b + 1][prob.tanker_ids[ti]] == pc);
                 if pc_nxt == pc && tk_nxt {
-                    continue;
+                    t_b += 1;
+                } else {
+                    break;
                 }
             }
-            if let Some((pref, suff, c_ref)) =
-                split_actions_at_aligned_step(&prob.grid, start_c, &all_acts[aid], ts as i32)
-            {
-                // Ensure no earlier tanker co-location existed inside (0..ts) on a different cell that was needed for fuel
-                chosen_split = Some((ts as i32, pref, suff, c_ref));
-                break;
+            if t_b >= 6 {
+                for ts in (t_a.max(6)..=t_b).rev() {
+                    if let Some((pref, suff, c_ref)) =
+                        split_actions_at_aligned_step(&prob.grid, start_c, &all_acts[aid], ts as i32)
+                    {
+                        if c_ref == pc {
+                            aligned_intervals.push((ts as i32, pref, suff, c_ref));
+                            break;
+                        }
+                    }
+                }
             }
+            t_scan = t_b + 1;
         }
 
-        let Some((t_ref, orig_pref, suff_acts, cell_ref)) = chosen_split else {
+        if aligned_intervals.is_empty() {
             continue;
-        };
+        }
 
-        // Identify spots collected in orig_pref vs spots collected in suff_acts
-        let mut pref_spots: Vec<usize> = Vec::new();
-        let mut pref_mask = prob.agent_daily_coll[aid];
-        {
+        let extract_pref_spots = |orig_pref: &[(i32, i32)]| -> Vec<usize> {
+            let mut p_spots: Vec<usize> = Vec::new();
+            let mut p_mask = prob.agent_daily_coll[aid];
             let mut c_walk = start_c;
             let mut t_walk = 0i32;
             for (idx_a, &(k, v)) in orig_pref.iter().enumerate() {
                 if k == 1 {
                     if t_walk == 0 && v >= 1 {
                         let sp0 = prob.cell_spot[c_walk as usize];
-                        if sp0 >= 0 && !pref_mask.get(sp0) && tr0.agent_collected_spots[aid].get(sp0) {
-                            pref_mask.set(sp0);
-                            pref_spots.push(sp0 as usize);
+                        if sp0 >= 0 && !p_mask.get(sp0) && tr0.agent_collected_spots[aid].get(sp0) {
+                            p_mask.set(sp0);
+                            p_spots.push(sp0 as usize);
                         }
                     }
                     t_walk += v.max(1);
@@ -2106,9 +2118,9 @@ pub fn stage2_free_fuel_boost(
                     let sc = prob.grid.step_cost[cu] as i32;
                     if idx_a == 0 && t_walk == 0 && sc >= 2 {
                         let sp0 = prob.cell_spot[cu];
-                        if sp0 >= 0 && !pref_mask.get(sp0) && tr0.agent_collected_spots[aid].get(sp0) {
-                            pref_mask.set(sp0);
-                            pref_spots.push(sp0 as usize);
+                        if sp0 >= 0 && !p_mask.get(sp0) && tr0.agent_collected_spots[aid].get(sp0) {
+                            p_mask.set(sp0);
+                            p_spots.push(sp0 as usize);
                         }
                     }
                     let nb = prob.grid.neigh[cu][v as usize];
@@ -2118,20 +2130,38 @@ pub fn stage2_free_fuel_boost(
                     t_walk += sc;
                     c_walk = nb;
                     let sp = prob.cell_spot[c_walk as usize];
-                    if sp >= 0 && !pref_mask.get(sp) && tr0.agent_collected_spots[aid].get(sp) {
-                        pref_mask.set(sp);
-                        pref_spots.push(sp as usize);
+                    if sp >= 0 && !p_mask.get(sp) && tr0.agent_collected_spots[aid].get(sp) {
+                        p_mask.set(sp);
+                        p_spots.push(sp as usize);
                     }
+                }
+            }
+            p_spots
+        };
+
+        // Spots collected anywhere by this agent today must NOT be stolen into prefix
+        let mut forbidden = tr0.agent_collected_spots[aid];
+        forbidden.bitor_assign(&prob.agent_daily_coll[aid]);
+
+        let mut chosen: Option<(i32, Vec<(i32, i32)>, i32, Vec<usize>, i32, Vec<usize>)> = None;
+        let mut fallback_tight: Option<(i32, Vec<(i32, i32)>, i32, Vec<usize>, i32, Vec<usize>)> =
+            None;
+        for (t_cand, pref_cand, suff_cand, cref_cand) in aligned_intervals.into_iter().rev() {
+            let p_spots = extract_pref_spots(&pref_cand);
+            if let Some((s0, _, m0)) =
+                eval_prefix_tour_to_refuel(prob, start_c, start_f, t_cand, &p_spots, cref_cand)
+            {
+                if s0 < t_cand {
+                    chosen = Some((t_cand, suff_cand, cref_cand, p_spots, s0, m0));
+                    break;
+                } else if fallback_tight.is_none() && p_spots.len() >= 2 {
+                    fallback_tight = Some((t_cand, suff_cand, cref_cand, p_spots, s0, m0));
                 }
             }
         }
 
-        // Spots collected in suffix must NOT be stolen into prefix if agent wouldn't collect an extra total spot
-        let mut forbidden = tr0.agent_collected_spots[aid];
-        forbidden.bitor_assign(&prob.agent_daily_coll[aid]);
-
-        let Some((mut cur_s, _, mut cur_modes)) =
-            eval_prefix_tour_to_refuel(prob, start_c, start_f, t_ref, &pref_spots, cell_ref)
+        let Some((t_ref, suff_acts, cell_ref, mut pref_spots, mut cur_s, mut cur_modes)) =
+            chosen.or(fallback_tight)
         else {
             continue;
         };
@@ -2628,5 +2658,97 @@ mod tests {
         assert!(tr_boost.valid);
         assert_eq!(tr_boost.daily_chains, 2);
         assert_eq!(tr_boost.end_fuels[0], 100);
+    }
+
+    #[test]
+    fn test_stage2_free_fuel_boost_midday_refuel_immediate_depart_on_plain() {
+        // 5x2 all-PLAIN map (step_cost=2, fuel_cost=1).
+        // Patrol 0 starts at cell 0 (fuel=20), walks 0 -> 1 -> 2 (4 steps), waits 10 steps at PLAIN
+        // cell 2 alongside Tanker 1 (t=4..14), and IMMEDIATELY departs at t_ref=14 via MOVE(2 -> 3 -> 4)
+        // to harvest spot 0 at cell 4 while Tanker 1 stays at cell 2 all 30 steps.
+        // At t=15, Patrol 0 is mid-move [14, 16] so trace_cells[15][0] is STILL 2 alongside Tanker 1!
+        let raw = r#"{
+          "daySeconds": [30.0, 30.0],
+          "daySteps": [30, 90],
+          "fuelLimits": 100,
+          "players": 1,
+          "busyThreshold": 4,
+          "jammedThreshold": 8,
+          "agents": [0, 2],
+          "spots": [
+            {"pos": 4, "brand": 0, "stocks": 2},
+            {"pos": 5, "brand": 1, "stocks": 2}
+          ],
+          "map": {
+            "width": 5,
+            "height": 2,
+            "cells": [
+              [0, 0, 0, 0, 0],
+              [0, 0, 0, 0, 0]
+            ]
+          }
+        }"#;
+        let cfg = crate::wire::parse_match_config(&crate::json::parse_json(raw).unwrap()).unwrap();
+        let agent_types = [0, 1];
+        let agent_fuels = [20, 100];
+        let road_state = vec![0i32; cfg.num_cells];
+
+        let prob = SolverProblem::from_slices(
+            cfg.width,
+            cfg.height,
+            cfg.day_steps[0],
+            cfg.fuel_limit,
+            cfg.num_spots,
+            cfg.num_chains,
+            cfg.num_agents,
+            1,
+            2,
+            &cfg.terrain,
+            &road_state,
+            &cfg.cell_spot,
+            &cfg.spot_cell,
+            &cfg.spot_chain,
+            &cfg.spot_stock,
+            BitMask256::default(),
+            &agent_types,
+            &cfg.agent_starts,
+            &agent_fuels,
+            &[BitMask256::default(); 2],
+            &cfg.day_steps[1..],
+            None,
+            cfg.busy,
+            cfg.jammed,
+            cfg.players,
+            1,
+        );
+
+        let base_plan = pack_and_pad_plan(
+            &prob.grid,
+            2,
+            30,
+            &cfg.agent_starts,
+            &[
+                vec![(0, 2), (0, 2), (1, 10), (0, 2), (0, 2), (1, 12)],
+                vec![(1, 30)],
+            ],
+        )
+        .unwrap();
+
+        let tr_base = simulate_prob_trace(&prob, &base_plan);
+        assert!(tr_base.valid);
+        assert_eq!(tr_base.daily_chains, 1);
+        assert_eq!(tr_base.trace_cells[14][0], 2);
+        assert_eq!(
+            tr_base.trace_cells[15][0], 2,
+            "patrol must still be on PLAIN cell 2 at t=15 mid-move"
+        );
+
+        let boosted = stage2_free_fuel_boost(&prob, &base_plan, 30.0, 2026)
+            .expect("stage2 must align mid-day refuel at t_ref=14 and harvest free pre-refuel spot 1");
+        let tr_boost = simulate_prob_trace(&prob, &boosted);
+        assert!(tr_boost.valid);
+        assert_eq!(tr_boost.daily_chains, 2);
+        assert_eq!(tr_boost.end_cells[0], 4);
+        assert_eq!(tr_boost.end_fuels[0], 98);
     }
 }

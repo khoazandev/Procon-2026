@@ -39,9 +39,9 @@ struct LazySssp {
     dist_k: Box<[u32; MAX_CELLS]>,
     seen_gen: Box<[u32; MAX_CELLS]>,
     gen_id: u32,
-    pool_node: Box<[u16; HEAP_CAP]>,
-    pool_dist: Box<[u32; HEAP_CAP]>,
-    pool_next: Box<[i32; HEAP_CAP]>,
+    pool_node: Vec<u16>,
+    pool_dist: Vec<u32>,
+    pool_next: Vec<i32>,
 }
 
 impl LazySssp {
@@ -142,9 +142,9 @@ impl LazySssp {
             dist_k: box_arr::<u32, MAX_CELLS>(0),
             seen_gen: box_arr::<u32, MAX_CELLS>(0),
             gen_id: 0,
-            pool_node: box_arr::<u16, HEAP_CAP>(0),
-            pool_dist: box_arr::<u32, HEAP_CAP>(0),
-            pool_next: box_arr::<i32, HEAP_CAP>(0),
+            pool_node: vec![0u16; HEAP_CAP],
+            pool_dist: vec![0u32; HEAP_CAP],
+            pool_next: vec![0i32; HEAP_CAP],
         }
     }
 
@@ -189,9 +189,9 @@ impl LazySssp {
             let enter_d = &*self.enter_delta[eff_slot];
             let dist_k = &mut *self.dist_k;
             let seen_gen = &mut *self.seen_gen;
-            let pool_node = &mut *self.pool_node;
-            let pool_dist = &mut *self.pool_dist;
-            let pool_next = &mut *self.pool_next;
+            let pool_node = &mut self.pool_node;
+            let pool_dist = &mut self.pool_dist;
+            let pool_next = &mut self.pool_next;
             let val_sl = &mut self.slab_valid[base_off..base_off + n];
             let st_sl = &mut self.slab_steps[base_off..base_off + n];
             let fl_sl = &mut self.slab_fuel[base_off..base_off + n];
@@ -224,9 +224,10 @@ impl LazySssp {
 
                 let u = pool_node[eidx] as usize;
                 let top_d = pool_dist[eidx];
-                if top_d > dist_k[u] {
+                if top_d > dist_k[u] || val_sl[u] == 2 {
                     continue;
                 }
+                val_sl[u] = 2;
                 if eff_slot != 2 && is_tgt[u] != 0 {
                     rem_targets -= 1;
                     if rem_targets == 0 {
@@ -254,9 +255,12 @@ impl LazySssp {
                         continue;
                     }
                     let v = v_i as usize;
+                    let unvisited = seen_gen[v] != cur_gen;
+                    if !unvisited && val_sl[v] == 2 {
+                        continue;
+                    }
                     let ew = (u_base + enter_d[v]).clamp(1, 511) as u32;
                     let nd = top_d + ew;
-                    let unvisited = seen_gen[v] != cur_gen;
                     let cur_dk = dist_k[v];
                     if unvisited
                         || nd < cur_dk
@@ -270,6 +274,12 @@ impl LazySssp {
                         fl_sl[v] = nf;
                         pc_sl[v] = u as i16;
                         pd_sl[v] = (d - 1) as i8;
+                        if psz >= pool_node.len() {
+                            let new_cap = pool_node.len() * 2;
+                            pool_node.resize(new_cap, 0);
+                            pool_dist.resize(new_cap, 0);
+                            pool_next.resize(new_cap, 0);
+                        }
                         let b = (nd as usize) & 511;
                         pool_node[psz] = v as u16;
                         pool_dist[psz] = nd;
@@ -2065,5 +2075,61 @@ mod tests {
             assert!(tr.valid, "seed plan invalid for {:?}: err={}", style, tr.error_code);
             assert!(tr.daily_chains >= 15, "expected >=15 daily_chains, got {}", tr.daily_chains);
         }
+    }
+
+    #[test]
+    fn test_lazy_sssp_diamond_tie_break_reaches_distant_target() {
+        // 8x3 hex map where two paths from src=8 ((0,1) PLAIN) reach target mid=2 ((2,0) PLAIN spot)
+        // with identical composite key dist_k[2] = 515:
+        //   Upper (popped earlier at d=322): 8 -> 0 (MOUNTAIN spot: 128) -> 1 (MOUNTAIN: 194) -> 2 (193) = 515, (steps=8, fuel=5)
+        //   Lower (popped later at d=387):  8 -> 16 -> 17 -> 10 -> 2 (129+129+129+128) = 515, (steps=8, fuel=4)
+        // Lower path pushes node 2 a second time with strictly better fuel tie-break (4 < 5).
+        // Without settled-node tracking, popping node 2 twice decrements rem_targets (4 -> 2 -> 1 -> 0)
+        // prematurely before reaching far_spot=7 ((7,0) PLAIN spot at dist_k=1159).
+        let raw = r#"{
+          "daySeconds": [30.0],
+          "daySteps": [90],
+          "fuelLimits": 100,
+          "players": 1,
+          "busyThreshold": 4,
+          "jammedThreshold": 8,
+          "agents": [8],
+          "spots": [
+            {"pos": 0, "brand": 0, "stocks": 1},
+            {"pos": 2, "brand": 1, "stocks": 1},
+            {"pos": 7, "brand": 2, "stocks": 1}
+          ],
+          "map": {
+            "width": 8,
+            "height": 3,
+            "cells": [
+              [2, 2, 0, 0, 0, 0, 0, 0],
+              [0, 3, 0, 3, 3, 3, 3, 3],
+              [0, 0, 3, 3, 3, 3, 3, 3]
+            ]
+          }
+        }"#;
+        let cfg = crate::wire::parse_match_config(&crate::json::parse_json(raw).unwrap()).unwrap();
+        let road_state = vec![0i32; cfg.num_cells];
+        let mut sssp = LazySssp::new(
+            &cfg,
+            &road_state,
+            &cfg.spot_stock,
+            &cfg.agent_starts,
+            true,
+            0,
+            0,
+        );
+        assert_eq!(sssp.num_targets, 4);
+        assert_eq!(
+            sssp.dist(0, 8, 2),
+            (8, 4),
+            "equal-nd fuel tie-break must select lower PLAIN path (8 steps, 4 fuel)"
+        );
+        assert_eq!(
+            sssp.dist(0, 8, 7),
+            (18, 9),
+            "LazySssp must not exit prematurely on duplicate tie-break pop before distant target 7"
+        );
     }
 }
