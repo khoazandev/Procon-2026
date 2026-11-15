@@ -65,29 +65,24 @@ impl CrowdStateHistory {
         day_0idx: i32,
         road_state: &[i32],
         parsed_others: &[OpponentTeamObs],
-        _our_prev_road_stays: Option<&[i32]>,
+        our_prev_road_stays: Option<&[i32]>,
     ) {
         let fuel_limit = cfg.fuel_limit;
+        let prev_m_eff = self.m_eff.max(1.0);
 
         for obs in parsed_others {
             let tid = obs.team_id;
-            let idx = if let Some(pos) = self.teams.iter().position(|r| r.team_id == tid) {
-                pos
+            let (idx, was_seen) = if let Some(pos) = self.teams.iter().position(|r| r.team_id == tid) {
+                (pos, self.teams[pos].seen)
             } else {
                 let mut rec = OpponentTeamRecord::default();
                 rec.team_id = tid;
-                rec.num_agents = obs.agents.len().min(MAX_AGENTS);
-                for (k, ag) in obs.agents.iter().take(MAX_AGENTS).enumerate() {
-                    rec.prev_pos[k] = ag.pos;
-                    rec.prev_fuel[k] = ag.fuel;
-                }
-                rec.seen = true;
                 self.teams.push(rec);
-                self.teams.len() - 1
+                (self.teams.len() - 1, false)
             };
 
             let rec = &mut self.teams[idx];
-            if day_0idx > 0 && rec.seen {
+            if day_0idx > 0 && was_seen {
                 let na = obs.agents.len().min(MAX_AGENTS);
                 let prev_na = rec.num_agents;
 
@@ -145,29 +140,35 @@ impl CrowdStateHistory {
                     rec.prev_fuel[k] = ag.fuel;
                 }
             } else {
+                rec.is_active = true;
                 rec.num_agents = obs.agents.len().min(MAX_AGENTS);
                 for (k, ag) in obs.agents.iter().take(MAX_AGENTS).enumerate() {
                     rec.prev_pos[k] = ag.pos;
                     rec.prev_fuel[k] = ag.fuel;
+                    if ag.kind == Some(1) {
+                        rec.inferred_tanker_mask |= 1 << k;
+                    }
                 }
                 rec.seen = true;
             }
         }
 
-        let est_active = if parsed_others.is_empty() {
-            cfg.players as f32
-        } else {
+        let est_active = {
             let mut active_weight_sum = 0.0f32;
-            for obs in parsed_others {
-                if let Some(r) = self.teams.iter().find(|t| t.team_id == obs.team_id) {
+            let mut seen_cnt = 0usize;
+            for r in &self.teams {
+                if r.seen {
                     active_weight_sum += if r.is_active { 1.0 } else { 0.05 };
-                } else {
-                    active_weight_sum += 1.0;
+                    seen_cnt += 1;
                 }
             }
-            let active_ratio = active_weight_sum / (parsed_others.len() as f32);
-            let rival_cnt = (cfg.players - 1).max(0) as f32;
-            1.0 + rival_cnt * active_ratio
+            if seen_cnt > 0 {
+                let active_ratio = active_weight_sum / (seen_cnt as f32);
+                let rival_cnt = (cfg.players - 1).max(0) as f32;
+                1.0 + rival_cnt * active_ratio
+            } else {
+                cfg.players as f32
+            }
         };
 
         if day_0idx <= 1 || self.active_teams_ema <= 0.0 {
@@ -177,22 +178,60 @@ impl CrowdStateHistory {
         }
         self.m_eff = self.active_teams_ema.clamp(1.0, 64.0);
 
+        let num_cells = cfg.num_cells.min(MAX_CELLS);
         if self.has_prev {
-            let obs_congested = road_state.iter().filter(|&&s| s >= 1).count() as f32;
-            let pred_congested = (0..cfg.num_cells.min(MAX_CELLS))
+            let road_cnt = cfg
+                .is_road
+                .iter()
+                .take(num_cells)
+                .filter(|&&r| r != 0)
+                .count()
+                .max(1) as f32;
+            let obs_congested = road_state
+                .iter()
+                .take(num_cells)
+                .enumerate()
+                .filter(|&(c, &s)| cfg.is_road.get(c).copied().unwrap_or(0) != 0 && s >= 1)
+                .count() as f32;
+            let pred_congested = (0..num_cells)
                 .filter(|&c| {
-                    cfg.is_road.get(c).copied().unwrap_or(0) != 0
-                        && (self.prev_expected_rival_stays[c] / self.m_eff) >= cfg.busy as f32
+                    if cfg.is_road.get(c).copied().unwrap_or(0) == 0 {
+                        return false;
+                    }
+                    let our_s = our_prev_road_stays
+                        .and_then(|s| s.get(c))
+                        .copied()
+                        .unwrap_or(0) as f32;
+                    ((self.prev_expected_rival_stays[c] + our_s) / prev_m_eff) >= cfg.busy as f32
                 })
                 .count() as f32;
-            let diff = (obs_congested - pred_congested) / (cfg.num_cells as f32).max(1.0);
-            self.jam_drift_bias = 0.65 * self.jam_drift_bias + 0.35 * diff;
+            let diff = (obs_congested - pred_congested) / road_cnt;
+            self.jam_drift_bias = (0.65 * self.jam_drift_bias + 0.35 * diff).clamp(-1.0, 1.0);
         }
 
         for (c, &st) in road_state.iter().enumerate().take(MAX_CELLS) {
             self.prev_road_state[c] = st;
         }
+
+        let day_idx_usize = day_0idx.max(0) as usize;
+        let cur_ds = cfg.day_steps.get(day_idx_usize).copied().unwrap_or(60);
+        let eff_for_pred = (self.m_eff + self.jam_drift_bias * (cfg.players as f32)).clamp(1.0, 64.0);
+        let grid = GridInfo::new(cfg.width, cfg.height, &cfg.terrain, road_state);
+        self.prev_expected_rival_stays = compute_expected_rival_stays(
+            cfg,
+            &grid,
+            &cfg.spot_stock,
+            cur_ds,
+            eff_for_pred,
+            Some(&self.teams),
+        );
+
         self.has_prev = true;
+    }
+
+    pub fn record_expected_stays(&mut self, expected_stays: &[f32]) {
+        let n = expected_stays.len().min(MAX_CELLS);
+        self.prev_expected_rival_stays[..n].copy_from_slice(&expected_stays[..n]);
     }
 
     pub fn is_inferred_tanker(&self, team_id: i32, agent_idx: usize) -> bool {
@@ -391,8 +430,11 @@ struct SearchLabel {
     pruned: bool,
 }
 
+const PARETO_ARENA_CAP: usize = 32768;
+
 struct ParetoSearchWorkspace {
     label_arena: Vec<SearchLabel>,
+    arena_len: usize,
     bucket_head: [i32; 1024],
     queue_next: Vec<i32>,
     cell_labels: [[u32; MAX_PARETO_K]; MAX_CELLS],
@@ -405,9 +447,10 @@ struct ParetoSearchWorkspace {
 impl ParetoSearchWorkspace {
     fn new() -> Self {
         Self {
-            label_arena: Vec::with_capacity(8192),
+            label_arena: vec![SearchLabel::default(); PARETO_ARENA_CAP],
+            arena_len: 0,
             bucket_head: [-1; 1024],
-            queue_next: Vec::with_capacity(8192),
+            queue_next: vec![-1; PARETO_ARENA_CAP],
             cell_labels: [[0; MAX_PARETO_K]; MAX_CELLS],
             cell_label_cnt: [0; MAX_CELLS],
             min_fuel: [u16::MAX; MAX_CELLS],
@@ -416,13 +459,12 @@ impl ParetoSearchWorkspace {
         }
     }
 
-    fn reset(&mut self) {
-        self.label_arena.clear();
-        self.queue_next.clear();
+    fn reset(&mut self, num_cells: usize) {
+        self.arena_len = 0;
         let limit = (self.max_step_seen + 2).min(1024);
         self.bucket_head[..limit].fill(-1);
-        self.cell_label_cnt.fill(0);
-        self.min_fuel.fill(u16::MAX);
+        self.cell_label_cnt[..num_cells].fill(0);
+        self.min_fuel[..num_cells].fill(u16::MAX);
         self.max_step_seen = 0;
         self.queue_len = 0;
     }
@@ -432,6 +474,172 @@ impl ParetoSearchWorkspace {
 struct TransEdge {
     target: u16,
     prob: f32,
+}
+
+fn compute_expected_rival_stays(
+    cfg: &MatchConfig,
+    grid: &GridInfo,
+    spot_stocks: &[i32],
+    cur_ds: i32,
+    m_eff: f32,
+    teams: Option<&[OpponentTeamRecord]>,
+) -> [f32; MAX_CELLS] {
+    let num_cells = cfg.num_cells.min(MAX_CELLS);
+
+    let mut smooth_step_cost = [0u8; MAX_CELLS];
+    for c in 0..num_cells {
+        smooth_step_cost[c] = match cfg.terrain[c] {
+            0 => 2,
+            1 => 3,
+            3 => 1,
+            _ => 0,
+        };
+    }
+
+    let mut phi = [crate::grid::INF_DIST; MAX_CELLS];
+    let mut pq: std::collections::BinaryHeap<std::cmp::Reverse<(i32, usize)>> =
+        std::collections::BinaryHeap::new();
+
+    let mut has_active_spot = false;
+    for s in 0..cfg.num_spots {
+        if spot_stocks.get(s).copied().unwrap_or(0) > 0 {
+            has_active_spot = true;
+            let c_i32 = cfg.spot_cell[s];
+            if c_i32 >= 0 && (c_i32 as usize) < num_cells {
+                let c = c_i32 as usize;
+                phi[c] = 0;
+                pq.push(std::cmp::Reverse((0, c)));
+            }
+        }
+    }
+    if !has_active_spot {
+        for s in 0..cfg.num_spots {
+            let c_i32 = cfg.spot_cell[s];
+            if c_i32 >= 0 && (c_i32 as usize) < num_cells {
+                let c = c_i32 as usize;
+                phi[c] = 0;
+                pq.push(std::cmp::Reverse((0, c)));
+            }
+        }
+    }
+
+    while let Some(std::cmp::Reverse((d, u))) = pq.pop() {
+        if d > phi[u] {
+            continue;
+        }
+        for dir in 0..6 {
+            let nxt = grid.neigh[u][dir];
+            if nxt >= 0 {
+                let v = nxt as usize;
+                if grid.is_pond[v] == 0 {
+                    let nd = d + smooth_step_cost[v] as i32;
+                    if nd < phi[v] {
+                        phi[v] = nd;
+                        pq.push(std::cmp::Reverse((nd, v)));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut trans_edges = [[TransEdge::default(); 6]; MAX_CELLS];
+    let mut trans_cnt = [0u8; MAX_CELLS];
+
+    for u in 0..num_cells {
+        if grid.is_pond[u] != 0 {
+            continue;
+        }
+        let mut down_neighs = [0usize; 6];
+        let mut down_weights = [0.0f32; 6];
+        let mut cnt = 0;
+        let mut weight_sum = 0.0f32;
+
+        for dir in 0..6 {
+            let nxt = grid.neigh[u][dir];
+            if nxt >= 0 {
+                let v = nxt as usize;
+                if grid.is_pond[v] == 0 && phi[v] < phi[u] {
+                    let diff = (phi[u] - phi[v]) as f32;
+                    let w = (-0.8 * (smooth_step_cost[v] as f32 - diff)).exp();
+                    down_neighs[cnt] = v;
+                    down_weights[cnt] = w;
+                    weight_sum += w;
+                    cnt += 1;
+                }
+            }
+        }
+
+        if cnt > 0 && weight_sum > 1e-6 {
+            trans_cnt[u] = cnt as u8;
+            for i in 0..cnt {
+                trans_edges[u][i] = TransEdge {
+                    target: down_neighs[i] as u16,
+                    prob: down_weights[i] / weight_sum,
+                };
+            }
+        }
+    }
+
+    let mut mass = [0.0f32; MAX_CELLS];
+    let mut inject_positions = Vec::new();
+    if let Some(team_list) = teams {
+        for team in team_list {
+            if team.seen && team.is_active {
+                for k in 0..team.num_agents {
+                    let p = team.prev_pos[k];
+                    if p >= 0 && (p as usize) < num_cells {
+                        inject_positions.push(p as usize);
+                    }
+                }
+            }
+        }
+    }
+    if inject_positions.is_empty() {
+        for &s in &cfg.agent_starts {
+            if s >= 0 && (s as usize) < num_cells {
+                inject_positions.push(s as usize);
+            }
+        }
+    }
+
+    let rival_teams = (m_eff - 1.0).max(0.0);
+    let mass_per_agent = if !inject_positions.is_empty() {
+        (rival_teams * (cfg.num_agents as f32)) / (inject_positions.len() as f32)
+    } else {
+        0.0
+    };
+    for &pos in &inject_positions {
+        mass[pos] += mass_per_agent;
+    }
+
+    let hops = ((cur_ds / 3) as usize).clamp(6, 24);
+    let mut expected_rival_stays = [0.0f32; MAX_CELLS];
+
+    for _ in 0..hops {
+        let mut next_mass = [0.0f32; MAX_CELLS];
+        for u in 0..num_cells {
+            let m = mass[u];
+            if m <= 1e-5 {
+                continue;
+            }
+            if cfg.is_road[u] != 0 {
+                expected_rival_stays[u] += m * 0.8;
+            }
+
+            let num_t = trans_cnt[u] as usize;
+            if num_t > 0 {
+                for i in 0..num_t {
+                    let edge = trans_edges[u][i];
+                    next_mass[edge.target as usize] += m * edge.prob;
+                }
+            } else {
+                next_mass[u] += m * 0.3;
+            }
+        }
+        mass = next_mass;
+    }
+
+    expected_rival_stays
 }
 
 impl DayRepresentation {
@@ -454,7 +662,10 @@ impl DayRepresentation {
             .map(|h| h.active_teams_estimate())
             .unwrap_or(cfg.players as f32);
         let m_eff = crowd_hist
-            .map(|h| h.m_eff)
+            .map(|h| {
+                let drift_adj = h.jam_drift_bias * (cfg.players as f32);
+                (h.m_eff + drift_adj).clamp(1.0, 64.0)
+            })
             .unwrap_or(m_active)
             .clamp(1.0, 64.0);
 
@@ -472,163 +683,14 @@ impl DayRepresentation {
                 .clamp(0.35, 3.20)
         };
 
-        // Smooth step cost for DAG potential
-        let mut smooth_step_cost = [0u8; MAX_CELLS];
-        for c in 0..num_cells {
-            let t = cfg.terrain[c];
-            smooth_step_cost[c] = match t {
-                0 => 2,
-                1 => 3,
-                3 => 1,
-                _ => 0,
-            };
-        }
-
-        // Multi-source Dijkstra to compute phi[c] (smooth steps to nearest active spot)
-        let mut phi = [crate::grid::INF_DIST; MAX_CELLS];
-        let mut pq: std::collections::BinaryHeap<std::cmp::Reverse<(i32, usize)>> =
-            std::collections::BinaryHeap::new();
-
-        let mut has_active_spot = false;
-        for s in 0..cfg.num_spots {
-            let st = spot_stocks.get(s).copied().unwrap_or(0);
-            if st > 0 {
-                has_active_spot = true;
-                let c = cfg.spot_cell[s] as usize;
-                if c < num_cells {
-                    phi[c] = 0;
-                    pq.push(std::cmp::Reverse((0, c)));
-                }
-            }
-        }
-        if !has_active_spot {
-            for s in 0..cfg.num_spots {
-                let c = cfg.spot_cell[s] as usize;
-                if c < num_cells {
-                    phi[c] = 0;
-                    pq.push(std::cmp::Reverse((0, c)));
-                }
-            }
-        }
-
-        while let Some(std::cmp::Reverse((d, u))) = pq.pop() {
-            if d > phi[u] {
-                continue;
-            }
-            for dir in 0..6 {
-                let nxt = grid.neigh[u][dir];
-                if nxt >= 0 {
-                    let v = nxt as usize;
-                    if grid.is_pond[v] == 0 {
-                        let cost = smooth_step_cost[v] as i32;
-                        let nd = d + cost;
-                        if nd < phi[v] {
-                            phi[v] = nd;
-                            pq.push(std::cmp::Reverse((nd, v)));
-                        }
-                    }
-                }
-            }
-        }
-
-        // Precompute down-gradient transition probabilities once (avoids 100k exp() calls in hop loop)
-        let mut trans_edges = [[TransEdge::default(); 6]; MAX_CELLS];
-        let mut trans_cnt = [0u8; MAX_CELLS];
-
-        for u in 0..num_cells {
-            if grid.is_pond[u] != 0 {
-                continue;
-            }
-            let mut down_neighs = [0usize; 6];
-            let mut down_weights = [0.0f32; 6];
-            let mut cnt = 0;
-            let mut weight_sum = 0.0f32;
-
-            for dir in 0..6 {
-                let nxt = grid.neigh[u][dir];
-                if nxt >= 0 {
-                    let v = nxt as usize;
-                    if grid.is_pond[v] == 0 && phi[v] < phi[u] {
-                        let diff = (phi[u] - phi[v]) as f32;
-                        let w = (-0.8 * (smooth_step_cost[v] as f32 - diff)).exp();
-                        down_neighs[cnt] = v;
-                        down_weights[cnt] = w;
-                        weight_sum += w;
-                        cnt += 1;
-                    }
-                }
-            }
-
-            if cnt > 0 && weight_sum > 1e-6 {
-                trans_cnt[u] = cnt as u8;
-                for i in 0..cnt {
-                    trans_edges[u][i] = TransEdge {
-                        target: down_neighs[i] as u16,
-                        prob: down_weights[i] / weight_sum,
-                    };
-                }
-            }
-        }
-
-        // Propagate rival mass
-        let mut mass = [0.0f32; MAX_CELLS];
-        let mut inject_positions = Vec::new();
-        if let Some(hist) = crowd_hist {
-            for team in &hist.teams {
-                if team.seen && team.is_active {
-                    for k in 0..team.num_agents {
-                        let p = team.prev_pos[k];
-                        if p >= 0 && (p as usize) < num_cells {
-                            inject_positions.push(p as usize);
-                        }
-                    }
-                }
-            }
-        }
-        if inject_positions.is_empty() {
-            for &s in &cfg.agent_starts {
-                if s >= 0 && (s as usize) < num_cells {
-                    inject_positions.push(s as usize);
-                }
-            }
-        }
-
-        let rival_teams = (m_eff - 1.0).max(0.0);
-        let mass_per_agent = if !inject_positions.is_empty() {
-            (rival_teams * (cfg.num_agents as f32)) / (inject_positions.len() as f32)
-        } else {
-            0.0
-        };
-        for &pos in &inject_positions {
-            mass[pos] += mass_per_agent;
-        }
-
-        let hops = ((cur_ds / 3) as usize).clamp(6, 24);
-        let mut expected_rival_stays = [0.0f32; MAX_CELLS];
-
-        for _ in 0..hops {
-            let mut next_mass = [0.0f32; MAX_CELLS];
-            for u in 0..num_cells {
-                let m = mass[u];
-                if m <= 1e-5 {
-                    continue;
-                }
-                if cfg.is_road[u] != 0 {
-                    expected_rival_stays[u] += m * 0.8;
-                }
-
-                let num_t = trans_cnt[u] as usize;
-                if num_t > 0 {
-                    for i in 0..num_t {
-                        let edge = trans_edges[u][i];
-                        next_mass[edge.target as usize] += m * edge.prob;
-                    }
-                } else {
-                    next_mass[u] += m * 0.3;
-                }
-            }
-            mass = next_mass;
-        }
+        let expected_rival_stays = compute_expected_rival_stays(
+            cfg,
+            &grid,
+            spot_stocks,
+            cur_ds,
+            m_eff,
+            crowd_hist.map(|h| h.teams.as_slice()),
+        );
 
         let mut p_busy_next = [0.0f32; MAX_CELLS];
         let mut p_jam_next = [0.0f32; MAX_CELLS];
@@ -823,18 +885,21 @@ impl DayRepresentation {
                 }
             }
             for s in 0..cfg.num_spots {
-                let c = cfg.spot_cell[s] as usize;
-                if c < num_cells && cell_island[c] < 0 {
-                    cell_island[c] = 0;
+                let c_i32 = cfg.spot_cell[s];
+                if c_i32 >= 0 && (c_i32 as usize) < num_cells {
+                    let c = c_i32 as usize;
+                    if cell_island[c] < 0 {
+                        cell_island[c] = 0;
+                    }
                 }
             }
         }
 
         let mut island_chain_mask = [BitMask256::default(); 32];
         for s in 0..cfg.num_spots {
-            let c = cfg.spot_cell[s] as usize;
-            if c < num_cells {
-                let isl = cell_island[c];
+            let c_i32 = cfg.spot_cell[s];
+            if c_i32 >= 0 && (c_i32 as usize) < num_cells {
+                let isl = cell_island[c_i32 as usize];
                 if isl >= 0 && (isl as usize) < 32 {
                     island_chain_mask[isl as usize].set(cfg.spot_chain[s]);
                 }
@@ -845,9 +910,9 @@ impl DayRepresentation {
         for s in 0..cfg.num_spots {
             let st = spot_stocks.get(s).copied().unwrap_or(0);
             if st > 0 {
-                let ch = cfg.spot_chain[s] as usize;
-                if ch < MAX_CHAINS {
-                    brand_counts[ch] += 1;
+                let ch_i32 = cfg.spot_chain[s];
+                if ch_i32 >= 0 && (ch_i32 as usize) < MAX_CHAINS {
+                    brand_counts[ch_i32 as usize] += 1;
                 }
             }
         }
@@ -859,9 +924,10 @@ impl DayRepresentation {
         }
 
         let mut spot_jam_safety = [0u16; MAX_SPOTS];
-        for s in 0..cfg.num_spots {
-            let c = cfg.spot_cell[s] as usize;
-            if c < num_cells {
+        for s in 0..cfg.num_spots.min(MAX_SPOTS) {
+            let c_i32 = cfg.spot_cell[s];
+            if c_i32 >= 0 && (c_i32 as usize) < num_cells {
+                let c = c_i32 as usize;
                 let mut safe_cnt = 0u16;
                 for dir in 0..6 {
                     let nxt = grid.neigh[c][dir];
@@ -877,7 +943,7 @@ impl DayRepresentation {
         }
 
         let mut spot_bridge_potential = [0i64; MAX_SPOTS];
-        for s in 0..cfg.num_spots {
+        for s in 0..cfg.num_spots.min(MAX_SPOTS) {
             let st = spot_stocks.get(s).copied().unwrap_or(0);
             let mut pot = (st as i64) * 100;
             let ch = cfg.spot_chain[s];
@@ -942,54 +1008,44 @@ impl DayRepresentation {
         // Build MacroParetoGraph
         let mut num_nodes = 0usize;
         let mut node_cells = [0i32; MAX_PARETO_NODES];
-        let mut spot_to_node = [0u16; MAX_SPOTS];
-        let mut agent_to_node = [0u16; MAX_AGENTS];
-        let mut relay_to_node = [0u16; 16];
+        let mut spot_to_node = [u16::MAX; MAX_SPOTS];
+        let mut agent_to_node = [u16::MAX; MAX_AGENTS];
+        let mut relay_to_node = [u16::MAX; 16];
         let mut cell_to_node = vec![-1i16; num_cells];
 
-        for s in 0..cfg.num_spots {
-            let c = cfg.spot_cell[s] as usize;
-            if c < num_cells {
-                if cell_to_node[c] < 0 {
-                    let n = num_nodes;
-                    node_cells[n] = c as i32;
-                    cell_to_node[c] = n as i16;
-                    spot_to_node[s] = n as u16;
-                    num_nodes += 1;
-                } else {
-                    spot_to_node[s] = cell_to_node[c] as u16;
+        let mut register_node = |c_i32: i32| -> u16 {
+            if c_i32 >= 0 && (c_i32 as usize) < num_cells {
+                let c = c_i32 as usize;
+                if cell_to_node[c] >= 0 {
+                    return cell_to_node[c] as u16;
                 }
+                if num_nodes < MAX_PARETO_NODES {
+                    let n = num_nodes;
+                    node_cells[n] = c_i32;
+                    cell_to_node[c] = n as i16;
+                    num_nodes += 1;
+                    return n as u16;
+                }
+            }
+            u16::MAX
+        };
+
+        for s in 0..cfg.num_spots {
+            let node = register_node(cfg.spot_cell[s]);
+            if s < MAX_SPOTS {
+                spot_to_node[s] = node;
             }
         }
 
         for (a, &c_i32) in agent_cells.iter().enumerate().take(cfg.num_agents) {
-            let c = c_i32 as usize;
-            if c < num_cells {
-                if cell_to_node[c] < 0 {
-                    let n = num_nodes;
-                    node_cells[n] = c as i32;
-                    cell_to_node[c] = n as i16;
-                    agent_to_node[a] = n as u16;
-                    num_nodes += 1;
-                } else {
-                    agent_to_node[a] = cell_to_node[c] as u16;
-                }
+            let node = register_node(c_i32);
+            if a < MAX_AGENTS {
+                agent_to_node[a] = node;
             }
         }
 
-        for r in 0..potential.bridge_relay_cnt {
-            let c = potential.bridge_relays[r] as usize;
-            if c < num_cells {
-                if cell_to_node[c] < 0 {
-                    let n = num_nodes;
-                    node_cells[n] = c as i32;
-                    cell_to_node[c] = n as i16;
-                    relay_to_node[r] = n as u16;
-                    num_nodes += 1;
-                } else {
-                    relay_to_node[r] = cell_to_node[c] as u16;
-                }
-            }
+        for r in 0..potential.bridge_relay_cnt.min(16) {
+            relay_to_node[r] = register_node(potential.bridge_relays[r]);
         }
 
         let total_pairs = num_nodes * num_nodes;
@@ -1005,9 +1061,13 @@ impl DayRepresentation {
 
         for u in 0..num_nodes {
             let src_cell = node_cells[u] as usize;
-            ws.reset();
+            ws.reset(num_cells);
 
-            let root_label = SearchLabel {
+            let arena = &mut ws.label_arena[..];
+            let q_next = &mut ws.queue_next[..];
+            let p_jam_s0 = &crowd.scenarios[0].p_jam_pct;
+
+            arena[0] = SearchLabel {
                 cell: src_cell as u16,
                 steps: 0,
                 fuel: 0,
@@ -1017,11 +1077,11 @@ impl DayRepresentation {
                 dir_from_prev: 255,
                 pruned: false,
             };
-            ws.label_arena.push(root_label);
+            q_next[0] = -1;
+            ws.arena_len = 1;
             ws.cell_labels[src_cell][0] = 0;
             ws.cell_label_cnt[src_cell] = 1;
             ws.min_fuel[src_cell] = 0;
-            ws.queue_next.push(-1);
             ws.bucket_head[0] = 0;
             ws.queue_len = 1;
 
@@ -1032,10 +1092,10 @@ impl DayRepresentation {
                 }
                 while ws.bucket_head[cur_step] != -1 {
                     let cur_idx = ws.bucket_head[cur_step] as usize;
-                    ws.bucket_head[cur_step] = ws.queue_next[cur_idx];
+                    ws.bucket_head[cur_step] = q_next[cur_idx];
                     ws.queue_len -= 1;
 
-                    let cur_lab = ws.label_arena[cur_idx];
+                    let cur_lab = arena[cur_idx];
                     if cur_lab.pruned {
                         continue;
                     }
@@ -1057,13 +1117,11 @@ impl DayRepresentation {
                         }
                         let nid = nxt as usize;
 
-                        // Fast O(1) filter against existing minimum fuel
-                        if cand_fuel > ws.min_fuel[nid] {
+                        if cand_fuel > ws.min_fuel[nid] || ws.arena_len >= PARETO_ARENA_CAP {
                             continue;
                         }
 
-                        let cand_jam =
-                            cur_lab.jam_exposure + crowd.scenarios[0].p_jam_pct[nid] as u16;
+                        let cand_jam = cur_lab.jam_exposure + p_jam_s0[nid] as u16;
                         let cand_stays =
                             cur_lab.road_stays + if grid.is_road[nid] != 0 { 1 } else { 0 };
 
@@ -1071,14 +1129,12 @@ impl DayRepresentation {
 
                         if cand_fuel < ws.min_fuel[nid] {
                             ws.min_fuel[nid] = cand_fuel;
-                            // Check if last label had same steps
                             if k > 0 {
                                 let last_idx = ws.cell_labels[nid][k - 1] as usize;
-                                let last = &ws.label_arena[last_idx];
-                                if last.steps == cand_steps {
-                                    ws.label_arena[last_idx].pruned = true;
-                                    let new_idx = ws.label_arena.len() as u32;
-                                    ws.label_arena.push(SearchLabel {
+                                if arena[last_idx].steps == cand_steps {
+                                    arena[last_idx].pruned = true;
+                                    let new_idx = ws.arena_len;
+                                    arena[new_idx] = SearchLabel {
                                         cell: nid as u16,
                                         steps: cand_steps,
                                         fuel: cand_fuel,
@@ -1087,10 +1143,11 @@ impl DayRepresentation {
                                         prev_label: cur_idx as u32,
                                         dir_from_prev: dir as u8,
                                         pruned: false,
-                                    });
-                                    ws.cell_labels[nid][k - 1] = new_idx;
-                                    ws.queue_next.push(ws.bucket_head[cand_steps as usize]);
+                                    };
+                                    q_next[new_idx] = ws.bucket_head[cand_steps as usize];
                                     ws.bucket_head[cand_steps as usize] = new_idx as i32;
+                                    ws.cell_labels[nid][k - 1] = new_idx as u32;
+                                    ws.arena_len = new_idx + 1;
                                     ws.queue_len += 1;
                                     if (cand_steps as usize) > ws.max_step_seen {
                                         ws.max_step_seen = cand_steps as usize;
@@ -1099,8 +1156,8 @@ impl DayRepresentation {
                                 }
                             }
                             if k < MAX_PARETO_K {
-                                let new_idx = ws.label_arena.len() as u32;
-                                ws.label_arena.push(SearchLabel {
+                                let new_idx = ws.arena_len;
+                                arena[new_idx] = SearchLabel {
                                     cell: nid as u16,
                                     steps: cand_steps,
                                     fuel: cand_fuel,
@@ -1109,11 +1166,12 @@ impl DayRepresentation {
                                     prev_label: cur_idx as u32,
                                     dir_from_prev: dir as u8,
                                     pruned: false,
-                                });
-                                ws.cell_labels[nid][k] = new_idx;
-                                ws.cell_label_cnt[nid] += 1;
-                                ws.queue_next.push(ws.bucket_head[cand_steps as usize]);
+                                };
+                                q_next[new_idx] = ws.bucket_head[cand_steps as usize];
                                 ws.bucket_head[cand_steps as usize] = new_idx as i32;
+                                ws.cell_labels[nid][k] = new_idx as u32;
+                                ws.cell_label_cnt[nid] += 1;
+                                ws.arena_len = new_idx + 1;
                                 ws.queue_len += 1;
                                 if (cand_steps as usize) > ws.max_step_seen {
                                     ws.max_step_seen = cand_steps as usize;
@@ -1127,7 +1185,7 @@ impl DayRepresentation {
                         let mut dominated = false;
                         for i in 0..k {
                             let exist_idx = ws.cell_labels[nid][i] as usize;
-                            let exist = &ws.label_arena[exist_idx];
+                            let exist = &arena[exist_idx];
                             if exist.steps == cand_steps && exist.fuel == cand_fuel {
                                 if cand_jam < exist.jam_exposure {
                                     replace_idx = Some(i);
@@ -1143,9 +1201,9 @@ impl DayRepresentation {
 
                         if let Some(r_slot) = replace_idx {
                             let old_idx = ws.cell_labels[nid][r_slot] as usize;
-                            ws.label_arena[old_idx].pruned = true;
-                            let new_idx = ws.label_arena.len() as u32;
-                            ws.label_arena.push(SearchLabel {
+                            arena[old_idx].pruned = true;
+                            let new_idx = ws.arena_len;
+                            arena[new_idx] = SearchLabel {
                                 cell: nid as u16,
                                 steps: cand_steps,
                                 fuel: cand_fuel,
@@ -1154,10 +1212,11 @@ impl DayRepresentation {
                                 prev_label: cur_idx as u32,
                                 dir_from_prev: dir as u8,
                                 pruned: false,
-                            });
-                            ws.cell_labels[nid][r_slot] = new_idx;
-                            ws.queue_next.push(ws.bucket_head[cand_steps as usize]);
+                            };
+                            q_next[new_idx] = ws.bucket_head[cand_steps as usize];
                             ws.bucket_head[cand_steps as usize] = new_idx as i32;
+                            ws.cell_labels[nid][r_slot] = new_idx as u32;
+                            ws.arena_len = new_idx + 1;
                             ws.queue_len += 1;
                             if (cand_steps as usize) > ws.max_step_seen {
                                 ws.max_step_seen = cand_steps as usize;
@@ -1167,6 +1226,8 @@ impl DayRepresentation {
                 }
             }
 
+            let arcs_slice = &mut arcs[..];
+            let arc_cnt_slice = &mut arc_cnt[..];
             for v in 0..num_nodes {
                 if u == v {
                     continue;
@@ -1180,7 +1241,7 @@ impl DayRepresentation {
                 let mut active = [SearchLabel::default(); MAX_PARETO_K];
                 let mut active_cnt = 0;
                 for i in 0..cnt {
-                    let lab = ws.label_arena[ws.cell_labels[dst_cell][i] as usize];
+                    let lab = arena[ws.cell_labels[dst_cell][i] as usize];
                     if !lab.pruned {
                         active[active_cnt] = lab;
                         active_cnt += 1;
@@ -1206,7 +1267,7 @@ impl DayRepresentation {
                     while curr_lab.prev_label != u32::MAX && d_len < 1024 {
                         scratch_dirs[d_len] = curr_lab.dir_from_prev;
                         d_len += 1;
-                        curr_lab = ws.label_arena[curr_lab.prev_label as usize];
+                        curr_lab = arena[curr_lab.prev_label as usize];
                     }
 
                     let dir_offset = dir_pool.len() as u32;
@@ -1214,7 +1275,7 @@ impl DayRepresentation {
                     scratch_dirs[..d_len].reverse();
                     dir_pool.extend_from_slice(&scratch_dirs[..d_len]);
 
-                    let arc = MacroArc {
+                    arcs_slice[pair_idx][arc_slot] = MacroArc {
                         steps: lab.steps,
                         fuel: lab.fuel,
                         jam_exposure: lab.jam_exposure,
@@ -1223,10 +1284,9 @@ impl DayRepresentation {
                         dir_len,
                         flags: 0,
                     };
-                    arcs[pair_idx][arc_slot] = arc;
                     arc_slot += 1;
                 }
-                arc_cnt[pair_idx] = arc_slot as u8;
+                arc_cnt_slice[pair_idx] = arc_slot as u8;
             }
         }
 
@@ -1254,7 +1314,7 @@ mod tests {
     use super::*;
     use crate::grid::{BitMask256, GridInfo};
     use crate::json::parse_json;
-    use crate::wire::{parse_day_info, parse_match_config, parse_others, MatchConfig};
+    use crate::wire::{parse_day_info, parse_match_config, parse_others, MatchConfig, OpponentAgentObs};
 
     fn make_synthetic_corridor_cfg() -> MatchConfig {
         // 6x5 grid (wire terrain: 0=PLAIN[2s,1f], 1=ROAD[1s,2f], 2=MOUNTAIN[3s,2f], 3=POND).
@@ -1346,6 +1406,134 @@ mod tests {
         let max_risk = repr.crowd.marginal_road_risk[..cfg.num_cells].iter().copied().max().unwrap_or(0);
         assert!(max_risk > 0, "20-player marginal_road_risk must NOT be zeroed out");
         assert!(repr.potential.w_tom > 1.0, "w_tom={} should boost positioning before 180-step Day 3", repr.potential.w_tom);
+
+        // Finding 2: Verify prev_expected_rival_stays is populated by update and jam_drift_bias calibrates m_eff
+        assert!(
+            hist.prev_expected_rival_stays.iter().any(|&v| v > 0.0),
+            "prev_expected_rival_stays must be populated after update even when agents stand on plain cells"
+        );
+        assert!(
+            hist.jam_drift_bias > 0.0,
+            "unexpected Day 1 road congestion must produce positive jam_drift_bias, got {}",
+            hist.jam_drift_bias
+        );
+        assert!(
+            repr.crowd.m_eff > hist.m_eff,
+            "DayRepresentation::build must consume positive jam_drift_bias to calibrate m_eff upward ({} vs {})",
+            repr.crowd.m_eff,
+            hist.m_eff
+        );
+
+        // Verify record_expected_stays + negative drift reduces calibrated m_eff
+        let mut high_stays = [0.0f32; MAX_CELLS];
+        high_stays[1] = 200.0;
+        high_stays[2] = 200.0;
+        high_stays[3] = 200.0;
+        high_stays[4] = 200.0;
+        hist.record_expected_stays(&high_stays);
+        assert_eq!(hist.prev_expected_rival_stays[1], 200.0);
+
+        // Finding 1: Verify first-time observation on day_0idx = 2 keeps newly observed team active
+        let mid_match_obs = vec![OpponentTeamObs {
+            team_id: 5,
+            agents: vec![OpponentAgentObs { pos: 0, fuel: 80, kind: None }],
+        }];
+        let empty_rs = vec![0i32; cfg.num_cells];
+        hist.update(&cfg, 2, &empty_rs, &mid_match_obs, None);
+        assert!(
+            hist.teams.iter().find(|t| t.team_id == 5).unwrap().is_active,
+            "Newly observed team on day_0idx = 2 must stay active on first observation"
+        );
+        assert!(
+            hist.jam_drift_bias < 0.0,
+            "zero observed congestion after high predicted stays must shift jam_drift_bias negative, got {}",
+            hist.jam_drift_bias
+        );
+        let repr_neg = DayRepresentation::build(
+            &cfg,
+            &empty_rs,
+            None,
+            &cfg.spot_stock,
+            &BitMask256::default(),
+            &[0, 1],
+            &[5, 24],
+            3,
+            Some(&hist),
+        );
+        assert!(
+            repr_neg.crowd.m_eff < hist.m_eff,
+            "negative jam_drift_bias must calibrate m_eff downward ({} vs {})",
+            repr_neg.crowd.m_eff,
+            hist.m_eff
+        );
+
+        // Subsequent stationary full-fuel observation of team 5 on day_0idx = 3 marks it AFK
+        hist.update(&cfg, 3, &empty_rs, &mid_match_obs, None);
+        assert!(
+            !hist.teams.iter().find(|t| t.team_id == 5).unwrap().is_active,
+            "Previously seen team remaining unmoved with full fuel on day_0idx = 3 must be marked AFK"
+        );
+    }
+
+    #[test]
+    fn test_macro_pareto_graph_guards_negative_cells_and_max_pareto_nodes() {
+        let mut cfg = make_synthetic_corridor_cfg();
+        let rs = vec![0i32; cfg.num_cells];
+
+        // 1. Negative agent_cells and negative spot_cell must never wrap around as usize or panic
+        cfg.spot_cell[1] = -1;
+        let repr_neg = DayRepresentation::build(
+            &cfg,
+            &rs,
+            None,
+            &cfg.spot_stock,
+            &BitMask256::default(),
+            &[0, 0],
+            &[-1, 24],
+            1,
+            None,
+        );
+        assert_eq!(repr_neg.pareto.spot_to_node[1], u16::MAX);
+        assert_eq!(repr_neg.pareto.agent_to_node[0], u16::MAX);
+        assert!(repr_neg
+            .pareto
+            .arcs_between(repr_neg.pareto.agent_to_node[0] as usize, 0)
+            .is_empty());
+
+        // 2. Exceeding MAX_PARETO_NODES (270 spots + 8 agents + 16 relays = 294 > 280) caps cleanly at 280
+        let mut big = make_synthetic_corridor_cfg();
+        big.width = 20;
+        big.height = 20;
+        big.num_cells = 400;
+        big.terrain = vec![0i32; 400];
+        big.is_road = vec![0u8; 400];
+        big.cell_spot = vec![-1i32; 400];
+        big.num_spots = 270;
+        big.spot_cell = (0..270).collect();
+        for s in 0..270 {
+            big.cell_spot[s] = s as i32;
+        }
+        big.spot_chain = (0..270).map(|s| (s % 64) as i32).collect();
+        big.spot_stock = vec![1i32; 270];
+        big.num_agents = 8;
+        big.agent_starts = (270..278).collect();
+        big.day_steps = vec![8];
+        big.fuel_limit = 8;
+
+        let big_rs = vec![0i32; 400];
+        let repr_big = DayRepresentation::build(
+            &big,
+            &big_rs,
+            None,
+            &big.spot_stock,
+            &BitMask256::default(),
+            &[0; 8],
+            &big.agent_starts,
+            1,
+            None,
+        );
+        assert_eq!(repr_big.pareto.num_nodes, MAX_PARETO_NODES);
+        assert_eq!(repr_big.pareto.relay_to_node[15], u16::MAX);
     }
 
     #[test]
