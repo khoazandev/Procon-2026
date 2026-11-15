@@ -16,6 +16,7 @@ pub struct SolverProblem {
     pub fuel_limit: i32,
     pub num_spots: usize,
     pub num_chains: usize,
+    pub has_multi_spot_chains: bool,
     pub num_agents: usize,
     pub current_day: i32,
     pub total_days: i32,
@@ -124,6 +125,7 @@ impl SolverProblem {
             fuel_limit,
             num_spots,
             num_chains,
+            has_multi_spot_chains: num_spots > num_chains && num_chains > 0,
             num_agents,
             current_day,
             total_days,
@@ -202,6 +204,58 @@ impl SolverProblem {
             prob.precompute_apsp(apsp_threads);
         }
         prob
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_config(
+        cfg: &crate::wire::MatchConfig,
+        road_state: &[i32],
+        prev_road_stays: Option<&[i32]>,
+        spot_stocks: &[i32],
+        match_collected_chains: &BitMask256,
+        agent_types: &[i32],
+        agent_cells: &[i32],
+        agent_fuels: &[i32],
+        current_day_1idx: i32,
+        apsp_threads: usize,
+    ) -> Box<Self> {
+        let total_days = cfg.day_steps.len().max(1) as i32;
+        let day_idx = (current_day_1idx - 1).clamp(0, total_days - 1) as usize;
+        let day_steps = cfg.day_steps.get(day_idx).copied().unwrap_or(0);
+        let fut_steps = if day_idx + 1 < cfg.day_steps.len() {
+            &cfg.day_steps[day_idx + 1..]
+        } else {
+            &[]
+        };
+        let daily_coll = [BitMask256::default(); MAX_AGENTS];
+        Self::from_slices(
+            cfg.width,
+            cfg.height,
+            day_steps,
+            cfg.fuel_limit,
+            cfg.num_spots,
+            cfg.num_chains,
+            cfg.num_agents,
+            current_day_1idx,
+            total_days,
+            &cfg.terrain,
+            road_state,
+            &cfg.cell_spot,
+            &cfg.spot_cell,
+            &cfg.spot_chain,
+            spot_stocks,
+            *match_collected_chains,
+            agent_types,
+            agent_cells,
+            agent_fuels,
+            &daily_coll[..cfg.num_agents],
+            fut_steps,
+            prev_road_stays,
+            cfg.busy,
+            cfg.jammed,
+            cfg.players,
+            apsp_threads,
+        )
     }
 
     #[inline(always)]
@@ -285,7 +339,10 @@ impl SolverProblem {
         self.tk_dir = vec![-1; nn];
 
         let mode_map = [0, 1, 3, 4];
-        let zero_sb = [0u64; MAX_CELLS];
+        let zero_sb: Box<[u64; MAX_CELLS]> = vec![0u64; MAX_CELLS]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
         let nt = if n >= 192 && n_threads > 1 { n_threads.min(8) } else { 1 };
         if nt <= 1 {
             let mut dummy_fuel = vec![0i32; n];
@@ -320,6 +377,7 @@ impl SolverProblem {
             let grid_ref = &self.grid;
             let rpen_ref = &self.road_pen;
             let sbon_ref = &self.spot_bonus;
+            let zsb_ref: &[u64; MAX_CELLS] = &zero_sb;
             thread::scope(|scope| {
                 for (ci, ((((sc, fc), dc), tk_sc), tk_dc)) in self
                     .apsp_steps
@@ -334,7 +392,6 @@ impl SolverProblem {
                     let rows = tk_sc.len() / n;
                     scope.spawn(move || {
                         let mut dummy_fuel = vec![0i32; n];
-                        let z_sb = [0u64; MAX_CELLS];
                         for r in 0..rows {
                             let s = s_base + r;
                             for (m, &mk) in mode_map.iter().enumerate() {
@@ -356,7 +413,7 @@ impl SolverProblem {
                                 s,
                                 2,
                                 rpen_ref,
-                                &z_sb,
+                                zsb_ref,
                                 &mut tk_sc[toff..toff + n],
                                 &mut dummy_fuel[..],
                                 &mut tk_dc[toff..toff + n],
@@ -1324,7 +1381,7 @@ pub fn decode_and_score(
 
     // Stage 4: In-Loop EOD Tail Udon Scavenger + Overnight Spot Parking + Multi-Patrol Sequential EOD Sweep
     if prob.is_last_day {
-        for _round in 0..3 {
+        for _round in 0..16 {
             let mut any_ext = false;
             for pi in 0..prob.num_patrols {
                 let aid = prob.patrol_ids[pi];
@@ -2636,7 +2693,7 @@ pub fn mutate_candidate(
         false
     };
 
-    if op_type == 0 || (total_assigned == 0 && op_type != 7) {
+    if op_type == 0 || (total_assigned == 0 && op_type != 7 && op_type != 9) {
         let mut aid = prob.patrol_ids[rng.rand_int(prob.num_patrols)];
         let len_a = dst.len[aid] as usize;
         let anchor_cell = if len_a > 0 {
@@ -3213,6 +3270,128 @@ pub fn mutate_candidate(
         return true;
     }
 
+    if op_type == 9 {
+        // Op 9: GTSP Same-Chain Branch Swap (multi-spot-per-chain maps)
+        if !prob.has_multi_spot_chains {
+            return false;
+        }
+        let has_alt_branch = |st: &CandidateState, aid: usize, s_old: usize| -> bool {
+            let ch = prob.spot_chain[s_old];
+            for s_alt in 0..prob.num_spots {
+                if s_alt != s_old
+                    && prob.spot_chain[s_alt] == ch
+                    && assigned_cnt[s_alt] < prob.spot_stock[s_alt]
+                    && !has_spot(st, aid, s_alt)
+                    && !prob.agent_daily_coll[aid].get(s_alt as i32)
+                {
+                    return true;
+                }
+            }
+            false
+        };
+
+        let mut elig_cnt = 0usize;
+        for pi in 0..prob.num_patrols {
+            let aid = prob.patrol_ids[pi];
+            let len = dst.len[aid] as usize;
+            for pos in 0..len {
+                let s_old = dst.route[aid][pos] as usize;
+                if has_alt_branch(dst, aid, s_old) {
+                    elig_cnt += 1;
+                }
+            }
+        }
+        if elig_cnt == 0 {
+            return false;
+        }
+
+        let pick = rng.rand_int(elig_cnt);
+        let mut chosen_aid = 0usize;
+        let mut chosen_pos = 0usize;
+        let mut cur_idx = 0usize;
+        'find_elig: for pi in 0..prob.num_patrols {
+            let aid = prob.patrol_ids[pi];
+            let len = dst.len[aid] as usize;
+            for pos in 0..len {
+                let s_old = dst.route[aid][pos] as usize;
+                if has_alt_branch(dst, aid, s_old) {
+                    if cur_idx == pick {
+                        chosen_aid = aid;
+                        chosen_pos = pos;
+                        break 'find_elig;
+                    }
+                    cur_idx += 1;
+                }
+            }
+        }
+
+        let old_len = dst.len[chosen_aid] as usize;
+        let s_old = dst.route[chosen_aid][chosen_pos] as usize;
+        let ch = prob.spot_chain[s_old];
+        for i in chosen_pos..old_len - 1 {
+            dst.route[chosen_aid][i] = dst.route[chosen_aid][i + 1];
+        }
+        dst.len[chosen_aid] -= 1;
+        normalize_refuels(dst, chosen_aid);
+
+        let rem_len = dst.len[chosen_aid] as usize;
+        let mut best_choice: Option<(usize, usize)> = None;
+        let mut best_cost = (i32::MAX, i32::MAX);
+
+        for s_alt in 0..prob.num_spots {
+            if s_alt == s_old
+                || prob.spot_chain[s_alt] != ch
+                || assigned_cnt[s_alt] >= prob.spot_stock[s_alt]
+                || has_spot(dst, chosen_aid, s_alt)
+                || prob.agent_daily_coll[chosen_aid].get(s_alt as i32)
+            {
+                continue;
+            }
+            let sc = prob.spot_cell[s_alt];
+            for ins_pos in 0..=rem_len {
+                let prev = if ins_pos == 0 {
+                    prob.agent_cell[chosen_aid]
+                } else {
+                    prob.spot_cell[dst.route[chosen_aid][ins_pos - 1] as usize]
+                };
+                let ds1 = prob.p_steps(0, prev, sc);
+                let df1 = prob.p_fuel(0, prev, sc);
+                if ds1 >= INF_DIST {
+                    continue;
+                }
+                let (d_step, d_fuel) = if ins_pos < rem_len {
+                    let nxt = prob.spot_cell[dst.route[chosen_aid][ins_pos] as usize];
+                    let ds2 = prob.p_steps(0, sc, nxt);
+                    let df2 = prob.p_fuel(0, sc, nxt);
+                    let ds_old = prob.p_steps(0, prev, nxt);
+                    let df_old = prob.p_fuel(0, prev, nxt);
+                    if ds2 >= INF_DIST || ds_old >= INF_DIST {
+                        continue;
+                    }
+                    (ds1 + ds2 - ds_old, df1 + df2 - df_old)
+                } else {
+                    (ds1, df1)
+                };
+                let cost = (d_step, d_fuel);
+                if cost < best_cost {
+                    best_cost = cost;
+                    best_choice = Some((s_alt, ins_pos));
+                }
+            }
+        }
+
+        let Some((best_alt, best_pos)) = best_choice else {
+            return false;
+        };
+        for i in (best_pos + 1..=rem_len).rev() {
+            dst.route[chosen_aid][i] = dst.route[chosen_aid][i - 1];
+        }
+        dst.route[chosen_aid][best_pos] = best_alt as i16;
+        dst.len[chosen_aid] += 1;
+        normalize_refuels(dst, chosen_aid);
+        return true;
+    }
+
     // Op 8: Ruin & Capacity-Aware Repair
     let mut ch_cnt = [0i32; MAX_CHAINS];
     for &aid in &prob.patrol_ids[..prob.num_patrols] {
@@ -3452,6 +3631,7 @@ pub(crate) fn solve_day_core(
                     1.1,
                     if prob_ref.num_tankers > 0 { 1.7 } else { 0.01 },
                     2.2,
+                    if prob_ref.has_multi_spot_chains { 2.1 } else { 0.0 },
                 ];
                 let mut local_iters = 0u64;
                 let mut cand_st = Box::new(CandidateState::default());
@@ -3476,6 +3656,9 @@ pub(crate) fn solve_day_core(
                     let mut pick = rng.rand_f64() * wsum;
                     let mut op = 8usize;
                     for (k, &w) in weights.iter().enumerate() {
+                        if w <= 0.0 {
+                            continue;
+                        }
                         pick -= w;
                         if pick <= 0.0 {
                             op = k;
@@ -3669,6 +3852,7 @@ pub unsafe fn solve_day_v2_entry(
         fuel_limit,
         num_spots: ns,
         num_chains: nc,
+        has_multi_spot_chains: ns > nc && nc > 0,
         num_agents: na,
         current_day,
         total_days,
@@ -3791,8 +3975,14 @@ pub unsafe fn solve_day_v2_entry(
     }
 
     let mut final_check = SimEvalOut::default();
-    let mut final_rs_cell = [0u16; MAX_CELLS];
-    let mut final_tr = [0u16; MAX_CELLS];
+    let mut final_rs_cell: Box<[u16; MAX_CELLS]> = vec![0u16; MAX_CELLS]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
+    let mut final_tr: Box<[u16; MAX_CELLS]> = vec![0u16; MAX_CELLS]
+        .into_boxed_slice()
+        .try_into()
+        .unwrap();
     let mut final_tc = 0usize;
     simulate_internal_fast(
         &prob.grid,
@@ -3836,6 +4026,301 @@ pub unsafe fn solve_day_v2_entry(
     s_out[4] = best_metrics.end_fuel_sum;
     *out_iterations = total_iters;
     0
+}
+
+pub(crate) fn pack_warm_tours(
+    num_agents: usize,
+    tours: &[Vec<i32>],
+) -> ([i32; MAX_AGENTS + 1], Vec<i32>) {
+    let na = num_agents.min(MAX_AGENTS);
+    let mut offs = [0i32; MAX_AGENTS + 1];
+    let mut flat = Vec::new();
+    for a in 0..na {
+        offs[a] = flat.len() as i32;
+        if let Some(t) = tours.get(a) {
+            flat.extend_from_slice(t);
+        }
+    }
+    offs[na] = flat.len() as i32;
+    (offs, flat)
+}
+
+#[derive(Clone, Debug)]
+pub struct DaySolveSummary {
+    pub plan: FlatPlan,
+    pub new_match_chains: i32,
+    pub daily_chains: i32,
+    pub udons: i32,
+    pub iterations: u64,
+    pub canonical_score: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn solve_day_full(
+    cfg: &crate::wire::MatchConfig,
+    road_state: &[i32],
+    prev_road_stays: Option<&[i32]>,
+    spot_stocks: &[i32],
+    match_collected_chains: &BitMask256,
+    agent_types: &[i32],
+    agent_cells: &[i32],
+    agent_fuels: &[i32],
+    current_day_1idx: i32,
+    time_budget_ms: f64,
+    seed: u64,
+    num_threads: usize,
+) -> DaySolveSummary {
+    let t_start = Instant::now();
+    let total_days = cfg.day_steps.len().max(1) as i32;
+    let day_idx = (current_day_1idx - 1).clamp(0, total_days - 1) as usize;
+    let ds = cfg.day_steps.get(day_idx).copied().unwrap_or(0);
+    let emergency_wait = crate::wire::make_emergency_wait_plan(cfg.num_agents, ds);
+
+    if ds <= 0 || cfg.num_agents == 0 {
+        let g = Box::new(GridInfo::new(cfg.width, cfg.height, &cfg.terrain, road_state));
+        let tr = crate::sim::simulate_day_trace(
+            &g,
+            ds.max(0),
+            cfg.fuel_limit,
+            cfg.num_spots,
+            cfg.num_agents,
+            &cfg.cell_spot,
+            &cfg.spot_chain,
+            spot_stocks,
+            agent_types,
+            agent_cells,
+            agent_fuels,
+            None,
+            &emergency_wait,
+            true,
+        );
+        let sc = crate::polish::score_config_plan(
+            cfg,
+            prev_road_stays,
+            match_collected_chains,
+            agent_types,
+            current_day_1idx,
+            &tr,
+        );
+        return DaySolveSummary {
+            plan: emergency_wait,
+            new_match_chains: tr.daily_chain_mask.popcount_andnot(match_collected_chains),
+            daily_chains: tr.daily_chains,
+            udons: tr.udons,
+            iterations: 0,
+            canonical_score: sc,
+        };
+    }
+
+    // 1. Sub-2ms Tactical Seeds (Blitz + Balanced)
+    let seed_blitz = crate::seeder::seed_day_fast(
+        cfg,
+        road_state,
+        spot_stocks,
+        match_collected_chains,
+        agent_types,
+        agent_cells,
+        agent_fuels,
+        current_day_1idx,
+        crate::seeder::TacticalStyle::Blitz,
+    );
+    let seed_bal = crate::seeder::seed_day_fast(
+        cfg,
+        road_state,
+        spot_stocks,
+        match_collected_chains,
+        agent_types,
+        agent_cells,
+        agent_fuels,
+        current_day_1idx,
+        crate::seeder::TacticalStyle::Balanced,
+    );
+    let warm1 = pack_warm_tours(cfg.num_agents, &seed_blitz.spot_tours);
+    let warm2 = pack_warm_tours(cfg.num_agents, &seed_bal.spot_tours);
+
+    // 2. Build SolverProblem & precompute 5-mode parallel APSP once
+    let hw = thread::available_parallelism().map(|p| p.get()).unwrap_or(4);
+    let mut threads = if num_threads > 0 {
+        num_threads
+    } else {
+        hw.min(16)
+    };
+    if time_budget_ms < 15.0 {
+        threads = threads.min(4);
+    }
+    let apsp_threads = if num_threads == 1 {
+        1
+    } else {
+        threads.max(hw).min(8)
+    };
+
+    let prob = SolverProblem::from_config(
+        cfg,
+        road_state,
+        prev_road_stays,
+        spot_stocks,
+        match_collected_chains,
+        agent_types,
+        agent_cells,
+        agent_fuels,
+        current_day_1idx,
+        apsp_threads,
+    );
+
+    let post_reserve_ms = (time_budget_ms * 0.08).clamp(8.0, 35.0);
+    let elapsed_pre = t_start.elapsed().as_secs_f64() * 1000.0;
+    let rem_pre_polish = (time_budget_ms - post_reserve_ms - elapsed_pre).max(2.0);
+    let w1_frac = if prob.day_steps <= 75 { 0.74 } else { 0.80 };
+    let w1_ms = (rem_pre_polish * w1_frac).max(2.0);
+
+    // 3. Primary Wave 1 Island ALNS/SA
+    let (w1_plan, w1_metrics, _w1_st, mut total_iters) = solve_day_core(
+        &prob,
+        Some((&warm1.0, &warm1.1)),
+        Some((&warm2.0, &warm2.1)),
+        w1_ms,
+        seed,
+        threads,
+    );
+
+    let mut raw_plans: Vec<FlatPlan> = Vec::with_capacity(6);
+    raw_plans.push(seed_blitz.plan);
+    raw_plans.push(seed_bal.plan);
+    if w1_metrics.valid {
+        raw_plans.push(w1_plan.clone());
+    }
+
+    // 4. Conditional Wave 2 Chain Rescue (reusing prob APSP -> 0ms extra Dijkstra!)
+    let mut active_chain_mask = BitMask256::default();
+    for s in 0..prob.num_spots {
+        if prob.spot_stock[s] > 0 {
+            active_chain_mask.set(prob.spot_chain[s]);
+        }
+    }
+    let active_chain_ceiling = active_chain_mask.popcount();
+    let rem_before_post =
+        (time_budget_ms - post_reserve_ms) - t_start.elapsed().as_secs_f64() * 1000.0;
+
+    if w1_metrics.daily_chains < active_chain_ceiling && rem_before_post >= 45.0 {
+        let mut uncov_priority_mask = *match_collected_chains;
+        if w1_metrics.valid {
+            let tr_w1 = crate::sim::simulate_day_trace(
+                &prob.grid,
+                prob.day_steps,
+                prob.fuel_limit,
+                prob.num_spots,
+                prob.num_agents,
+                &prob.cell_spot[..prob.grid.n],
+                &prob.spot_chain[..prob.num_spots],
+                &prob.spot_stock[..prob.num_spots],
+                &prob.agent_type[..prob.num_agents],
+                &prob.agent_cell[..prob.num_agents],
+                &prob.agent_fuel[..prob.num_agents],
+                Some(&prob.agent_daily_coll[..prob.num_agents]),
+                &w1_plan,
+                false,
+            );
+            uncov_priority_mask.bitor_assign(&tr_w1.daily_chain_mask);
+        }
+        let seed_eco = crate::seeder::seed_day_fast(
+            cfg,
+            road_state,
+            spot_stocks,
+            &uncov_priority_mask,
+            agent_types,
+            agent_cells,
+            agent_fuels,
+            current_day_1idx,
+            crate::seeder::TacticalStyle::Eco,
+        );
+        let warm_eco = pack_warm_tours(cfg.num_agents, &seed_eco.spot_tours);
+        raw_plans.push(seed_eco.plan);
+
+        let w2_ms = ((time_budget_ms - post_reserve_ms) - t_start.elapsed().as_secs_f64() * 1000.0)
+            .max(5.0);
+        if w2_ms >= 10.0 {
+            let (w2_plan, w2_metrics, _w2_st, w2_iters) = solve_day_core(
+                &prob,
+                Some((&warm_eco.0, &warm_eco.1)),
+                Some((&warm1.0, &warm1.1)),
+                w2_ms,
+                seed ^ 0x5DEECE66Du64,
+                threads,
+            );
+            total_iters += w2_iters;
+            if w2_metrics.valid {
+                raw_plans.push(w2_plan);
+            }
+        }
+    }
+
+    // 5. Closed-Loop Post-Polish + Stage 2 Free-Fuel Boost
+    let rem_polish_ms = (time_budget_ms - t_start.elapsed().as_secs_f64() * 1000.0)
+        .max(post_reserve_ms.min(8.0));
+    let polished = crate::polish::polish_and_boost_day(
+        &prob,
+        &raw_plans,
+        rem_polish_ms,
+        seed ^ 0x9E37_79B9_7F4A_7C15u64,
+    );
+
+    // 6. Strict validation & canonical ranking across all candidates + emergency wait fallback
+    let mut best_plan = emergency_wait.clone();
+    let mut best_trace = crate::sim::simulate_day_trace(
+        &prob.grid,
+        prob.day_steps,
+        prob.fuel_limit,
+        prob.num_spots,
+        prob.num_agents,
+        &prob.cell_spot[..prob.grid.n],
+        &prob.spot_chain[..prob.num_spots],
+        &prob.spot_stock[..prob.num_spots],
+        &prob.agent_type[..prob.num_agents],
+        &prob.agent_cell[..prob.num_agents],
+        &prob.agent_fuel[..prob.num_agents],
+        Some(&prob.agent_daily_coll[..prob.num_agents]),
+        &best_plan,
+        true,
+    );
+    let mut best_score = crate::polish::canonical_plan_score(&prob, &best_trace);
+
+    for cand in std::iter::once(&polished).chain(raw_plans.iter()) {
+        let tr = crate::sim::simulate_day_trace(
+            &prob.grid,
+            prob.day_steps,
+            prob.fuel_limit,
+            prob.num_spots,
+            prob.num_agents,
+            &prob.cell_spot[..prob.grid.n],
+            &prob.spot_chain[..prob.num_spots],
+            &prob.spot_stock[..prob.num_spots],
+            &prob.agent_type[..prob.num_agents],
+            &prob.agent_cell[..prob.num_agents],
+            &prob.agent_fuel[..prob.num_agents],
+            Some(&prob.agent_daily_coll[..prob.num_agents]),
+            cand,
+            true,
+        );
+        if tr.valid {
+            let sc = crate::polish::canonical_plan_score(&prob, &tr);
+            if sc > best_score {
+                best_score = sc;
+                best_trace = tr;
+                best_plan = cand.clone();
+            }
+        }
+    }
+
+    DaySolveSummary {
+        plan: best_plan,
+        new_match_chains: best_trace
+            .daily_chain_mask
+            .popcount_andnot(match_collected_chains),
+        daily_chains: best_trace.daily_chains,
+        udons: best_trace.udons,
+        iterations: total_iters,
+        canonical_score: best_score,
+    }
 }
 
 #[cfg(test)]
@@ -3953,5 +4438,275 @@ mod tests {
         assert_eq!(trace2.end_cells, trace1.end_cells);
         assert_eq!(trace2.end_fuels, trace1.end_fuels);
         assert_eq!(trace2.stays, trace1.stays);
+    }
+
+    #[test]
+    fn test_op9_gtsp_swaps_to_closer_branch_of_same_chain() {
+        let terrain = [0i32; 256];
+        let road_state = [0i32; 256];
+        let mut cell_spot = [-1i32; 256];
+        cell_spot[240] = 0; // far branch of chain 0 (row 15, col 0)
+        cell_spot[2] = 1; // near branch of chain 0 (row 0, col 2)
+        let spot_cell = [240i32, 2i32];
+        let spot_chain = [0i32, 0i32];
+        let spot_stock = [4i32, 4i32];
+        let agent_type = [0i32];
+        let agent_cell = [1i32]; // right next to cell 2!
+        let agent_fuel = [50i32];
+        let daily_coll = [BitMask256::default()];
+
+        let prob = SolverProblem::from_slices(
+            16,
+            16,
+            30, // 30 steps: cell 240 takes all 30 steps (15 fuel), cell 2 takes 2 steps (1 fuel)!
+            50,
+            2,
+            1,
+            1,
+            1,
+            1,
+            &terrain,
+            &road_state,
+            &cell_spot,
+            &spot_cell,
+            &spot_chain,
+            &spot_stock,
+            BitMask256::default(),
+            &agent_type,
+            &agent_cell,
+            &agent_fuel,
+            &daily_coll,
+            &[],
+            None,
+            4.0,
+            8.0,
+            2,
+            1,
+        );
+        assert!(prob.has_multi_spot_chains);
+
+        // Verify 1-spot-per-chain map disables has_multi_spot_chains and Op 9 returns false
+        let mut cell_spot_1 = [-1i32; 256];
+        cell_spot_1[2] = 0;
+        let prob_1spot = SolverProblem::from_slices(
+            16,
+            16,
+            30,
+            50,
+            1,
+            1,
+            1,
+            1,
+            1,
+            &terrain,
+            &road_state,
+            &cell_spot_1,
+            &[2i32],
+            &[0i32],
+            &[4i32],
+            BitMask256::default(),
+            &agent_type,
+            &agent_cell,
+            &agent_fuel,
+            &daily_coll,
+            &[],
+            None,
+            4.0,
+            8.0,
+            2,
+            1,
+        );
+        assert!(!prob_1spot.has_multi_spot_chains);
+        let mut s1 = CandidateState::default();
+        s1.len[0] = 1;
+        s1.route[0][0] = 0;
+        let mut d1 = CandidateState::default();
+        assert!(!mutate_candidate(
+            &prob_1spot,
+            &s1,
+            &mut d1,
+            9,
+            &mut SplitMix64::new(1)
+        ));
+
+        let mut src = CandidateState::default();
+        src.len[0] = 1;
+        src.route[0][0] = 0;
+
+        let mut dst = CandidateState::default();
+        let mut rng = SplitMix64::new(2026);
+        let ok = mutate_candidate(&prob, &src, &mut dst, 9, &mut rng);
+        assert!(ok, "Op 9 GTSP swap should succeed");
+        assert_eq!(dst.len[0], 1);
+        assert_eq!(dst.route[0][0], 1, "Op 9 must swap far spot 0 to closer branch spot 1");
+
+        let mut ws = Box::new(DecodeWorkspace::new());
+        let mut plan_src = FlatPlan::default();
+        let mut m_src = DecodedMetrics::default();
+        decode_and_score(&prob, &src, &mut ws, &mut plan_src, &mut m_src);
+
+        let mut plan_dst = FlatPlan::default();
+        let mut m_dst = DecodedMetrics::default();
+        decode_and_score(&prob, &dst, &mut ws, &mut plan_dst, &mut m_dst);
+
+        assert!(m_dst.valid);
+        assert!(
+            m_dst.objective > m_src.objective,
+            "dst objective {} must exceed src objective {}",
+            m_dst.objective,
+            m_src.objective
+        );
+    }
+
+    #[test]
+    fn test_mock_contest_q01_255_steps_526_fuel_no_overflow_and_full_chains() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap();
+        let mock_s = std::fs::read_to_string(root.join(".bench/vn/mock_contest_maps.json")).unwrap();
+        let mock_j = crate::json::parse_json(&mock_s).unwrap();
+        let maps = mock_j.get("maps").unwrap().as_arr().unwrap();
+
+        let find_cfg = |target_name: &str| -> crate::wire::MatchConfig {
+            for m in maps {
+                if m.get("name").and_then(|v| v.as_str()) == Some(target_name) {
+                    return crate::wire::parse_match_config(m.get("config").unwrap()).unwrap();
+                }
+            }
+            panic!("map {} not found", target_name);
+        };
+
+        let cfg_q01 = find_cfg("Q01");
+        let cfg_q18 = find_cfg("Q18");
+
+        // Verify abundant fuel on Q01 -> 0 tankers
+        let mut cfg_q01_rich = cfg_q01.clone();
+        let q01_sum_steps: i32 = cfg_q01.day_steps.iter().sum();
+        assert_eq!(q01_sum_steps, 1716);
+        cfg_q01_rich.fuel_limit = 2 * q01_sum_steps;
+        let roles_rich = crate::roles::allocate_fleet_roles(&cfg_q01_rich, 120.0);
+        assert_eq!(roles_rich.iter().sum::<i32>(), 0);
+
+        // Actual Q01 (fuel=468 < 2*1716) -> 1 tanker; Q18 (fuel=68 < 2*905) -> 1 tanker
+        let roles_q01 = crate::roles::allocate_fleet_roles(&cfg_q01, 120.0);
+        assert_eq!(roles_q01.iter().sum::<i32>(), 1, "Q01 must assign 1 tanker");
+        let roles_q18 = crate::roles::allocate_fleet_roles(&cfg_q18, 120.0);
+        assert_eq!(roles_q18.iter().sum::<i32>(), 1, "Q18 must assign 1 tanker");
+
+        // Test Q01 on its 255-step day (day 8, 1-indexed) and Q18 on its 206-step day (day 4, 1-indexed)
+        for (label, cfg, roles, day_1idx, expected_steps) in [
+            ("Q01", &cfg_q01, &roles_q01, 8i32, 255i32),
+            ("Q18", &cfg_q18, &roles_q18, 4i32, 206i32),
+        ] {
+            let ds = cfg.day_steps[(day_1idx - 1) as usize];
+            assert_eq!(ds, expected_steps);
+            let road_state = vec![0i32; cfg.num_cells];
+            let agent_fuels = vec![cfg.fuel_limit; cfg.num_agents];
+            let grid = Box::new(GridInfo::new(cfg.width, cfg.height, &cfg.terrain, &road_state));
+
+            let mut seed_out = None;
+            let mut seed_ms = f64::MAX;
+            for _ in 0..8 {
+                let t_seed = Instant::now();
+                let out = crate::seeder::seed_day_fast(
+                    cfg,
+                    &road_state,
+                    &cfg.spot_stock,
+                    &BitMask256::default(),
+                    roles,
+                    &cfg.agent_starts,
+                    &agent_fuels,
+                    day_1idx,
+                    crate::seeder::TacticalStyle::Blitz,
+                );
+                let ms = t_seed.elapsed().as_secs_f64() * 1000.0;
+                if ms < seed_ms {
+                    seed_ms = ms;
+                }
+                seed_out = Some(out);
+                if seed_ms < 15.0 {
+                    break;
+                }
+            }
+            let seed_out = seed_out.unwrap();
+            assert!(
+                seed_ms < 15.0,
+                "{}: seed_day_fast took {:.2}ms >= 15.0ms",
+                label,
+                seed_ms
+            );
+
+            let seed_trace = crate::sim::simulate_day_trace(
+                &grid,
+                ds,
+                cfg.fuel_limit,
+                cfg.num_spots,
+                cfg.num_agents,
+                &cfg.cell_spot,
+                &cfg.spot_chain,
+                &cfg.spot_stock,
+                roles,
+                &cfg.agent_starts,
+                &agent_fuels,
+                None,
+                &seed_out.plan,
+                true,
+            );
+            assert!(
+                seed_trace.valid,
+                "{}: seed_day_fast strict trace invalid err={}",
+                label, seed_trace.error_code
+            );
+            assert!(
+                seed_trace.daily_chains >= 15,
+                "{}: seed_day_fast daily_chains={} < 15",
+                label,
+                seed_trace.daily_chains
+            );
+
+            let full = solve_day_full(
+                cfg,
+                &road_state,
+                None,
+                &cfg.spot_stock,
+                &BitMask256::default(),
+                roles,
+                &cfg.agent_starts,
+                &agent_fuels,
+                day_1idx,
+                250.0,
+                2026,
+                4,
+            );
+            let full_trace = crate::sim::simulate_day_trace(
+                &grid,
+                ds,
+                cfg.fuel_limit,
+                cfg.num_spots,
+                cfg.num_agents,
+                &cfg.cell_spot,
+                &cfg.spot_chain,
+                &cfg.spot_stock,
+                roles,
+                &cfg.agent_starts,
+                &agent_fuels,
+                None,
+                &full.plan,
+                true,
+            );
+            assert!(
+                full_trace.valid,
+                "{}: solve_day_full strict trace invalid err={}",
+                label, full_trace.error_code
+            );
+            assert!(
+                full_trace.daily_chains >= 15,
+                "{}: solve_day_full daily_chains={} < 15",
+                label,
+                full_trace.daily_chains
+            );
+            assert_eq!(full.daily_chains, full_trace.daily_chains);
+            assert_eq!(full.udons, full_trace.udons);
+        }
     }
 }

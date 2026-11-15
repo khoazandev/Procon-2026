@@ -2,6 +2,9 @@
 
 pub mod grid;
 pub mod json;
+pub mod polish;
+pub mod roles;
+pub mod seeder;
 pub mod sim;
 pub mod solver;
 pub mod wire;
