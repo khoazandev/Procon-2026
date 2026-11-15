@@ -3,6 +3,7 @@
 pub mod grid;
 pub mod json;
 pub mod polish;
+pub mod repr;
 pub mod roles;
 pub mod seeder;
 pub mod sim;

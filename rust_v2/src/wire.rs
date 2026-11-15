@@ -46,6 +46,60 @@ pub struct AgentDayObs {
     pub kind: Option<i32>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct OpponentAgentObs {
+    pub pos: i32,
+    pub fuel: i32,
+    pub kind: Option<i32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpponentTeamObs {
+    pub team_id: i32,
+    pub agents: Vec<OpponentAgentObs>,
+}
+
+pub fn parse_others(others: &[JsonVal], num_cells: usize) -> Vec<OpponentTeamObs> {
+    let mut out = Vec::with_capacity(others.len());
+    for item in others {
+        let team_id = item
+            .get("id")
+            .or_else(|| item.get("team_id"))
+            .and_then(|x| x.as_i32())
+            .unwrap_or(-1);
+        let mut agents = Vec::new();
+        if let Some(arr) = item.get("agents").and_then(|x| x.as_arr()) {
+            agents.reserve(arr.len());
+            for av in arr {
+                let pos = av.get("pos").and_then(|p| p.as_i32()).unwrap_or(-1);
+                let fuel = av.get("fuel").and_then(|f| f.as_i32()).unwrap_or(0);
+                let kind = av.get("kind").and_then(|k| {
+                    if let Some(i) = k.as_i32() {
+                        Some(i)
+                    } else if let Some(s) = k.as_str() {
+                        if s.eq_ignore_ascii_case("patrol") {
+                            Some(0)
+                        } else if s.eq_ignore_ascii_case("refuel")
+                            || s.eq_ignore_ascii_case("tanker")
+                        {
+                            Some(1)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                });
+                if pos >= 0 && (pos as usize) < num_cells {
+                    agents.push(OpponentAgentObs { pos, fuel, kind });
+                }
+            }
+        }
+        out.push(OpponentTeamObs { team_id, agents });
+    }
+    out
+}
+
 #[derive(Clone, Debug)]
 pub struct DayInfo {
     pub day: i32,
@@ -196,7 +250,15 @@ pub fn parse_match_config(v: &JsonVal) -> Result<MatchConfig, String> {
     let mut raw_spots = Vec::with_capacity(num_spots);
     let mut chain_ids_sorted = Vec::with_capacity(num_spots);
     for (i, sv) in spots_arr.iter().enumerate() {
-        let pos = req_i32(sv, "pos")?;
+        let pos = sv
+            .get("pos")
+            .and_then(|x| x.as_i32())
+            .or_else(|| {
+                let x = sv.get("x").and_then(|v| v.as_i32())?;
+                let y = sv.get("y").and_then(|v| v.as_i32())?;
+                Some(y * width + x)
+            })
+            .ok_or_else(|| "missing or invalid integer field 'pos'".to_string())?;
         if pos < 0 || (pos as usize) >= num_cells {
             return Err(format!("spot {} pos {} out of bounds", i, pos));
         }
