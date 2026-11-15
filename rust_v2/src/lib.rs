@@ -1,6 +1,7 @@
 #![allow(non_snake_case, dead_code, clippy::too_many_arguments)]
 
 pub mod grid;
+pub mod http_client;
 pub mod json;
 pub mod polish;
 pub mod repr;
