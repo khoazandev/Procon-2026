@@ -738,6 +738,11 @@ struct WorkerConn {
     tx_offset: usize,
 }
 
+#[inline]
+fn is_match_init_frame(frame: &[u8]) -> bool {
+    frame.len() >= 8 && u16::from_le_bytes([frame[6], frame[7]]) == MSG_MATCH_INIT
+}
+
 impl WorkerConn {
     fn new(stream: TcpStream, replay_init: Option<Arc<Vec<u8>>>) -> Self {
         let mut tx_queue = VecDeque::with_capacity(8);
@@ -755,11 +760,15 @@ impl WorkerConn {
 
     fn enqueue(&mut self, frame: Arc<Vec<u8>>) {
         if self.tx_queue.len() >= MAX_TX_QUEUE_FRAMES {
-            // Drop oldest non-partial frame if a slow peer falls behind
-            if self.tx_offset == 0 {
-                self.tx_queue.pop_front();
-            } else if self.tx_queue.len() > 1 {
-                self.tx_queue.remove(1);
+            // Never evict a partially-written front frame or an active MSG_MATCH_INIT frame
+            // (unless superseded by a newer incoming MSG_MATCH_INIT).
+            let incoming_is_init = is_match_init_frame(&frame);
+            let start_idx = usize::from(self.tx_offset > 0);
+            let evict_idx = (start_idx..self.tx_queue.len())
+                .find(|&i| !is_match_init_frame(&self.tx_queue[i]) || incoming_is_init)
+                .or_else(|| (start_idx < self.tx_queue.len()).then_some(start_idx));
+            if let Some(idx) = evict_idx {
+                self.tx_queue.remove(idx);
             }
         }
         self.tx_queue.push_back(frame);
@@ -1403,27 +1412,114 @@ fn worker_reconnect_loop(
     Ok(())
 }
 
-fn write_all_frame(writer: &Mutex<TcpStream>, frame: &[u8]) -> bool {
-    let Ok(mut stream) = writer.lock() else {
+struct WorkerWriter {
+    stream: TcpStream,
+    healthy: bool,
+}
+
+impl WorkerWriter {
+    fn new(stream: TcpStream) -> Self {
+        Self {
+            stream,
+            healthy: true,
+        }
+    }
+}
+
+fn write_frame_atomic_to<W: Write>(
+    sink: &mut W,
+    healthy: &mut bool,
+    frame: &[u8],
+    stop_flag: &AtomicBool,
+    retry_budget: Duration,
+) -> bool {
+    if !*healthy {
+        return false;
+    }
+    if frame.is_empty() {
+        return true;
+    }
+
+    let mut offset = 0usize;
+    let mut stall_deadline: Option<Instant> = None;
+
+    while offset < frame.len() {
+        if stop_flag.load(Ordering::Relaxed) {
+            *healthy = false;
+            return false;
+        }
+        match sink.write(&frame[offset..]) {
+            Ok(0) => {
+                *healthy = false;
+                return false;
+            }
+            Ok(n) => {
+                offset += n;
+                stall_deadline = None;
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock || e.kind() == ErrorKind::TimedOut => {
+                let dl = *stall_deadline.get_or_insert_with(|| Instant::now() + retry_budget);
+                let now = Instant::now();
+                if stop_flag.load(Ordering::Relaxed) || now >= dl {
+                    *healthy = false;
+                    return false;
+                }
+                thread::sleep((dl - now).min(Duration::from_millis(1)));
+            }
+            Err(_) => {
+                *healthy = false;
+                return false;
+            }
+        }
+    }
+    true
+}
+
+fn write_all_frame(
+    writer: &Mutex<WorkerWriter>,
+    frame: &[u8],
+    stop_flag: &AtomicBool,
+) -> bool {
+    let Ok(mut w) = writer.lock() else {
         return false;
     };
-    stream.write_all(frame).is_ok()
+    if !w.healthy {
+        return false;
+    }
+    let WorkerWriter {
+        ref mut stream,
+        ref mut healthy,
+    } = *w;
+    let ok = write_frame_atomic_to(
+        stream,
+        healthy,
+        frame,
+        stop_flag,
+        Duration::from_millis(200),
+    );
+    if !ok {
+        *healthy = false;
+        let _ = stream.shutdown(Shutdown::Both);
+    }
+    ok
 }
 
 fn send_columns_in_batches(
-    writer: &Mutex<TcpStream>,
+    writer: &Mutex<WorkerWriter>,
     match_epoch: u32,
     day_u16: u16,
     cols: &[PatrolColumn],
     cancel: &AtomicBool,
+    stop_flag: &AtomicBool,
 ) -> bool {
     for chunk in cols.chunks(64) {
-        if cancel.load(Ordering::Relaxed) {
+        if is_cancelled(cancel, stop_flag) {
             return false;
         }
         let payload = encode_route_columns_payload(chunk);
         let frame = encode_frame(MSG_ROUTE_COLUMNS, match_epoch, day_u16, 0, &payload);
-        if !write_all_frame(writer, &frame) {
+        if !write_all_frame(writer, &frame, stop_flag) {
             return false;
         }
     }
@@ -1440,7 +1536,7 @@ fn run_worker_connected_session(
     let Ok(writer_clone) = reader_stream.try_clone() else {
         return;
     };
-    let writer = Arc::new(Mutex::new(writer_clone));
+    let writer = Arc::new(Mutex::new(WorkerWriter::new(writer_clone)));
 
     let mut rx_buf: Vec<u8> = Vec::with_capacity(16_384);
     let mut rx_pos: usize = 0;
@@ -1466,7 +1562,7 @@ fn run_worker_connected_session(
                 if last_hb.elapsed() >= Duration::from_secs(2) {
                     last_hb = Instant::now();
                     let hb = encode_frame(MSG_HEARTBEAT, 0, 0, 0, &[]);
-                    if !write_all_frame(&writer, &hb) {
+                    if !write_all_frame(&writer, &hb, stop_flag) {
                         break;
                     }
                 }
@@ -1533,38 +1629,36 @@ fn run_worker_connected_session(
                         job.cancel_and_join();
                     }
 
-                    // Flush matching PreWarmPool columns immediately (< 1 ms) if exact state matches,
-                    // and reuse pre-warmed SolverProblem / DayRepresentation without rebuilding!
+                    // Drop prewarm_cache MutexGuard immediately before performing any socket I/O!
                     let mut deferred_prewarm: Vec<PatrolColumn> = Vec::new();
                     let mut reused_prob: Option<Box<SolverProblem>> = None;
                     let mut reused_repr: Option<Box<DayRepresentation>> = None;
                     let mut already_sent_hashes: Vec<u64> = Vec::new();
-                    if let Ok(mut pw_guard) = prewarm_cache.lock() {
-                        if let Some(pw) = pw_guard.take() {
-                            if pw.match_epoch == hdr.match_epoch && pw.day_1idx == day_msg.day_1idx {
-                                let exact_match = pw.road_state == day_msg.road_state
-                                    && pw.match_chains.w == day_msg.match_chains.w
-                                    && pw.agent_cells == day_msg.agent_cells
-                                    && pw.agent_fuels == day_msg.agent_fuels
-                                    && sess.cfg.spot_stock == day_msg.spot_stocks;
-                                if exact_match {
-                                    reused_prob = pw.prob;
-                                    reused_repr = pw.repr;
-                                    if !pw.cols.is_empty() {
-                                        already_sent_hashes =
-                                            pw.cols.iter().map(|c| c.route_hash).collect();
-                                        let no_cancel = AtomicBool::new(false);
-                                        let _ = send_columns_in_batches(
-                                            &writer,
-                                            hdr.match_epoch,
-                                            hdr.day_idx,
-                                            &pw.cols,
-                                            &no_cancel,
-                                        );
-                                    }
-                                } else {
-                                    deferred_prewarm = pw.cols;
+                    let taken_pw = prewarm_cache.lock().ok().and_then(|mut g| g.take());
+                    if let Some(pw) = taken_pw {
+                        if pw.match_epoch == hdr.match_epoch && pw.day_1idx == day_msg.day_1idx {
+                            let exact_match = pw.road_state == day_msg.road_state
+                                && pw.match_chains.w == day_msg.match_chains.w
+                                && pw.agent_cells == day_msg.agent_cells
+                                && pw.agent_fuels == day_msg.agent_fuels
+                                && sess.cfg.spot_stock == day_msg.spot_stocks;
+                            if exact_match {
+                                reused_prob = pw.prob;
+                                reused_repr = pw.repr;
+                                if !pw.cols.is_empty() {
+                                    already_sent_hashes =
+                                        pw.cols.iter().map(|c| c.route_hash).collect();
+                                    let _ = send_columns_in_batches(
+                                        &writer,
+                                        hdr.match_epoch,
+                                        hdr.day_idx,
+                                        &pw.cols,
+                                        stop_flag,
+                                        stop_flag,
+                                    );
                                 }
+                            } else {
+                                deferred_prewarm = pw.cols;
                             }
                         }
                     }
@@ -1765,7 +1859,7 @@ fn run_oracle_evaluations(
     day_msg: &DecodedDayBroadcast,
     oracle_threads: usize,
     job_start: Instant,
-    writer: &Mutex<TcpStream>,
+    writer: &Mutex<WorkerWriter>,
     cancel: &AtomicBool,
     stop_flag: &AtomicBool,
 ) {
@@ -1785,7 +1879,7 @@ fn run_oracle_evaluations(
         if !zero_scores.is_empty() && !is_cancelled(cancel, stop_flag) {
             let payload = encode_oracle_scores_payload(&zero_scores);
             let frame = encode_frame(MSG_ORACLE_SCORES, sess.match_epoch, day_u16, 0, &payload);
-            let _ = write_all_frame(writer, &frame);
+            let _ = write_all_frame(writer, &frame, stop_flag);
         }
         return;
     }
@@ -1856,13 +1950,25 @@ fn run_oracle_evaluations(
                 eval_cells[p0] = arch.end_cell as i32;
                 eval_fuels[p0] = (arch.end_fuel as i32).clamp(0, cfg.fuel_limit);
             }
+            // Mark EOD stocked spot's chain as already collected so Day d+1 does not double-count +10B
+            let mut eval_chains = day_msg.match_chains;
+            let sp = cfg.cell_spot[cu];
+            if sp >= 0
+                && (sp as usize) < cfg.num_spots
+                && day_msg.spot_stocks.get(sp as usize).copied().unwrap_or(0) > 0
+            {
+                let ch = cfg.spot_chain[sp as usize];
+                if ch >= 0 {
+                    eval_chains.set(ch);
+                }
+            }
 
             let run_bal = Instant::now() < balanced_cutoff;
             let score_p50 = eval_oracle_scenario(
                 cfg,
                 &rs_p50,
                 &grid_p50,
-                &day_msg.match_chains,
+                &eval_chains,
                 &sess.roles,
                 &eval_cells,
                 &eval_fuels,
@@ -1877,7 +1983,7 @@ fn run_oracle_evaluations(
                     cfg,
                     &rs_p90,
                     &grid_p90,
-                    &day_msg.match_chains,
+                    &eval_chains,
                     &sess.roles,
                     &eval_cells,
                     &eval_fuels,
@@ -1916,7 +2022,7 @@ fn run_oracle_evaluations(
     if !final_scores.is_empty() && !is_cancelled(cancel, stop_flag) {
         let payload = encode_oracle_scores_payload(&final_scores);
         let frame = encode_frame(MSG_ORACLE_SCORES, sess.match_epoch, day_u16, 0, &payload);
-        let _ = write_all_frame(writer, &frame);
+        let _ = write_all_frame(writer, &frame, stop_flag);
     }
 }
 
@@ -1930,7 +2036,7 @@ fn run_beam_waves(
     deferred_prewarm: Vec<PatrolColumn>,
     beam_threads: usize,
     job_start: Instant,
-    writer: &Mutex<TcpStream>,
+    writer: &Mutex<WorkerWriter>,
     cancel: &AtomicBool,
     stop_flag: &AtomicBool,
 ) {
@@ -2022,7 +2128,14 @@ fn run_beam_waves(
             }
         }
         if !scout_cols.is_empty()
-            && !send_columns_in_batches(writer, sess.match_epoch, day_u16, &scout_cols, cancel)
+            && !send_columns_in_batches(
+                writer,
+                sess.match_epoch,
+                day_u16,
+                &scout_cols,
+                cancel,
+                stop_flag,
+            )
         {
             return;
         }
@@ -2074,7 +2187,14 @@ fn run_beam_waves(
             }
         }
         if !valid_pw.is_empty()
-            && !send_columns_in_batches(writer, sess.match_epoch, day_u16, &valid_pw, cancel)
+            && !send_columns_in_batches(
+                writer,
+                sess.match_epoch,
+                day_u16,
+                &valid_pw,
+                cancel,
+                stop_flag,
+            )
         {
             return;
         }
@@ -2155,7 +2275,14 @@ fn run_beam_waves(
             }
         }
         if !fresh.is_empty()
-            && !send_columns_in_batches(writer, sess.match_epoch, day_u16, &fresh, cancel)
+            && !send_columns_in_batches(
+                writer,
+                sess.match_epoch,
+                day_u16,
+                &fresh,
+                cancel,
+                stop_flag,
+            )
         {
             break;
         }
@@ -2174,7 +2301,7 @@ fn execute_worker_day_job(
     already_sent_hashes: Vec<u64>,
     deferred_prewarm: Vec<PatrolColumn>,
     worker_threads: usize,
-    writer: &Mutex<TcpStream>,
+    writer: &Mutex<WorkerWriter>,
     cancel: &AtomicBool,
     stop_flag: &AtomicBool,
 ) {
@@ -2697,5 +2824,136 @@ mod tests {
 
         worker_late.stop();
         cmd.shutdown();
+    }
+
+    struct ScriptedShortWriter {
+        written: Vec<u8>,
+        steps: VecDeque<Result<usize, ErrorKind>>,
+        default_err: ErrorKind,
+    }
+
+    impl Write for ScriptedShortWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            match self.steps.pop_front() {
+                Some(Ok(max_n)) => {
+                    let n = buf.len().min(max_n);
+                    self.written.extend_from_slice(&buf[..n]);
+                    Ok(n)
+                }
+                Some(Err(kind)) => Err(std::io::Error::new(kind, "scripted write error")),
+                None => Err(std::io::Error::new(self.default_err, "scripted stall")),
+            }
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_worker_atomic_frame_write_retries_poisons_and_protects_match_init() {
+        let stop = AtomicBool::new(false);
+        let frame_a = encode_frame(MSG_ROUTE_COLUMNS, 3, 2, 0, b"payload-alpha-0123456789");
+        let frame_b = encode_frame(MSG_HEARTBEAT, 3, 2, 0, b"hb");
+
+        // 1. Partial writes interleaved with Interrupted / WouldBlock / TimedOut complete intact
+        let mut flaky_ok = ScriptedShortWriter {
+            written: Vec::new(),
+            steps: VecDeque::from(vec![
+                Ok(7),
+                Err(ErrorKind::Interrupted),
+                Err(ErrorKind::WouldBlock),
+                Ok(9),
+                Err(ErrorKind::TimedOut),
+                Ok(1024),
+            ]),
+            default_err: ErrorKind::TimedOut,
+        };
+        let mut healthy = true;
+        assert!(write_frame_atomic_to(
+            &mut flaky_ok,
+            &mut healthy,
+            &frame_a,
+            &stop,
+            Duration::from_millis(80),
+        ));
+        assert!(healthy);
+        assert_eq!(flaky_ok.written, frame_a);
+
+        // 2. Persistent TimedOut after partial bytes poisons healthy=false and blocks subsequent frames
+        let mut stalled = ScriptedShortWriter {
+            written: Vec::new(),
+            steps: VecDeque::from(vec![Ok(10)]),
+            default_err: ErrorKind::TimedOut,
+        };
+        let mut healthy2 = true;
+        assert!(!write_frame_atomic_to(
+            &mut stalled,
+            &mut healthy2,
+            &frame_a,
+            &stop,
+            Duration::from_millis(15),
+        ));
+        assert!(!healthy2, "partial timeout must poison writer health");
+        let torn_len = stalled.written.len();
+        assert_eq!(torn_len, 10);
+
+        assert!(
+            !write_frame_atomic_to(
+                &mut stalled,
+                &mut healthy2,
+                &frame_b,
+                &stop,
+                Duration::from_millis(50),
+            ),
+            "poisoned writer must reject subsequent frames immediately"
+        );
+        assert_eq!(
+            stalled.written.len(),
+            torn_len,
+            "poisoned writer must never append a new HXCL header after a torn frame"
+        );
+
+        // 3. WorkerConn::enqueue must never evict MSG_MATCH_INIT at tx_queue[0] under broadcast flood
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (srv_stream, _) = listener.accept().unwrap();
+        let init_frame = Arc::new(encode_frame(MSG_MATCH_INIT, 9, 0, 0, b"init-cfg"));
+        let mut conn = WorkerConn::new(srv_stream, Some(Arc::clone(&init_frame)));
+        for d in 1..=(MAX_TX_QUEUE_FRAMES + 12) {
+            let day_f = Arc::new(encode_frame(MSG_DAY_BROADCAST, 9, d as u16, 0, b"day"));
+            conn.enqueue(day_f);
+        }
+        assert_eq!(conn.tx_queue.len(), MAX_TX_QUEUE_FRAMES);
+        let front = conn.tx_queue.front().unwrap();
+        let mut hdr_arr = [0u8; 24];
+        hdr_arr.copy_from_slice(&front[..24]);
+        let front_hdr = decode_header(&hdr_arr).unwrap();
+        assert_eq!(
+            front_hdr.msg_type, MSG_MATCH_INIT,
+            "MSG_MATCH_INIT must survive backpressure eviction"
+        );
+
+        // 4. WorkerWriter poisons healthy=false and shuts down TcpStream on failure, waking peer
+        let mut peer_reader = client;
+        peer_reader
+            .set_read_timeout(Some(Duration::from_millis(200)))
+            .unwrap();
+        let ww = Mutex::new(WorkerWriter::new(conn.stream));
+        assert!(write_all_frame(&ww, &frame_b, &stop));
+        let stopped_now = AtomicBool::new(true);
+        assert!(!write_all_frame(&ww, &frame_a, &stopped_now));
+        assert!(!ww.lock().unwrap().healthy);
+        assert!(
+            !write_all_frame(&ww, &frame_b, &stop),
+            "WorkerWriter must stay poisoned once healthy=false"
+        );
+        let mut rx_check = Vec::new();
+        peer_reader.read_to_end(&mut rx_check).unwrap();
+        assert_eq!(
+            rx_check, frame_b,
+            "peer must receive exact complete frame_b followed by clean EOF from Shutdown::Both"
+        );
     }
 }
