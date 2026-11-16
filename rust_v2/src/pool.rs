@@ -1193,7 +1193,14 @@ fn synthesize_stitched_flat_plan(
                     if t_meet > prob.day_steps {
                         continue;
                     }
-                    let gain = (deficit as i64) * 1_000 - (d as i64) * 80;
+                    let ef = col.end_fuel as i32;
+                    let starve_bonus = if !prob.is_last_day && ef < prob.starve_fuel_line {
+                        let g = (prob.starve_fuel_line - ef) as i64;
+                        g * g * 1_200 + 80_000
+                    } else {
+                        0
+                    };
+                    let gain = (deficit as i64) * 1_000 + starve_bonus - (d as i64) * 80;
                     if gain > best_gain {
                         best_gain = gain;
                         best_p = Some((p, ec));
@@ -1351,11 +1358,13 @@ struct StitchDfsCtx<'a> {
     prob: &'a SolverProblem,
     cands: &'a [Vec<PatrolColumn>],
     suffix_chain_union: &'a [BitMask256],
+    suffix_max_sum_chains: &'a [i32],
     suffix_max_udons: &'a [i32],
     single_stock_mask: BitMask256,
     two_stock_mask: BitMask256,
     oracle_tbl: &'a [i64; MAX_CELLS],
     deadline: Instant,
+    branch_cap: usize,
     combos_evaluated: u64,
     timed_out: bool,
     best_new_chains: i32,
@@ -1423,7 +1432,10 @@ impl<'a> StitchDfsCtx<'a> {
             return;
         }
 
-        let (max_union, max_daily) = bitor_and_popcount_256(&curr_chains, &self.suffix_chain_union[p]);
+        let cur_daily = curr_chains.popcount();
+        let (max_union, union_daily) =
+            bitor_and_popcount_256(&curr_chains, &self.suffix_chain_union[p]);
+        let max_daily = union_daily.min(cur_daily + self.suffix_max_sum_chains[p]);
         let max_new = max_union.popcount_andnot(&self.prob.match_chain_mask);
         if max_new < self.best_new_chains
             || (max_new == self.best_new_chains && max_daily < self.best_daily_chains)
@@ -1441,7 +1453,23 @@ impl<'a> StitchDfsCtx<'a> {
         }
 
         let shard = &self.cands[p];
-        for (ci, col) in shard.iter().enumerate() {
+        let mut curr_or_match = curr_chains;
+        curr_or_match.bitor_assign(&self.prob.match_chain_mask);
+        let mut ord = [(0i64, 0u16); 64];
+        let mut ord_len = 0usize;
+        for (ci, col) in shard.iter().enumerate().take(64) {
+            let mn = col.chain_mask.popcount_andnot(&curr_or_match) as i64;
+            let md = col.chain_mask.popcount_andnot(&curr_chains) as i64;
+            let key = mn * 1_000_000 + md * 10_000 + (col.udon_count as i64) * 16 - (ci as i64);
+            ord[ord_len] = (key, ci as u16);
+            ord_len += 1;
+        }
+        ord[..ord_len].sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        let lim = ord_len.min(self.branch_cap);
+
+        for &(_, ci_u16) in &ord[..lim] {
+            let ci = ci_u16 as usize;
+            let col = &shard[ci];
             if self.timed_out {
                 break;
             }
@@ -1600,7 +1628,36 @@ impl ExactSetPackingStitcher {
             });
 
             if list.len() > 63 {
-                list.truncate(63);
+                let mut kept_idx: Vec<usize> = Vec::with_capacity(63);
+                let mut used = vec![false; list.len()];
+                for req_refuel in [false, true] {
+                    if req_refuel && prob.num_tankers == 0 {
+                        continue;
+                    }
+                    for ch in 0..prob.num_chains {
+                        if kept_idx.len() >= 63 {
+                            break;
+                        }
+                        if let Some(i) = list.iter().position(|c| {
+                            (c.need_refuel_count > 0) == req_refuel && c.chain_mask.get(ch as i32)
+                        }) {
+                            if !used[i] {
+                                used[i] = true;
+                                kept_idx.push(i);
+                            }
+                        }
+                    }
+                }
+                for i in 0..list.len() {
+                    if kept_idx.len() >= 63 {
+                        break;
+                    }
+                    if !used[i] {
+                        kept_idx.push(i);
+                    }
+                }
+                kept_idx.sort_unstable();
+                list = kept_idx.into_iter().map(|i| list[i].clone()).collect();
             }
             if !list.iter().any(|c| {
                 c.route_hash == fallback_col.route_hash && c.acts_kind == fallback_col.acts_kind
@@ -1611,17 +1668,24 @@ impl ExactSetPackingStitcher {
         }
 
         let mut suffix_chain_union = vec![BitMask256::default(); np + 1];
+        let mut suffix_max_sum_chains = vec![0i32; np + 1];
         let mut suffix_max_udons = vec![0i32; np + 1];
         for p in (0..np).rev() {
             let mut u = suffix_chain_union[p + 1];
+            let mut max_c = 0i32;
             let mut max_u = 0i32;
             for c in &cands[p] {
                 u.bitor_assign(&c.chain_mask);
+                let cc = c.chain_mask.popcount();
+                if cc > max_c {
+                    max_c = cc;
+                }
                 if (c.udon_count as i32) > max_u {
                     max_u = c.udon_count as i32;
                 }
             }
             suffix_chain_union[p] = u;
+            suffix_max_sum_chains[p] = suffix_max_sum_chains[p + 1] + max_c;
             suffix_max_udons[p] = suffix_max_udons[p + 1] + max_u;
         }
 
@@ -1639,11 +1703,13 @@ impl ExactSetPackingStitcher {
             prob,
             cands: &cands,
             suffix_chain_union: &suffix_chain_union,
+            suffix_max_sum_chains: &suffix_max_sum_chains,
             suffix_max_udons: &suffix_max_udons,
             single_stock_mask,
             two_stock_mask,
             oracle_tbl: &oracle_tbl,
             deadline,
+            branch_cap: 64,
             combos_evaluated: 0,
             timed_out: false,
             best_new_chains: -1,
@@ -1719,17 +1785,23 @@ impl ExactSetPackingStitcher {
 
         let mut sel_buf = [0u16; MAX_AGENTS];
         let mut req_buf = [RefuelReqSpec::default(); MAX_AGENTS];
-        ctx.dfs(
-            0,
-            &mut sel_buf,
-            BitMask256::default(),
-            BitMask256::default(),
-            BitMask256::default(),
-            0,
-            0,
-            &mut req_buf,
-            0,
-        );
+        for cap in [5usize, 14, 64] {
+            if ctx.timed_out {
+                break;
+            }
+            ctx.branch_cap = cap;
+            ctx.dfs(
+                0,
+                &mut sel_buf,
+                BitMask256::default(),
+                BitMask256::default(),
+                BitMask256::default(),
+                0,
+                0,
+                &mut req_buf,
+                0,
+            );
+        }
 
         let combos_evaluated = ctx.combos_evaluated;
         let mut best_res: Option<StitchResult> = None;

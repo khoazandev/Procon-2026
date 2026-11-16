@@ -4291,12 +4291,12 @@ pub fn solve_day_matheuristic(
         if !prob.is_last_day && cfg.players >= 6 {
             for c in 0..prob.grid.n {
                 if prob.grid.is_road[c] != 0 {
-                    let r_pen = (repr.crowd.marginal_road_risk[c] / 25).min(9_500);
+                    // Gentle tie-break among equal-step paths; never boycott 1-step smooth roads
+                    // when 9..19 rival teams share the denominator anyway.
+                    let r_pen = (repr.crowd.marginal_road_risk[c] / 120).min(900);
                     prob.road_pen[c] = prob.road_pen[c].max(r_pen);
                 }
             }
-            prob.eve_of_bottleneck |= repr.crowd.eve_of_bottleneck_true;
-            prob.fragile_roads |= repr.crowd.fragile_roads_true;
         }
 
         for s in 0..prob.num_spots {
@@ -4576,11 +4576,69 @@ pub fn solve_day_matheuristic(
         }
     }
 
-    // 4b. Remote PC 2 Drain + AVX2 ExactSetPackingStitcher
+    // 4b. Remote PC 2 Drain + Forced Uncovered-Chain Columns + AVX2 ExactSetPackingStitcher
     let mut oracle_scores: Vec<(u16, i64)> = Vec::new();
     if let Some(cmd) = opts.commander {
         cmd.drain_day_results(opts.match_epoch, current_day_1idx, &mut pool, &mut oracle_scores);
     }
+    let mut best_raw_chains = -1i32;
+    let mut best_raw_mask = BitMask256::default();
+    if prob.num_patrols > 0 && (time_budget_ms >= 50.0 || opts.commander.is_some()) {
+        for rp in &raw_plans {
+            let tr_rp = crate::sim::simulate_day_trace(
+                &prob.grid,
+                prob.day_steps,
+                prob.fuel_limit,
+                prob.num_spots,
+                prob.num_agents,
+                &prob.cell_spot[..prob.grid.n],
+                &prob.spot_chain[..prob.num_spots],
+                &prob.spot_stock[..prob.num_spots],
+                &prob.agent_type[..prob.num_agents],
+                &prob.agent_cell[..prob.num_agents],
+                &prob.agent_fuel[..prob.num_agents],
+                Some(&prob.agent_daily_coll[..prob.num_agents]),
+                rp,
+                false,
+            );
+            if tr_rp.daily_chains > best_raw_chains {
+                best_raw_chains = tr_rp.daily_chains;
+                best_raw_mask = tr_rp.daily_chain_mask;
+            }
+        }
+        if !w1_early_stopped {
+            let mut target_chains = BitMask256::default();
+            for ch in 0..prob.num_chains.min(MAX_CHAINS) {
+                let has_stock = (0..prob.num_spots)
+                    .any(|s| prob.spot_chain[s] == ch as i32 && prob.spot_stock[s] > 0);
+                if !has_stock {
+                    continue;
+                }
+                let mut shard_cov = 0usize;
+                for p in 0..prob.num_patrols {
+                    if pool.columns_for(p).iter().any(|c| c.chain_mask.get(ch as i32)) {
+                        shard_cov += 1;
+                    }
+                }
+                if !best_raw_mask.get(ch as i32) || shard_cov < 2.min(prob.num_patrols) {
+                    target_chains.set(ch as i32);
+                }
+            }
+
+            if target_chains.popcount() > 0 {
+                let forced_cols = crate::beam::ChokudaiBeamEngine::seed_uncovered_chain_columns(
+                    &prob,
+                    repr_opt.as_deref(),
+                    &target_chains,
+                    crate::pool::SOURCE_BEAM_LOCAL,
+                );
+                for col in forced_cols {
+                    pool.insert(col);
+                }
+            }
+        }
+    }
+
     if prob.num_patrols > 0
         && pool.total_columns() > 0
         && (time_budget_ms >= 50.0 || opts.commander.is_some())
@@ -4606,7 +4664,12 @@ pub fn solve_day_matheuristic(
             oracle_opt,
             stitch_ms,
         ) {
-            raw_plans.push(stitched.plan);
+            if prob.is_last_day
+                || !oracle_scores.is_empty()
+                || stitched.daily_chains > best_raw_chains
+            {
+                raw_plans.push(stitched.plan);
+            }
         }
     }
 
