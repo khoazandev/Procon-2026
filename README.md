@@ -87,9 +87,11 @@ powershell -ExecutionPolicy Bypass -File rust_v2\build.ps1 -Test
 .\rust_v2\bin\hexudon.exe play --server vn --url https://hexudon.hairbui76.id.vn --token <JWT> --game-id <GAME_ID> --cluster-bind 0.0.0.0:9737 --verbose
 .\rust_v2\bin\hexudon.exe worker --connect <COMMANDER_IP>:9737
 
-# 5. Chạy Benchmark Offline (VN Mock 8 map / VN Practice 5 map / JP Official 18 map / Toàn bộ 31 map)
+# 5. Chạy Benchmark Offline, Tự đấu 20 tiến trình & Chẩn đoán lỗ hổng JP
 .\rust_v2\bin\hexudon.exe bench-mock --budget 2.0
 .\rust_v2\bin\hexudon.exe bench-vn   --budget 2.0
 .\rust_v2\bin\hexudon.exe bench-jp   --budget 2.0 --teams 10
 .\rust_v2\bin\hexudon.exe bench-all  --budget 2.0
+.\rust_v2\bin\hexudon.exe selfplay   --map Q01 --clients 20 --budget 0.5 --threads 1 --day-seconds 6
+.\rust_v2\bin\hexudon.exe diagnose   --map final_m1 --budget 2.0 --teams 10
 ```
