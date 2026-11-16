@@ -4,6 +4,9 @@
 .superpowers/
 scratch/
 
+# Local credentials (NEVER commit)
+.secrets/
+
 # Offline benchmark outputs & local datasets (.bench/vn/mock_contest_maps.json is tracked)
 .bench/
 

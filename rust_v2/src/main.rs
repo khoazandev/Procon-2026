@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use hexudon_v2::arena::{
@@ -5,8 +6,12 @@ use hexudon_v2::arena::{
     write_bench_results_with_budget, MapBenchRow,
 };
 use hexudon_v2::http_client::{
-    run_live_match_with_cluster, JpServerClient, MatchMode, VnServerClient,
+    run_live_match_with_cluster, vn_game_status, vn_list_games, vn_pick_game, vn_practice_reset,
+    JpServerClient, MatchMode, MatchServerApi, VnServerClient,
 };
+use hexudon_v2::json::{parse_json, JsonVal};
+
+const VN_DEFAULT_URL: &str = "https://hexudon.hairbui76.id.vn";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServerKind {
@@ -14,19 +19,51 @@ pub enum ServerKind {
     Vn,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct PlayArgs {
-    pub server: ServerKind,
-    pub url: String,
+/// Server URL + credentials. Each field falls back to env vars, then to the
+/// key=value account file (default `.secrets/vn_account.txt`).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct AuthArgs {
+    pub url: Option<String>,
     pub token: Option<String>,
     pub username: Option<String>,
     pub password: Option<String>,
+    pub account: Option<PathBuf>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PlayArgs {
+    pub server: ServerKind,
+    pub auth: AuthArgs,
     pub game_id: Option<String>,
-    pub mode: MatchMode,
+    pub question: Option<String>,
+    pub mode: Option<MatchMode>,
     pub margin_sec: f64,
     pub budget_sec: f64,
     pub threads: usize,
     pub cluster_bind: Option<String>,
+    pub verbose: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServeArgs {
+    pub map: String,
+    pub config: Option<PathBuf>,
+    pub addr: String,
+    pub teams: usize,
+    pub bots: usize,
+    pub practice: bool,
+    pub day_seconds: Option<f64>,
+    pub verbose: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PracticeAllArgs {
+    pub auth: AuthArgs,
+    pub maps: Option<String>,
+    pub reset: bool,
+    pub margin_sec: f64,
+    pub budget_sec: f64,
+    pub threads: usize,
     pub verbose: bool,
 }
 
@@ -51,6 +88,9 @@ pub enum CliCommand {
     Help,
     Version,
     Play(PlayArgs),
+    Games(AuthArgs),
+    PracticeAll(PracticeAllArgs),
+    Serve(ServeArgs),
     Worker(WorkerArgs),
     BenchMock(BenchSuiteArgs),
     BenchVn(BenchSuiteArgs),
@@ -194,14 +234,42 @@ fn parse_worker_args(tokens: &[String]) -> Result<CliCommand, String> {
     }))
 }
 
+fn parse_mode(mv: &str) -> Result<MatchMode, String> {
+    match mv.to_ascii_lowercase().as_str() {
+        "live" => Ok(MatchMode::Live),
+        "practice" => Ok(MatchMode::Practice),
+        "competitive" => Ok(MatchMode::Competitive),
+        _ => Err(format!(
+            "invalid --mode '{}' (expected 'live', 'practice', or 'competitive')",
+            mv
+        )),
+    }
+}
+
+/// Consumes one of `--url/--token/--username/--password/--account`; returns false otherwise.
+fn parse_auth_flag(tokens: &[String], i: &mut usize, a: &mut AuthArgs) -> Result<bool, String> {
+    let flag = tokens[*i].clone();
+    let slot = match flag.as_str() {
+        "--url" => &mut a.url,
+        "--token" => &mut a.token,
+        "--username" => &mut a.username,
+        "--password" => &mut a.password,
+        "--account" => {
+            a.account = Some(PathBuf::from(next_val(tokens, i, &flag)?));
+            return Ok(true);
+        }
+        _ => return Ok(false),
+    };
+    *slot = Some(next_val(tokens, i, &flag)?.to_string());
+    Ok(true)
+}
+
 fn parse_play_args(tokens: &[String]) -> Result<CliCommand, String> {
     let mut server: Option<ServerKind> = None;
-    let mut url: Option<String> = None;
-    let mut token: Option<String> = None;
-    let mut username: Option<String> = None;
-    let mut password: Option<String> = None;
+    let mut auth = AuthArgs::default();
     let mut game_id: Option<String> = None;
-    let mut mode = MatchMode::Live;
+    let mut question: Option<String> = None;
+    let mut mode: Option<MatchMode> = None;
     let mut margin_sec = 3.0f64;
     let mut budget_sec = 2.0f64;
     let mut threads = 0usize;
@@ -210,6 +278,10 @@ fn parse_play_args(tokens: &[String]) -> Result<CliCommand, String> {
 
     let mut i = 0usize;
     while i < tokens.len() {
+        if parse_auth_flag(tokens, &mut i, &mut auth)? {
+            i += 1;
+            continue;
+        }
         match tokens[i].as_str() {
             "-h" | "--help" => return Ok(CliCommand::Help),
             "--server" => {
@@ -225,35 +297,14 @@ fn parse_play_args(tokens: &[String]) -> Result<CliCommand, String> {
                     ));
                 }
             }
-            "--url" => {
-                url = Some(next_val(tokens, &mut i, "--url")?.to_string());
-            }
-            "--token" => {
-                token = Some(next_val(tokens, &mut i, "--token")?.to_string());
-            }
-            "--username" => {
-                username = Some(next_val(tokens, &mut i, "--username")?.to_string());
-            }
-            "--password" => {
-                password = Some(next_val(tokens, &mut i, "--password")?.to_string());
-            }
             "--game-id" => {
                 game_id = Some(next_val(tokens, &mut i, "--game-id")?.to_string());
             }
+            "--question" | "-q" => {
+                question = Some(next_val(tokens, &mut i, "--question")?.to_string());
+            }
             "--mode" => {
-                let mv = next_val(tokens, &mut i, "--mode")?;
-                if mv.eq_ignore_ascii_case("live") {
-                    mode = MatchMode::Live;
-                } else if mv.eq_ignore_ascii_case("practice") {
-                    mode = MatchMode::Practice;
-                } else if mv.eq_ignore_ascii_case("competitive") {
-                    mode = MatchMode::Competitive;
-                } else {
-                    return Err(format!(
-                        "invalid --mode '{}' (expected 'live', 'practice', or 'competitive')",
-                        mv
-                    ));
-                }
+                mode = Some(parse_mode(next_val(tokens, &mut i, "--mode")?)?);
             }
             "--margin" => {
                 margin_sec = parse_f64_flag(next_val(tokens, &mut i, "--margin")?, "--margin")?;
@@ -279,19 +330,17 @@ fn parse_play_args(tokens: &[String]) -> Result<CliCommand, String> {
         i += 1;
     }
 
-    let srv = server.ok_or_else(|| "missing required flag '--server jp|vn'".to_string())?;
-    let u = url.ok_or_else(|| "missing required flag '--url <URL>'".to_string())?;
-    if srv == ServerKind::Vn && game_id.as_deref().unwrap_or("").is_empty() {
-        return Err("missing required flag '--game-id <ID>' for '--server vn'".to_string());
+    // VN defaults to the official URL + account file, so only JP strictly needs --url.
+    let srv = server.unwrap_or(ServerKind::Vn);
+    if srv == ServerKind::Jp && auth.url.is_none() {
+        return Err("missing required flag '--url <URL>' for '--server jp'".to_string());
     }
 
     Ok(CliCommand::Play(PlayArgs {
         server: srv,
-        url: u,
-        token,
-        username,
-        password,
+        auth,
         game_id,
+        question,
         mode,
         margin_sec,
         budget_sec,
@@ -299,6 +348,90 @@ fn parse_play_args(tokens: &[String]) -> Result<CliCommand, String> {
         cluster_bind,
         verbose,
     }))
+}
+
+fn parse_games_args(tokens: &[String]) -> Result<CliCommand, String> {
+    let mut auth = AuthArgs::default();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if !parse_auth_flag(tokens, &mut i, &mut auth)? {
+            match tokens[i].as_str() {
+                "-h" | "--help" => return Ok(CliCommand::Help),
+                other => return Err(format!("unknown option '{}' for 'games'", other)),
+            }
+        }
+        i += 1;
+    }
+    Ok(CliCommand::Games(auth))
+}
+
+fn parse_practice_all_args(tokens: &[String]) -> Result<CliCommand, String> {
+    let mut a = PracticeAllArgs {
+        auth: AuthArgs::default(),
+        maps: None,
+        reset: true,
+        margin_sec: 3.0,
+        budget_sec: 2.0,
+        threads: 0,
+        verbose: false,
+    };
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if parse_auth_flag(tokens, &mut i, &mut a.auth)? {
+            i += 1;
+            continue;
+        }
+        match tokens[i].as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--maps" => a.maps = Some(next_val(tokens, &mut i, "--maps")?.to_string()),
+            "--no-reset" => a.reset = false,
+            "--margin" => {
+                a.margin_sec = parse_f64_flag(next_val(tokens, &mut i, "--margin")?, "--margin")?
+            }
+            "--budget" => {
+                a.budget_sec = parse_f64_flag(next_val(tokens, &mut i, "--budget")?, "--budget")?
+            }
+            "--threads" => {
+                a.threads = parse_usize_flag(next_val(tokens, &mut i, "--threads")?, "--threads")?
+            }
+            "--verbose" => a.verbose = true,
+            other => return Err(format!("unknown option '{}' for 'practice-all'", other)),
+        }
+        i += 1;
+    }
+    Ok(CliCommand::PracticeAll(a))
+}
+
+fn parse_serve_args(tokens: &[String]) -> Result<CliCommand, String> {
+    let mut a = ServeArgs {
+        map: "Q1".to_string(),
+        config: None,
+        addr: "127.0.0.1:8080".to_string(),
+        teams: 1,
+        bots: 0,
+        practice: false,
+        day_seconds: None,
+        verbose: false,
+    };
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match tokens[i].as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--map" => a.map = next_val(tokens, &mut i, "--map")?.to_string(),
+            "--config" => a.config = Some(PathBuf::from(next_val(tokens, &mut i, "--config")?)),
+            "--addr" => a.addr = next_val(tokens, &mut i, "--addr")?.to_string(),
+            "--teams" => a.teams = parse_usize_flag(next_val(tokens, &mut i, "--teams")?, "--teams")?.max(1),
+            "--bots" => a.bots = parse_usize_flag(next_val(tokens, &mut i, "--bots")?, "--bots")?,
+            "--practice" => a.practice = true,
+            "--day-seconds" => {
+                a.day_seconds = Some(parse_f64_flag(next_val(tokens, &mut i, "--day-seconds")?, "--day-seconds")?)
+            }
+            "--verbose" => a.verbose = true,
+            other => return Err(format!("unknown option '{}' for 'serve'", other)),
+        }
+        i += 1;
+    }
+    Ok(CliCommand::Serve(a))
 }
 
 pub fn parse_cli_args<I, S>(args: I) -> Result<CliCommand, String>
@@ -318,6 +451,9 @@ where
         "-h" | "--help" | "help" => Ok(CliCommand::Help),
         "-V" | "--version" | "version" => Ok(CliCommand::Version),
         "play" => parse_play_args(rest),
+        "games" => parse_games_args(rest),
+        "practice-all" => parse_practice_all_args(rest),
+        "serve" => parse_serve_args(rest),
         "worker" => parse_worker_args(rest),
         "bench-mock" => match parse_bench_args(rest, ".bench/mock_contest.json", None, false)? {
             Some(b) => Ok(CliCommand::BenchMock(b)),
@@ -352,16 +488,33 @@ USAGE:
 
 SUBCOMMANDS:
   play         Connect to a live JP or VN HEXUDON match server (Two-Phase Blitz + Island ALNS/SA)
+  games        List VN matches/questions with their game_id and open status
+  practice-all Reset + play every open VN practice question, compare with captured top-1
+  serve        Local match server (VN + JP API) with in-process bots, for offline testing
   worker       Run PC 2 Core i5 LAN Cluster Worker & Day d+1 Oracle (zero HTTP calls)
   bench-mock   Run 20-team parallel shared-traffic arena on VN Mock Contest maps (8 maps)
   bench-vn     Run solo VN Practice benchmark against captured VN leaderboard (5 maps: Q1..Q5)
   bench-jp     Run multi-team arena on Official JP Tournament maps (18 maps)
   bench-all    Run all three offline suites (VN Mock + VN Practice + JP Official = 31 maps)
 
+VN CREDENTIALS (each: flag > env > account file, default .secrets/vn_account.txt):
+  --url (HEXUDON_URL, url=)  --token (HEXUDON_TOKEN, token=)
+  --username (HEXUDON_USER, username=)  --password (HEXUDON_PASS, password=)  --account <FILE>
+
 PLAY OPTIONS:
-  hexudon play --server jp|vn --url <URL> [--token <TOK>] [--username <U> --password <P>]
-               [--game-id <ID>] [--mode live|practice|competitive] [--margin 3.0]
-               [--budget 2.0] [--threads 0] [--cluster-bind <IP:PORT>] [--verbose]
+  hexudon play [--server vn|jp] [--question Q1 | --game-id <ID>] [--mode live|practice|competitive]
+               [--margin 3.0] [--budget 2.0] [--threads 0] [--cluster-bind <IP:PORT>] [--verbose]
+  hexudon play --server jp --url <URL> --token <TOK> ...
+
+GAMES / PRACTICE OPTIONS:
+  hexudon games
+  hexudon practice-all [--maps <SUBSTR>] [--no-reset] [--budget 2.0] [--margin 3.0] [--threads 0] [--verbose]
+
+SERVE OPTIONS:
+  hexudon serve [--map Q1 | --config <FILE.json>] [--addr 127.0.0.1:8080] [--teams 1] [--bots 0]
+                [--practice] [--day-seconds S] [--verbose]
+    --practice      a day resolves as soon as all human teams submitted (VN practice; not for JP client)
+    --day-seconds   override day length in deadline mode (default: map daySeconds)
 
 WORKER OPTIONS:
   hexudon worker --connect <IP:PORT> [--threads 0]
@@ -408,6 +561,71 @@ fn resolve_out_path(repo_root: &Path, out: &Path) -> PathBuf {
     }
 }
 
+/// Parses `key=value` lines (ignores blanks, `#` comments and empty values).
+fn parse_kv(text: &str) -> HashMap<String, String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
+        .filter(|(k, v)| !k.is_empty() && !v.is_empty())
+        .collect()
+}
+
+struct VnSession {
+    url: String,
+    token: String,
+    file: HashMap<String, String>,
+}
+
+fn vn_session(a: &AuthArgs) -> Result<VnSession, String> {
+    let path = a
+        .account
+        .clone()
+        .unwrap_or_else(|| detect_repo_root().join(".secrets/vn_account.txt"));
+    let file = match std::fs::read_to_string(&path) {
+        Ok(t) => parse_kv(&t),
+        Err(e) if a.account.is_some() => {
+            return Err(format!("cannot read account file {}: {}", path.display(), e))
+        }
+        Err(_) => HashMap::new(),
+    };
+    let pick = |cli: &Option<String>, env: &str, key: &str| -> Option<String> {
+        cli.clone()
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var(env).ok().filter(|s| !s.is_empty()))
+            .or_else(|| file.get(key).cloned())
+    };
+    let url = pick(&a.url, "HEXUDON_URL", "url").unwrap_or_else(|| VN_DEFAULT_URL.to_string());
+    let token = match pick(&a.token, "HEXUDON_TOKEN", "token") {
+        Some(t) => t,
+        None => {
+            let (u, p) = pick(&a.username, "HEXUDON_USER", "username")
+                .zip(pick(&a.password, "HEXUDON_PASS", "password"))
+                .ok_or_else(|| {
+                    format!(
+                        "missing VN credentials: fill username/password in {} or pass --username/--password",
+                        path.display()
+                    )
+                })?;
+            VnServerClient::login_vn(&url, &u, &p).map_err(|e| format!("VN signin failed: {}", e))?
+        }
+    };
+    Ok(VnSession { url, token, file })
+}
+
+fn print_live_report(tag: &str, rep: &hexudon_v2::http_client::LiveMatchReport) {
+    println!(
+        "{} match finished: days={} chains={} daily_sum={} udons={} mismatches={}",
+        tag,
+        rep.days_completed,
+        rep.unique_chains,
+        rep.daily_chains_sum,
+        rep.total_udons,
+        rep.mismatches.len()
+    );
+}
+
 fn run_play(args: PlayArgs) -> Result<(), String> {
     let threads = resolve_threads(args.threads);
     let commander = if let Some(ref bind_addr) = args.cluster_bind {
@@ -417,14 +635,17 @@ fn run_play(args: PlayArgs) -> Result<(), String> {
     };
     match args.server {
         ServerKind::Jp => {
+            let url = args.auth.url.clone().unwrap_or_default();
             let token = args
+                .auth
                 .token
+                .clone()
                 .or_else(|| std::env::var("HEXUDON_TOKEN").ok().filter(|s| !s.is_empty()))
                 .ok_or_else(|| {
                     "missing token for JP server (pass --token <TOK> or set HEXUDON_TOKEN)"
                         .to_string()
                 })?;
-            let mut client = JpServerClient::new(&args.url, &token, 100);
+            let mut client = JpServerClient::new(&url, &token, 100);
             let rep = run_live_match_with_cluster(
                 &mut client,
                 args.margin_sec,
@@ -435,44 +656,38 @@ fn run_play(args: PlayArgs) -> Result<(), String> {
                 commander.as_ref(),
             )
             .map_err(|e| format!("JP live match error: {}", e))?;
-            println!(
-                "JP match finished: days={} chains={} daily_sum={} udons={} mismatches={}",
-                rep.days_completed,
-                rep.unique_chains,
-                rep.daily_chains_sum,
-                rep.total_udons,
-                rep.mismatches.len()
-            );
+            print_live_report("JP", &rep);
             Ok(())
         }
         ServerKind::Vn => {
-            let game_id = args
-                .game_id
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "missing --game-id for VN server".to_string())?;
-            let token = if let Some(tok) = args.token.filter(|s| !s.is_empty()) {
-                tok
-            } else if let (Some(u), Some(p)) = (
-                args.username
-                    .or_else(|| std::env::var("HEXUDON_USER").ok().filter(|s| !s.is_empty())),
-                args.password
-                    .or_else(|| std::env::var("HEXUDON_PASS").ok().filter(|s| !s.is_empty())),
-            ) {
-                VnServerClient::login_vn(&args.url, &u, &p)
-                    .map_err(|e| format!("VN signin failed: {}", e))?
-            } else if let Ok(env_tok) = std::env::var("HEXUDON_TOKEN") {
-                if env_tok.trim().is_empty() {
-                    return Err("HEXUDON_TOKEN is empty".to_string());
+            let s = vn_session(&args.auth)?;
+            let file_mode = s.file.get("mode").map(|m| parse_mode(m)).transpose()?;
+            // --question > --game-id > file game_id > file question
+            let question = args.question.clone().or_else(|| {
+                if args.game_id.is_none() && !s.file.contains_key("game_id") {
+                    s.file.get("question").cloned()
+                } else {
+                    None
                 }
-                env_tok
+            });
+            let (game_id, mode) = if let Some(q) = question {
+                let games = vn_list_games(&s.url, &s.token).map_err(|e| format!("list games: {}", e))?;
+                let prefer_practice = args.mode.or(file_mode) != Some(MatchMode::Live);
+                let g = vn_pick_game(&games, &q, prefer_practice)
+                    .ok_or_else(|| format!("question '{}' not found (run 'hexudon games')", q))?;
+                let auto = if g.is_practice { MatchMode::Practice } else { MatchMode::Live };
+                println!("[vn] {} / {} -> game_id={}", g.match_name, g.name, g.game_id);
+                (g.game_id.clone(), args.mode.unwrap_or(auto))
             } else {
-                return Err(
-                    "missing VN credentials (pass --token <TOK> or --username <U> --password <P>)"
-                        .to_string(),
-                );
+                let gid = args
+                    .game_id
+                    .clone()
+                    .or_else(|| s.file.get("game_id").cloned())
+                    .ok_or_else(|| "missing --question <Q1> or --game-id <ID> for VN".to_string())?;
+                (gid, args.mode.or(file_mode).unwrap_or(MatchMode::Live))
             };
 
-            let mut client = VnServerClient::new(&args.url, &token, &game_id, args.mode, 120);
+            let mut client = VnServerClient::new(&s.url, &s.token, &game_id, mode, 120);
             let rep = run_live_match_with_cluster(
                 &mut client,
                 args.margin_sec,
@@ -483,17 +698,162 @@ fn run_play(args: PlayArgs) -> Result<(), String> {
                 commander.as_ref(),
             )
             .map_err(|e| format!("VN match error: {}", e))?;
-            println!(
-                "VN match finished: days={} chains={} daily_sum={} udons={} mismatches={}",
-                rep.days_completed,
-                rep.unique_chains,
-                rep.daily_chains_sum,
-                rep.total_udons,
-                rep.mismatches.len()
-            );
+            print_live_report("VN", &rep);
             Ok(())
         }
     }
+}
+
+fn run_games(auth: AuthArgs) -> Result<(), String> {
+    let s = vn_session(&auth)?;
+    let games = vn_list_games(&s.url, &s.token).map_err(|e| format!("list games: {}", e))?;
+    println!("{:<4} {:<22} {:<5} {:<9} {}", "MID", "MATCH", "Q", "STATUS", "GAME_ID");
+    for g in &games {
+        let status = if !g.active {
+            "inactive".to_string()
+        } else {
+            match vn_game_status(&s.url, &s.token, &g.game_id) {
+                200 => "open".to_string(),
+                404 => "deleted".to_string(),
+                403 | 409 => "not-open".to_string(),
+                code => format!("http-{}", code),
+            }
+        };
+        let kind = if g.is_practice { " (practice)" } else { "" };
+        println!(
+            "{:<4} {:<22} {:<5} {:<9} {}",
+            g.match_id,
+            format!("{}{}", g.match_name, kind),
+            g.name,
+            status,
+            g.game_id
+        );
+    }
+    Ok(())
+}
+
+/// Captured leaderboard top-1 `(chains, daily, udons)` keyed by question id.
+fn load_practice_top1(root: &Path) -> HashMap<String, (i64, i64, i64)> {
+    let Ok(text) = std::fs::read_to_string(root.join(".bench/vn/practice_maps.json")) else {
+        return HashMap::new();
+    };
+    let Ok(doc) = parse_json(&text) else { return HashMap::new() };
+    let num = |t: &JsonVal, k: &str| t.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+    doc.get("maps")
+        .and_then(|m| m.as_arr())
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|m| {
+            let t = m.get("top1")?;
+            Some((
+                m.get("qid")?.as_str()?.to_string(),
+                (num(t, "chains"), num(t, "daily"), num(t, "udons")),
+            ))
+        })
+        .collect()
+}
+
+/// Server-side score of our team from `GET /api/game/result` (practice has one team).
+fn server_score(client: &mut VnServerClient) -> Option<(i64, i64, i64)> {
+    let res = client.get_result().ok()??;
+    let detail = res.get("detail")?.as_obj()?;
+    let (_, d) = detail.first()?;
+    let num = |k: &str| d.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+    Some((num("distinct_types"), num("cumulative_daily_types"), num("total_servings")))
+}
+
+fn run_practice_all(a: PracticeAllArgs) -> Result<(), String> {
+    let s = vn_session(&a.auth)?;
+    let threads = resolve_threads(a.threads);
+    let top1 = load_practice_top1(&detect_repo_root());
+    let games = vn_list_games(&s.url, &s.token).map_err(|e| format!("list games: {}", e))?;
+    let picked: Vec<_> = games
+        .iter()
+        .filter(|g| g.is_practice && g.active)
+        .filter(|g| a.maps.as_deref().map_or(true, |m| g.name.contains(m)))
+        .collect();
+    if picked.is_empty() {
+        return Err("no active practice questions found (run 'hexudon games')".to_string());
+    }
+    let mut rows = Vec::new();
+    for g in picked {
+        println!("=== {} / {} ({}) ===", g.match_name, g.name, g.game_id);
+        if a.reset {
+            if let Err(e) = vn_practice_reset(&s.url, &s.token, &g.game_id) {
+                eprintln!("[practice-all] reset {} failed (continuing): {}", g.name, e);
+            }
+        }
+        let mut client = VnServerClient::new(&s.url, &s.token, &g.game_id, MatchMode::Practice, 120);
+        let row = match run_live_match_with_cluster(
+            &mut client,
+            a.margin_sec,
+            200,
+            a.budget_sec,
+            threads,
+            a.verbose,
+            None,
+        ) {
+            Ok(rep) => {
+                print_live_report("VN", &rep);
+                let ours = (rep.unique_chains as i64, rep.daily_chains_sum as i64, rep.total_udons as i64);
+                (g.name.clone(), Some(ours), server_score(&mut client), top1.get(&g.game_id).copied())
+            }
+            Err(e) => {
+                eprintln!("[practice-all] {} failed: {}", g.name, e);
+                (g.name.clone(), None, None, top1.get(&g.game_id).copied())
+            }
+        };
+        rows.push(row);
+    }
+
+    let fmt = |t: Option<(i64, i64, i64)>| t.map_or("-".to_string(), |(c, d, u)| format!("{}/{}/{}", c, d, u));
+    println!("\n{:<5} {:<14} {:<14} {:<14} {}", "Q", "OURS", "SERVER", "TOP1", "VERDICT");
+    for (name, ours, server, t1) in &rows {
+        let score = server.or(*ours);
+        let verdict = match (score, t1) {
+            (None, _) => "FAILED",
+            (Some(_), None) => "?",
+            (Some(s), Some(t)) if s > *t => "BEAT #1",
+            (Some(s), Some(t)) if s == *t => "TIE #1",
+            _ => "below #1",
+        };
+        println!("{:<5} {:<14} {:<14} {:<14} {}", name, fmt(*ours), fmt(*server), fmt(*t1), verdict);
+    }
+    Ok(())
+}
+
+fn run_serve(a: ServeArgs) -> Result<(), String> {
+    use hexudon_v2::server::{find_bench_map, serve_on, LocalMatch, ServeOptions};
+    let (map_name, cfg_json) = match &a.config {
+        Some(p) => {
+            let text = std::fs::read_to_string(p).map_err(|e| format!("read {}: {}", p.display(), e))?;
+            let name = p.file_stem().and_then(|s| s.to_str()).unwrap_or("custom").to_string();
+            (name, parse_json(&text).map_err(|e| format!("{}: {}", p.display(), e))?)
+        }
+        None => (a.map.clone(), find_bench_map(&detect_repo_root(), &a.map)?),
+    };
+    let m = LocalMatch::new(ServeOptions {
+        map_name: map_name.clone(),
+        cfg_json,
+        teams: a.teams,
+        bots: a.bots,
+        self_paced: a.practice,
+        day_seconds: a.day_seconds,
+        verbose: a.verbose,
+    })?;
+    let listener = std::net::TcpListener::bind(&a.addr).map_err(|e| format!("bind {}: {}", a.addr, e))?;
+    println!(
+        "[serve] map={} teams={} bots={} mode={} on http://{}",
+        map_name,
+        a.teams,
+        a.bots,
+        if a.practice { "practice (advance on submit)" } else { "deadline" },
+        a.addr
+    );
+    println!("[serve] VN: hexudon play --url http://{} --username me --password x -q {} --mode practice", a.addr, map_name);
+    println!("[serve] JP: hexudon play --server jp --url http://{} --token t1", a.addr);
+    serve_on(listener, m);
+    Ok(())
 }
 
 fn run_cli() -> Result<(), String> {
@@ -508,6 +868,9 @@ fn run_cli() -> Result<(), String> {
             Ok(())
         }
         CliCommand::Play(args) => run_play(args),
+        CliCommand::Games(auth) => run_games(auth),
+        CliCommand::PracticeAll(a) => run_practice_all(a),
+        CliCommand::Serve(a) => run_serve(a),
         CliCommand::Worker(w) => {
             hexudon_v2::cluster::run_worker_blocking(&w.connect, resolve_threads(w.threads))
         }
@@ -645,12 +1008,14 @@ mod tests {
             cmd_play,
             CliCommand::Play(PlayArgs {
                 server: ServerKind::Vn,
-                url: "https://hexudon.hairbui76.id.vn".to_string(),
-                token: Some("t".to_string()),
-                username: None,
-                password: None,
+                auth: AuthArgs {
+                    url: Some("https://hexudon.hairbui76.id.vn".to_string()),
+                    token: Some("t".to_string()),
+                    ..AuthArgs::default()
+                },
                 game_id: Some("g1".to_string()),
-                mode: MatchMode::Competitive,
+                question: None,
+                mode: Some(MatchMode::Competitive),
                 margin_sec: 3.0,
                 budget_sec: 2.0,
                 threads: 0,
@@ -676,12 +1041,14 @@ mod tests {
             cmd_play_jp,
             CliCommand::Play(PlayArgs {
                 server: ServerKind::Jp,
-                url: "http://127.0.0.1:8080".to_string(),
-                token: Some("tok123".to_string()),
-                username: None,
-                password: None,
+                auth: AuthArgs {
+                    url: Some("http://127.0.0.1:8080".to_string()),
+                    token: Some("tok123".to_string()),
+                    ..AuthArgs::default()
+                },
                 game_id: None,
-                mode: MatchMode::Live,
+                question: None,
+                mode: None,
                 margin_sec: 2.5,
                 budget_sec: 1.2,
                 threads: 4,
@@ -784,7 +1151,36 @@ mod tests {
             parse_cli_args(["hexudon", "--help"]).expect("parse --help"),
             CliCommand::Help
         );
-        assert!(parse_cli_args(["hexudon", "play", "--server", "vn", "--url", "http://x"]).is_err());
+        assert!(parse_cli_args(["hexudon", "play", "--server", "jp"]).is_err());
         assert!(parse_cli_args(["hexudon", "unknown-cmd"]).is_err());
+
+        // VN play defaults: server=vn, question resolved later, account file override.
+        match parse_cli_args(["hexudon", "play", "-q", "Q2", "--account", "x.txt"]).unwrap() {
+            CliCommand::Play(p) => {
+                assert_eq!(p.server, ServerKind::Vn);
+                assert_eq!(p.question.as_deref(), Some("Q2"));
+                assert_eq!(p.auth.account, Some(PathBuf::from("x.txt")));
+                assert_eq!(p.mode, None);
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+        assert!(matches!(parse_cli_args(["hexudon", "games"]).unwrap(), CliCommand::Games(_)));
+        match parse_cli_args(["hexudon", "practice-all", "--maps", "Q3", "--no-reset", "--budget=1"]).unwrap() {
+            CliCommand::PracticeAll(a) => {
+                assert_eq!(a.maps.as_deref(), Some("Q3"));
+                assert!(!a.reset);
+                assert_eq!(a.budget_sec, 1.0);
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_parse_kv_account_file() {
+        let kv = parse_kv("# c\nurl=https://x\nusername= u1 \npassword=\n\ngame_id=g=1\n");
+        assert_eq!(kv.get("url").map(String::as_str), Some("https://x"));
+        assert_eq!(kv.get("username").map(String::as_str), Some("u1"));
+        assert!(!kv.contains_key("password"));
+        assert_eq!(kv.get("game_id").map(String::as_str), Some("g=1"));
     }
 }

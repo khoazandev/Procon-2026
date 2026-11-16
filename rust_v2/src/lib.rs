@@ -12,6 +12,7 @@ pub mod pool;
 pub mod repr;
 pub mod roles;
 pub mod seeder;
+pub mod server;
 pub mod sim;
 pub mod solver;
 pub mod wire;

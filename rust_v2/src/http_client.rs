@@ -767,6 +767,84 @@ pub fn login_vn(base_url: &str, username: &str, password: &str) -> Result<String
     Ok(token.to_string())
 }
 
+/// One playable VN game discovered through the web manager API.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VnGame {
+    pub match_id: i64,
+    pub match_name: String,
+    pub is_practice: bool,
+    pub active: bool,
+    pub name: String,
+    pub game_id: String,
+}
+
+fn json_data_list(v: &JsonVal) -> &[JsonVal] {
+    v.get("data").and_then(|d| d.as_arr()).or_else(|| v.as_arr()).unwrap_or(&[])
+}
+
+/// Lists every match/question visible to the team. The manager API takes the raw JWT
+/// (no "Bearer " prefix). Practice questions have no `question_data.game_id`: the
+/// question id itself is the game id.
+pub fn vn_list_games(base_url: &str, token: &str) -> Result<Vec<VnGame>, ApiError> {
+    let mut mgr = HttpCore::new(base_url, Some(("Authorization".to_string(), token.to_string())), 0);
+    let matches = mgr.request_json("GET", "/manager/api/match", None)?.unwrap_or(JsonVal::Null);
+    let mut out = Vec::new();
+    for m in json_data_list(&matches) {
+        let Some(match_id) = m.get("id").and_then(|v| v.as_i64()) else { continue };
+        let match_name = m.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let is_practice = m.get("is_practice").and_then(|v| v.as_bool()).unwrap_or(false);
+        let active = m.get("is_active").and_then(|v| v.as_bool()).unwrap_or(false);
+        let path = format!("/manager/api/question?match%5Beq_id%5D={}", match_id);
+        let qs = mgr.request_json("GET", &path, None)?.unwrap_or(JsonVal::Null);
+        for q in json_data_list(&qs) {
+            let Some(qid) = q.get("id").and_then(|v| v.as_str()) else { continue };
+            let qdata = match q.get("question_data") {
+                Some(JsonVal::Str(s)) => parse_json(s).ok(),
+                Some(v) => Some(v.clone()),
+                None => None,
+            };
+            let game_id = qdata
+                .as_ref()
+                .and_then(|d| d.get("game_id"))
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(qid);
+            out.push(VnGame {
+                match_id,
+                match_name: match_name.clone(),
+                is_practice,
+                active,
+                name: q.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+                game_id: game_id.to_string(),
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Picks the game named `name` (case-insensitive). On ambiguity prefers active matches,
+/// then practice matches when `prefer_practice`.
+pub fn vn_pick_game<'a>(games: &'a [VnGame], name: &str, prefer_practice: bool) -> Option<&'a VnGame> {
+    games
+        .iter()
+        .filter(|g| g.name.eq_ignore_ascii_case(name) || g.game_id == name)
+        .max_by_key(|g| (g.active, g.is_practice == prefer_practice))
+}
+
+/// HTTP status of `GET /api/game/config` (200 = open, 404 = deleted, ...); 0 on transport error.
+pub fn vn_game_status(base_url: &str, token: &str, game_id: &str) -> u16 {
+    let mut http = HttpCore::new(base_url, Some(("Authorization".to_string(), format!("Bearer {}", token))), 0);
+    let path = format!("/api/game/config?game_id={}", url_encode_component(game_id));
+    http.request_raw("GET", &path, None).map(|(s, _)| s).unwrap_or(0)
+}
+
+/// `POST /api/game/practice/reset` so a finished practice game can be replayed.
+pub fn vn_practice_reset(base_url: &str, token: &str, game_id: &str) -> Result<(), ApiError> {
+    let mut http = HttpCore::new(base_url, Some(("Authorization".to_string(), format!("Bearer {}", token))), 0);
+    let body = JsonVal::Obj(vec![("game_id".to_string(), JsonVal::Str(game_id.to_string()))]);
+    http.request_json("POST", "/api/game/practice/reset", Some(&body)).map(|_| ())
+}
+
 impl MatchServerApi for VnServerClient {
     fn mode(&self) -> MatchMode {
         self.mode
@@ -1588,6 +1666,41 @@ mod tests {
                 let _ = h.join();
             }
         }
+    }
+
+    #[test]
+    fn test_vn_list_and_pick_games_loopback() {
+        let srv = LoopbackServer::spawn(|req, stream| {
+            // Manager API must get the raw JWT, not "Bearer ...".
+            if req.header("authorization") != Some("jwt1") {
+                write_mock_resp(stream, 401, "Unauthorized", "{}", false);
+                return;
+            }
+            let body = match req.target.as_str() {
+                "/manager/api/match" => r#"{"count":2,"data":[
+                    {"id":14,"name":"Mock","is_active":true,"is_practice":false},
+                    {"id":28,"name":"Practice","is_active":true,"is_practice":true}]}"#,
+                "/manager/api/question?match%5Beq_id%5D=14" => {
+                    r#"{"data":[{"id":"q-mock-1","name":"Q1","question_data":"{\"game_id\":\"g-mock-1\"}"}]}"#
+                }
+                "/manager/api/question?match%5Beq_id%5D=28" => {
+                    r#"{"data":[{"id":"q-prac-1","name":"Q1","question_data":"{\"seed\":1}"}]}"#
+                }
+                _ => {
+                    write_mock_resp(stream, 404, "Not Found", "{}", false);
+                    return;
+                }
+            };
+            write_mock_resp(stream, 200, "OK", body, false);
+        });
+        let games = vn_list_games(&srv.base_url(), "jwt1").expect("list games");
+        assert_eq!(games.len(), 2);
+        assert_eq!(games[0].game_id, "g-mock-1", "question_data.game_id wins");
+        assert_eq!(games[1].game_id, "q-prac-1", "practice falls back to question id");
+        assert_eq!(vn_pick_game(&games, "q1", true).unwrap().game_id, "q-prac-1");
+        assert_eq!(vn_pick_game(&games, "Q1", false).unwrap().game_id, "g-mock-1");
+        assert!(vn_pick_game(&games, "Q9", true).is_none());
+        assert!(vn_list_games(&srv.base_url(), "bad").is_err());
     }
 
     fn build_day_json(

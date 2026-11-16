@@ -39,16 +39,16 @@ pub(crate) struct ArenaMatchDetail {
 }
 
 #[derive(Clone)]
-struct TeamRuntimeState {
-    agent_cells: Vec<i32>,
-    agent_fuels: Vec<i32>,
-    match_chains: BitMask256,
-    daily_sum: i32,
-    udons: i32,
+pub(crate) struct TeamRuntimeState {
+    pub(crate) agent_cells: Vec<i32>,
+    pub(crate) agent_fuels: Vec<i32>,
+    pub(crate) match_chains: BitMask256,
+    pub(crate) daily_sum: i32,
+    pub(crate) udons: i32,
 }
 
 impl TeamRuntimeState {
-    fn new(cfg: &MatchConfig) -> Self {
+    pub(crate) fn new(cfg: &MatchConfig) -> Self {
         Self {
             agent_cells: cfg.agent_starts.clone(),
             agent_fuels: vec![cfg.fuel_limit; cfg.num_agents],
@@ -58,7 +58,7 @@ impl TeamRuntimeState {
         }
     }
 
-    fn apply_trace(&mut self, num_agents: usize, tr: &SimTraceResult) {
+    pub(crate) fn apply_trace(&mut self, num_agents: usize, tr: &SimTraceResult) {
         let na = num_agents.min(tr.end_cells.len()).min(self.agent_cells.len());
         self.agent_cells[..na].copy_from_slice(&tr.end_cells[..na]);
         self.agent_fuels[..na].copy_from_slice(&tr.end_fuels[..na]);

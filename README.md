@@ -70,11 +70,18 @@ Procon-2026/
 # 1. Build binary độc lập + chạy toàn bộ bộ kiểm thử Rust
 powershell -ExecutionPolicy Bypass -File rust_v2\build.ps1 -Test
 
-# 2. Thi đấu trực tiếp trên Server Việt Nam (live / practice / competitive)
-.\rust_v2\bin\hexudon.exe play --server vn --url https://hexudon.hairbui76.id.vn --username <TK> --password <MK> --game-id <GAME_ID> --mode competitive --margin 3.0 --verbose
+# 2. Thi đấu trên Server Việt Nam: điền .secrets/vn_account.txt (url/username/password, đã gitignore)
+.\rust_v2\bin\hexudon.exe games                       # liệt kê match / câu / game_id / trạng thái
+.\rust_v2\bin\hexudon.exe play -q Q1                  # tự tìm game_id, practice tự nhận mode
+.\rust_v2\bin\hexudon.exe play --game-id <GAME_ID> --mode competitive --margin 3.0 --verbose
+.\rust_v2\bin\hexudon.exe practice-all                # reset + đánh Q1..Q5, so với top-1 đã lưu
 
-# 3. Thi đấu với Server chính thức Nhật Bản chạy local
-.\rust_v2\bin\hexudon.exe play --server jp --url http://127.0.0.1:3000 --token <PROCON_TOKEN> --verbose
+# 3. Server local bằng Rust (API VN + JP, có bot): luyện offline, không đụng server thật
+.\rust_v2\bin\hexudon.exe serve --map Q1 --bots 19 --practice          # VN practice, 20 đội
+.\rust_v2\bin\hexudon.exe play --url http://127.0.0.1:8080 --username me --password x -q Q1
+.\rust_v2\bin\hexudon.exe serve --map Q01 --bots 9 --day-seconds 4     # chế độ deadline
+.\rust_v2\bin\hexudon.exe play --server jp --url http://127.0.0.1:8080 --token t1
+.\rust_v2\bin\hexudon.exe play --server jp --url http://127.0.0.1:3000 --token <PROCON_TOKEN>   # server Go JP chính thức
 
 # 4. Chế độ Cụm 2 Máy (Commander mở cổng --cluster-bind, máy phụ chạy worker)
 .\rust_v2\bin\hexudon.exe play --server vn --url https://hexudon.hairbui76.id.vn --token <JWT> --game-id <GAME_ID> --cluster-bind 0.0.0.0:9737 --verbose
