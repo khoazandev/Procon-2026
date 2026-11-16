@@ -4,7 +4,7 @@ use std::io::{Write as IoWrite, stdout};
 use std::path::Path;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::grid::{BitMask256, GridInfo};
+use crate::grid::{BitMask256, GridInfo, INF_DIST};
 use crate::json::{parse_json, to_json_string, JsonVal};
 use crate::polish::score_config_plan;
 use crate::roles::allocate_fleet_roles;
@@ -34,10 +34,20 @@ pub struct MapBenchRow {
     pub roles: Vec<i32>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct DayTraceSnap {
+    pub start_cells: Vec<i32>,
+    pub start_fuels: Vec<i32>,
+    pub collected_mask: BitMask256,
+    pub daily_chains: i32,
+    pub udons: i32,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ArenaMatchDetail {
     pub day_road_states: Vec<Vec<i32>>,
     pub total_road_stays_per_day: Vec<i64>,
+    pub day_snaps: Vec<DayTraceSnap>,
 }
 
 #[derive(Clone)]
@@ -303,6 +313,7 @@ pub(crate) fn run_multi_team_arena_with_detail(
     let mut detail = ArenaMatchDetail {
         day_road_states: Vec::with_capacity(n_days),
         total_road_stays_per_day: Vec::with_capacity(n_days),
+        day_snaps: Vec::with_capacity(n_days),
     };
 
     for d in 1..=n_days {
@@ -461,6 +472,13 @@ pub(crate) fn run_multi_team_arena_with_detail(
         }
         has_prev_stays = true;
 
+        detail.day_snaps.push(DayTraceSnap {
+            start_cells: t0_state.agent_cells.clone(),
+            start_fuels: t0_state.agent_fuels.clone(),
+            collected_mask: t0_trace.daily_chain_mask,
+            daily_chains: t0_trace.daily_chains,
+            udons: t0_trace.udons,
+        });
         t0_state.apply_trace(na, &t0_trace);
         for (r_state, tr) in rivals.iter_mut().zip(rival_traces.iter()) {
             r_state.apply_trace(na, tr);
@@ -1361,6 +1379,401 @@ pub fn write_bench_results(
     write_bench_results_with_budget(repo_root, out_path, rows, None)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LossClass {
+    UnreachableSteps,
+    UnreachableFuel,
+    ReachableMissed,
+}
+
+impl LossClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            LossClass::UnreachableSteps => "UNREACHABLE_STEPS",
+            LossClass::UnreachableFuel => "UNREACHABLE_FUEL",
+            LossClass::ReachableMissed => "REACHABLE_MISSED",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MissedChainDiag {
+    pub chain_idx: usize,
+    pub brand: i32,
+    pub class: LossClass,
+    pub min_steps: Option<i32>,
+    pub min_fuel_deficit: Option<i32>,
+    pub tanker_rescuable: bool,
+}
+
+fn propagate_step_fuel_dp(grid: &GridInfo, ds: usize, tanker_mode: bool, dp: &mut [i32]) {
+    let n = grid.n;
+    for t in 0..ds {
+        let row_t = t * n;
+        let row_next = (t + 1) * n;
+        for u in 0..n {
+            if dp[row_t + u] < dp[row_next + u] {
+                dp[row_next + u] = dp[row_t + u];
+            }
+        }
+        for u in 0..n {
+            let cur_f = dp[row_t + u];
+            if cur_f >= INF_DIST || grid.is_pond[u] != 0 {
+                continue;
+            }
+            let sc = grid.step_cost[u].max(1) as usize;
+            if t + sc > ds {
+                continue;
+            }
+            let fc = if tanker_mode { 0 } else { grid.fuel_cost[u] as i32 };
+            let nf = cur_f + fc;
+            let dst_row = (t + sc) * n;
+            for dir in 0..6 {
+                let nb = grid.neigh[u][dir];
+                if nb >= 0 {
+                    let v = nb as usize;
+                    if nf < dp[dst_row + v] {
+                        dp[dst_row + v] = nf;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Exact step/fuel DP classifier for every chain not in `collected_mask`.
+pub fn classify_day_missed_chains(
+    cfg: &MatchConfig,
+    grid: &GridInfo,
+    day_steps: i32,
+    roles: &[i32],
+    start_cells: &[i32],
+    start_fuels: &[i32],
+    collected_mask: &BitMask256,
+) -> Vec<MissedChainDiag> {
+    let ds = day_steps.max(0) as usize;
+    let n = grid.n;
+    let na = cfg.num_agents.min(roles.len()).min(start_cells.len()).min(start_fuels.len());
+
+    let mut tanker_dp = vec![INF_DIST; (ds + 1) * n];
+    let mut any_tanker = false;
+    for r in 0..na {
+        if roles[r] == 1 && start_cells[r] >= 0 && (start_cells[r] as usize) < n {
+            tanker_dp[start_cells[r] as usize] = 0;
+            any_tanker = true;
+        }
+    }
+    if any_tanker {
+        propagate_step_fuel_dp(grid, ds, true, &mut tanker_dp);
+    }
+
+    struct PatrolReach {
+        init_fuel: i32,
+        solo_dp: Vec<i32>,
+        rescued: Vec<bool>,
+    }
+    let mut patrols = Vec::new();
+    for a in 0..na {
+        if roles[a] != 0 || start_cells[a] < 0 || (start_cells[a] as usize) >= n {
+            continue;
+        }
+        let coloc = (0..na).any(|r| roles[r] == 1 && start_cells[r] == start_cells[a]);
+        let init_fuel = if coloc { cfg.fuel_limit } else { start_fuels[a] };
+        let mut solo_dp = vec![INF_DIST; (ds + 1) * n];
+        solo_dp[start_cells[a] as usize] = 0;
+        propagate_step_fuel_dp(grid, ds, false, &mut solo_dp);
+
+        let mut rescued = vec![false; n];
+        for v in 0..n {
+            if solo_dp[ds * n + v] <= init_fuel {
+                rescued[v] = true;
+            }
+        }
+        if any_tanker {
+            let mut cur_dp = solo_dp.clone();
+            let mut cur_cap = init_fuel;
+            for _ in 0..2 {
+                let mut next_dp = vec![INF_DIST; (ds + 1) * n];
+                for t in 0..=ds {
+                    let off = t * n;
+                    for m in 0..n {
+                        if cur_dp[off + m] <= cur_cap && tanker_dp[off + m] == 0 {
+                            next_dp[off + m] = 0;
+                        }
+                    }
+                }
+                propagate_step_fuel_dp(grid, ds, false, &mut next_dp);
+                for v in 0..n {
+                    if next_dp[ds * n + v] <= cfg.fuel_limit {
+                        rescued[v] = true;
+                    }
+                }
+                cur_dp = next_dp;
+                cur_cap = cfg.fuel_limit;
+            }
+        }
+        patrols.push(PatrolReach {
+            init_fuel,
+            solo_dp,
+            rescued,
+        });
+    }
+
+    let mut out = Vec::new();
+    for c in 0..cfg.num_chains {
+        if collected_mask.get(c as i32) {
+            continue;
+        }
+        let brand = cfg.chain_ids_sorted.get(c).copied().unwrap_or(c as i32);
+        let mut min_steps: Option<i32> = None;
+        let mut solo_ok = false;
+        let mut tanker_ok = false;
+        let mut min_deficit: Option<i32> = None;
+
+        for sp in 0..cfg.num_spots {
+            if cfg.spot_chain[sp] != c as i32 || cfg.spot_stock[sp] <= 0 {
+                continue;
+            }
+            let v = cfg.spot_cell[sp] as usize;
+            for p in &patrols {
+                if p.solo_dp[ds * n + v] >= INF_DIST {
+                    continue;
+                }
+                if let Some(ts) = (0..=ds).find(|&t| p.solo_dp[t * n + v] < INF_DIST) {
+                    min_steps = Some(min_steps.map_or(ts as i32, |m| m.min(ts as i32)));
+                }
+                let f_need = p.solo_dp[ds * n + v];
+                if f_need <= p.init_fuel {
+                    solo_ok = true;
+                } else {
+                    let def = f_need - p.init_fuel;
+                    min_deficit = Some(min_deficit.map_or(def, |m| m.min(def)));
+                }
+                if p.rescued[v] {
+                    tanker_ok = true;
+                }
+            }
+        }
+
+        let class = if min_steps.is_none() {
+            LossClass::UnreachableSteps
+        } else if solo_ok {
+            LossClass::ReachableMissed
+        } else {
+            LossClass::UnreachableFuel
+        };
+        out.push(MissedChainDiag {
+            chain_idx: c,
+            brand,
+            class,
+            min_steps,
+            min_fuel_deficit: if class == LossClass::UnreachableFuel { min_deficit } else { None },
+            tanker_rescuable: class == LossClass::UnreachableFuel && tanker_ok,
+        });
+    }
+    out
+}
+
+pub fn diagnose_map(
+    repo_root: &Path,
+    map_name: &str,
+    cfg_json: &JsonVal,
+    teams: i32,
+    budget_sec: f64,
+    threads: usize,
+    out_path: &Path,
+) -> Result<(), String> {
+    let cfg = parse_match_config(cfg_json).map_err(|e| format!("{}: {}", map_name, e))?;
+    let tops_doc = fs::read_to_string(repo_root.join("official/jp/results/top_scores.json"))
+        .ok()
+        .and_then(|s| parse_json(&s).ok());
+    let jp_lb = parse_jp_leaderboard(tops_doc.as_ref(), map_name);
+    let ref_top1 = jp_lb.first().map(|&(_, d, u)| (d, u));
+
+    let eff_teams = teams.max(1);
+    let (mut row, detail) = run_multi_team_arena_with_detail(
+        "diagnose",
+        map_name,
+        &cfg,
+        eff_teams,
+        budget_sec,
+        threads,
+        ref_top1,
+        false,
+    );
+    apply_ref_leaderboard(&mut row, &jp_lb);
+
+    let real_s = format_real_rank(&row).unwrap_or_else(|| "-".to_string());
+    println!(
+        "\n=== DIAGNOSE {} ({}x{}, chains={}, days={}, teams={}, roles={}, budget={:.2}s) ===",
+        map_name,
+        cfg.width,
+        cfg.height,
+        cfg.num_chains,
+        cfg.day_steps.len(),
+        eff_teams,
+        format_roles_short(&row.roles),
+        budget_sec
+    );
+    println!(
+        "Result: chains={}/{}, daily={}/{} ({:.1}%), udons={}, ref#1={:?}, rank={} ({})",
+        row.unique_chains,
+        row.num_chains,
+        row.daily_sum,
+        row.ceiling,
+        row.pct_ceiling,
+        row.udons,
+        row.ref_top1_daily,
+        row.rank,
+        real_s
+    );
+    println!(
+        "{:>3} | {:>5} | {:>8} | {:>10} | {:>7} | {:>13} | {:>18} | {:>12}",
+        "day", "steps", "busy/jam", "p_fuel", "got/tot", "unreach_steps", "unreach_fuel(tank)", "reach_missed"
+    );
+    println!(
+        "{:-<3}-+-{:-<5}-+-{:-<8}-+-{:-<10}-+-{:-<7}-+-{:-<13}-+-{:-<18}-+-{:-<12}",
+        "", "", "", "", "", "", "", ""
+    );
+
+    let mut tot_steps = 0usize;
+    let mut tot_fuel = 0usize;
+    let mut tot_tanker_resc = 0usize;
+    let mut tot_missed = 0usize;
+    let mut day_jsons = Vec::with_capacity(cfg.day_steps.len());
+
+    for (d0, snap) in detail.day_snaps.iter().enumerate() {
+        let ds = cfg.day_steps[d0];
+        let rs = &detail.day_road_states[d0];
+        let busy = rs.iter().filter(|&&s| s == 1).count();
+        let jams = rs.iter().filter(|&&s| s == 2).count();
+        let grid = GridInfo::new(cfg.width, cfg.height, &cfg.terrain, rs);
+        let diags = classify_day_missed_chains(
+            &cfg,
+            &grid,
+            ds,
+            &row.roles,
+            &snap.start_cells,
+            &snap.start_fuels,
+            &snap.collected_mask,
+        );
+
+        let u_steps = diags.iter().filter(|x| x.class == LossClass::UnreachableSteps).count();
+        let u_fuel = diags.iter().filter(|x| x.class == LossClass::UnreachableFuel).count();
+        let u_tank = diags.iter().filter(|x| x.tanker_rescuable).count();
+        let r_miss = diags.iter().filter(|x| x.class == LossClass::ReachableMissed).count();
+        tot_steps += u_steps;
+        tot_fuel += u_fuel;
+        tot_tanker_resc += u_tank;
+        tot_missed += r_miss;
+
+        let p_fuels: Vec<i32> = (0..cfg.num_agents)
+            .filter(|&a| row.roles[a] == 0)
+            .map(|a| snap.start_fuels[a])
+            .collect();
+        let f_min = p_fuels.iter().copied().min().unwrap_or(0);
+        let f_max = p_fuels.iter().copied().max().unwrap_or(0);
+
+        println!(
+            "{:>3} | {:>5} | {:>8} | {:>10} | {:>7} | {:>13} | {:>18} | {:>12}",
+            d0 + 1,
+            ds,
+            format!("{}/{}", busy, jams),
+            format!("{}..{}", f_min, f_max),
+            format!("{}/{}", snap.daily_chains, cfg.num_chains),
+            u_steps,
+            format!("{} ({})", u_fuel, u_tank),
+            r_miss
+        );
+
+        let missed_arr: Vec<JsonVal> = diags
+            .iter()
+            .map(|m| {
+                JsonVal::Obj(vec![
+                    ("chain_idx".to_string(), JsonVal::Num(m.chain_idx as f64)),
+                    ("brand".to_string(), JsonVal::Num(m.brand as f64)),
+                    ("class".to_string(), JsonVal::Str(m.class.as_str().to_string())),
+                    (
+                        "min_steps".to_string(),
+                        m.min_steps.map(|v| JsonVal::Num(v as f64)).unwrap_or(JsonVal::Null),
+                    ),
+                    (
+                        "min_fuel_deficit".to_string(),
+                        m.min_fuel_deficit.map(|v| JsonVal::Num(v as f64)).unwrap_or(JsonVal::Null),
+                    ),
+                    ("tanker_rescuable".to_string(), JsonVal::Bool(m.tanker_rescuable)),
+                ])
+            })
+            .collect();
+        day_jsons.push(JsonVal::Obj(vec![
+            ("day".to_string(), JsonVal::Num((d0 + 1) as f64)),
+            ("day_steps".to_string(), JsonVal::Num(ds as f64)),
+            ("busy_roads".to_string(), JsonVal::Num(busy as f64)),
+            ("jammed_roads".to_string(), JsonVal::Num(jams as f64)),
+            ("patrol_fuel_min".to_string(), JsonVal::Num(f_min as f64)),
+            ("patrol_fuel_max".to_string(), JsonVal::Num(f_max as f64)),
+            ("collected_chains".to_string(), JsonVal::Num(snap.daily_chains as f64)),
+            ("udons".to_string(), JsonVal::Num(snap.udons as f64)),
+            ("unreachable_steps".to_string(), JsonVal::Num(u_steps as f64)),
+            ("unreachable_fuel".to_string(), JsonVal::Num(u_fuel as f64)),
+            ("tanker_rescuable".to_string(), JsonVal::Num(u_tank as f64)),
+            ("reachable_missed".to_string(), JsonVal::Num(r_miss as f64)),
+            ("missed_chains".to_string(), JsonVal::Arr(missed_arr)),
+        ]));
+    }
+
+    let dominant = [
+        (tot_steps, "UNREACHABLE_STEPS"),
+        (tot_fuel, "UNREACHABLE_FUEL"),
+        (tot_missed, "REACHABLE_MISSED"),
+    ]
+    .into_iter()
+    .max_by_key(|x| x.0)
+    .map(|x| x.1)
+    .unwrap_or("NONE");
+
+    println!(
+        "--- TOTAL MISSED CHAIN-DAYS = {} : UNREACHABLE_STEPS={} | UNREACHABLE_FUEL={} (tanker_rescuable={}) | REACHABLE_MISSED={} -> dominant={} ---",
+        tot_steps + tot_fuel + tot_missed,
+        tot_steps,
+        tot_fuel,
+        tot_tanker_resc,
+        tot_missed,
+        dominant
+    );
+
+    if let Some(p) = out_path.parent() {
+        if !p.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(p);
+        }
+    }
+    let doc = JsonVal::Obj(vec![
+        ("map_name".to_string(), JsonVal::Str(map_name.to_string())),
+        ("budget_sec".to_string(), JsonVal::Num(round3(budget_sec))),
+        ("teams".to_string(), JsonVal::Num(eff_teams as f64)),
+        ("bench_row".to_string(), row_to_json(&row)),
+        (
+            "totals".to_string(),
+            JsonVal::Obj(vec![
+                ("missed_chain_days".to_string(), JsonVal::Num((tot_steps + tot_fuel + tot_missed) as f64)),
+                ("unreachable_steps".to_string(), JsonVal::Num(tot_steps as f64)),
+                ("unreachable_fuel".to_string(), JsonVal::Num(tot_fuel as f64)),
+                ("tanker_rescuable".to_string(), JsonVal::Num(tot_tanker_resc as f64)),
+                ("reachable_missed".to_string(), JsonVal::Num(tot_missed as f64)),
+                ("dominant_class".to_string(), JsonVal::Str(dominant.to_string())),
+            ]),
+        ),
+        ("days".to_string(), JsonVal::Arr(day_jsons)),
+    ]);
+    let mut pretty = String::new();
+    write_pretty_json(&doc, 0, &mut pretty);
+    pretty.push('\n');
+    fs::write(out_path, pretty.as_bytes())
+        .map_err(|e| format!("write {}: {}", out_path.display(), e))?;
+    println!("Saved diagnostics -> {}", out_path.display());
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1551,5 +1964,67 @@ mod tests {
         // Deficit = max(0, 159-145) + max(0, 159-160) = 14 + 0 = 14
         let deficit = suite_deficit_to_top1(&[&r_145, &r_beat]);
         assert_eq!(deficit, 14);
+    }
+
+    #[test]
+    fn test_diagnose_chain_loss_classifier_all_three_classes() {
+        let cfg_raw = r#"{
+          "daySeconds": [30], "daySteps": [6], "fuelLimits": 20,
+          "players": 1, "busyThreshold": 2, "jammedThreshold": 4,
+          "agents": [0, 0],
+          "spots": [
+            {"pos": 1, "brand": 10, "stocks": 2},
+            {"pos": 2, "brand": 20, "stocks": 2},
+            {"pos": 3, "brand": 30, "stocks": 2},
+            {"pos": 10, "brand": 40, "stocks": 2}
+          ],
+          "map": {
+            "width": 12, "height": 1,
+            "cells": [[0,0,0,0,0,0,0,0,0,0,0,0]]
+          }
+        }"#;
+        let cfg = parse_match_config(&parse_json(cfg_raw).unwrap()).unwrap();
+        let grid = GridInfo::new(cfg.width, cfg.height, &cfg.terrain, &vec![0; cfg.num_cells]);
+        let mut collected = BitMask256::default();
+        collected.set(0); // brand 10 collected
+
+        // Case A: no tanker; patrol 0 has 2 fuel (reaches pos 2 in 4s/2f, cannot afford pos 3 in 6s/3f)
+        let d_no_tank = classify_day_missed_chains(
+            &cfg,
+            &grid,
+            6,
+            &[0, 0],
+            &[0, 0],
+            &[2, 0],
+            &collected,
+        );
+        assert_eq!(d_no_tank.len(), 3);
+        assert_eq!(d_no_tank[0].brand, 20);
+        assert_eq!(d_no_tank[0].class, LossClass::ReachableMissed);
+        assert_eq!(d_no_tank[0].min_steps, Some(4));
+
+        assert_eq!(d_no_tank[1].brand, 30);
+        assert_eq!(d_no_tank[1].class, LossClass::UnreachableFuel);
+        assert_eq!(d_no_tank[1].min_steps, Some(6));
+        assert_eq!(d_no_tank[1].min_fuel_deficit, Some(1));
+        assert!(!d_no_tank[1].tanker_rescuable);
+
+        assert_eq!(d_no_tank[2].brand, 40);
+        assert_eq!(d_no_tank[2].class, LossClass::UnreachableSteps);
+        assert_eq!(d_no_tank[2].min_steps, None);
+
+        // Case B: agent 1 is a tanker at pos 1; patrol 0 (1 fuel) meets it at t=2 and reaches pos 3 at t=6
+        let d_tank = classify_day_missed_chains(
+            &cfg,
+            &grid,
+            6,
+            &[0, 1],
+            &[0, 1],
+            &[1, 20],
+            &collected,
+        );
+        assert_eq!(d_tank[1].brand, 30);
+        assert_eq!(d_tank[1].class, LossClass::UnreachableFuel);
+        assert!(d_tank[1].tanker_rescuable);
     }
 }

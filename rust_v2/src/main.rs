@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use hexudon_v2::arena::{
-    bench_jp_official, bench_vn_mock_contest, bench_vn_practice, resolve_threads,
+    bench_jp_official, bench_vn_mock_contest, bench_vn_practice, diagnose_map, resolve_threads,
     write_bench_results_with_budget, MapBenchRow,
 };
 use hexudon_v2::http_client::{
@@ -42,6 +42,15 @@ pub struct PlayArgs {
     pub threads: usize,
     pub cluster_bind: Option<String>,
     pub verbose: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct DiagnoseArgs {
+    pub map: String,
+    pub budget_sec: f64,
+    pub teams: i32,
+    pub threads: usize,
+    pub out: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -104,6 +113,7 @@ pub enum CliCommand {
     PracticeAll(PracticeAllArgs),
     Serve(ServeArgs),
     SelfPlay(SelfPlayArgs),
+    Diagnose(DiagnoseArgs),
     Worker(WorkerArgs),
     BenchMock(BenchSuiteArgs),
     BenchVn(BenchSuiteArgs),
@@ -489,6 +499,34 @@ fn parse_selfplay_args(tokens: &[String]) -> Result<CliCommand, String> {
     Ok(CliCommand::SelfPlay(a))
 }
 
+fn parse_diagnose_args(tokens: &[String]) -> Result<CliCommand, String> {
+    let mut a = DiagnoseArgs {
+        map: "final_m1".to_string(),
+        budget_sec: 2.0,
+        teams: 10,
+        threads: 0,
+        out: None,
+    };
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match tokens[i].as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--map" => a.map = next_val(tokens, &mut i, "--map")?.to_string(),
+            "--budget" => {
+                a.budget_sec = parse_f64_flag(next_val(tokens, &mut i, "--budget")?, "--budget")?
+            }
+            "--teams" => a.teams = parse_i32_flag(next_val(tokens, &mut i, "--teams")?, "--teams")?,
+            "--threads" => {
+                a.threads = parse_usize_flag(next_val(tokens, &mut i, "--threads")?, "--threads")?
+            }
+            "--out" => a.out = Some(PathBuf::from(next_val(tokens, &mut i, "--out")?)),
+            other => return Err(format!("unknown option '{}' for 'diagnose'", other)),
+        }
+        i += 1;
+    }
+    Ok(CliCommand::Diagnose(a))
+}
+
 pub fn parse_cli_args<I, S>(args: I) -> Result<CliCommand, String>
 where
     I: IntoIterator<Item = S>,
@@ -510,6 +548,7 @@ where
         "practice-all" => parse_practice_all_args(rest),
         "serve" => parse_serve_args(rest),
         "selfplay" => parse_selfplay_args(rest),
+        "diagnose" => parse_diagnose_args(rest),
         "worker" => parse_worker_args(rest),
         "bench-mock" => match parse_bench_args(rest, ".bench/mock_contest.json", None, false)? {
             Some(b) => Ok(CliCommand::BenchMock(b)),
@@ -548,6 +587,7 @@ SUBCOMMANDS:
   practice-all Reset + play every open VN practice question, compare with captured top-1
   serve        Local match server (VN + JP API) with in-process bots, for offline testing
   selfplay     Multi-process self-play arena (N child 'play' clients vs local deadline server)
+  diagnose     Classify every lost chain-day (UNREACHABLE_STEPS / UNREACHABLE_FUEL / REACHABLE_MISSED)
   worker       Run PC 2 Core i5 LAN Cluster Worker & Day d+1 Oracle (zero HTTP calls)
   bench-mock   Run 20-team parallel shared-traffic arena on VN Mock Contest maps (8 maps)
   bench-vn     Run solo VN Practice benchmark against captured VN leaderboard (5 maps: Q1..Q5)
@@ -576,6 +616,9 @@ SERVE OPTIONS:
 SELFPLAY OPTIONS:
   hexudon selfplay [--map Q01] [--clients 20] [--bots 0] [--budget 0.5] [--threads 1]
                    [--day-seconds 6] [--out .bench/selfplay.json] [--verbose]
+
+DIAGNOSE OPTIONS:
+  hexudon diagnose [--map final_m1] [--budget 2.0] [--teams 10] [--threads 0] [--out .bench/diagnose_<map>.json]
 
 WORKER OPTIONS:
   hexudon worker --connect <IP:PORT> [--threads 0]
@@ -1230,6 +1273,15 @@ fn run_cli() -> Result<(), String> {
         CliCommand::PracticeAll(a) => run_practice_all(a),
         CliCommand::Serve(a) => run_serve(a),
         CliCommand::SelfPlay(a) => run_selfplay(a),
+        CliCommand::Diagnose(a) => {
+            let root = detect_repo_root();
+            let cfg_json = hexudon_v2::server::find_bench_map(&root, &a.map)?;
+            let out_rel = a
+                .out
+                .unwrap_or_else(|| PathBuf::from(format!(".bench/diagnose_{}.json", a.map)));
+            let out_path = resolve_out_path(&root, &out_rel);
+            diagnose_map(&root, &a.map, &cfg_json, a.teams, a.budget_sec, a.threads, &out_path)
+        }
         CliCommand::Worker(w) => {
             hexudon_v2::cluster::run_worker_blocking(&w.connect, resolve_threads(w.threads))
         }
@@ -1547,6 +1599,14 @@ mod tests {
             parse_live_finish_line("x\nVN match finished: days=10 chains=20 daily_sum=198 udons=640 mismatches=0\n"),
             Some((10, 20, 198, 640, 0))
         );
+        match parse_cli_args(["hexudon", "diagnose", "--map", "semi_m4", "--teams=8"]).unwrap() {
+            CliCommand::Diagnose(d) => {
+                assert_eq!(d.map, "semi_m4");
+                assert_eq!(d.teams, 8);
+                assert_eq!(d.budget_sec, 2.0);
+            }
+            other => panic!("unexpected {:?}", other),
+        }
     }
 
     #[test]
