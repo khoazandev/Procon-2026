@@ -25,6 +25,8 @@ pub struct MapBenchRow {
     pub pct_ceiling: f64,
     pub udons: i32,
     pub rank: i32,
+    pub ref_rank: Option<i32>,
+    pub ref_teams: Option<i32>,
     pub ref_top1_daily: Option<i32>,
     pub ref_top1_udons: Option<i32>,
     pub invalid_days: i32,
@@ -495,6 +497,8 @@ pub(crate) fn run_multi_team_arena_with_detail(
         pct_ceiling,
         udons: t0_state.udons,
         rank,
+        ref_rank: None,
+        ref_teams: None,
         ref_top1_daily: ref_top1.map(|x| x.0),
         ref_top1_udons: ref_top1.map(|x| x.1),
         invalid_days,
@@ -623,17 +627,6 @@ pub fn run_vn_practice_map(
         100.0
     };
 
-    let rank = match ref_top1 {
-        Some((d1, u1)) => {
-            if (unique_chains, t0_state.daily_sum, t0_state.udons) >= (num_chains, d1, u1) {
-                1
-            } else {
-                2
-            }
-        }
-        None => 1,
-    };
-
     MapBenchRow {
         suite: "vn".to_string(),
         map_name: map_name.to_string(),
@@ -644,13 +637,73 @@ pub fn run_vn_practice_map(
         ceiling,
         pct_ceiling,
         udons: t0_state.udons,
-        rank,
+        rank: 1,
+        ref_rank: None,
+        ref_teams: None,
         ref_top1_daily: ref_top1.map(|x| x.0),
         ref_top1_udons: ref_top1.map(|x| x.1),
         invalid_days,
         elapsed_sec: t_start.elapsed().as_secs_f64(),
         roles: t0_roles,
     }
+}
+
+pub fn apply_ref_leaderboard(row: &mut MapBenchRow, lb: &[(i32, i32, i32)]) {
+    if lb.is_empty() {
+        return;
+    }
+    let (_, d1, u1) = lb.iter().copied().max().unwrap();
+    row.ref_top1_daily = Some(d1);
+    row.ref_top1_udons = Some(u1);
+    let ours = (row.unique_chains, row.daily_sum, row.udons);
+    let better = lb.iter().filter(|&&t| t > ours).count() as i32;
+    row.ref_rank = Some(1 + better);
+    row.ref_teams = Some(lb.len() as i32);
+}
+
+pub fn parse_vn_leaderboard(entry: &JsonVal) -> Vec<(i32, i32, i32)> {
+    entry
+        .get("leaderboard")
+        .and_then(|v| v.as_arr())
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|item| {
+            let c = item.get("chains")?.as_i32()?;
+            let d = item.get("daily")?.as_i32()?;
+            let u = item.get("udons").and_then(|x| x.as_i32()).unwrap_or(0);
+            Some((c, d, u))
+        })
+        .collect()
+}
+
+pub fn parse_jp_leaderboard(tops_doc: Option<&JsonVal>, stem: &str) -> Vec<(i32, i32, i32)> {
+    tops_doc
+        .and_then(|doc| doc.get(stem))
+        .and_then(|v| v.as_arr())
+        .unwrap_or(&[])
+        .iter()
+        .filter_map(|r| {
+            let cols = r.as_arr()?;
+            let c = cols.get(2)?.as_i32()?;
+            let d = cols.get(3)?.as_i32()?;
+            let u = cols.get(4).and_then(|x| x.as_i32()).unwrap_or(0);
+            Some((c, d, u))
+        })
+        .collect()
+}
+
+fn format_real_rank(row: &MapBenchRow) -> Option<String> {
+    match (row.ref_rank, row.ref_teams) {
+        (Some(k), Some(n)) => Some(format!("real #{}/{}", k, n)),
+        (Some(k), None) => Some(format!("real #{}", k)),
+        _ => None,
+    }
+}
+
+fn suite_deficit_to_top1(rows: &[&MapBenchRow]) -> i32 {
+    rows.iter()
+        .filter_map(|r| r.ref_top1_daily.map(|d1| (d1 - r.daily_sum).max(0)))
+        .sum()
 }
 
 fn format_roles_short(roles: &[i32]) -> String {
@@ -663,12 +716,12 @@ fn format_roles_short(roles: &[i32]) -> String {
 fn print_table_header(title: &str) {
     println!("\n=== {} ===", title);
     println!(
-        "{:<16} | {:>5} | {:>5} | {:<8} | {:>7} | {:>10} | {:>6} | {:>6} | {:>9} | {:>4} | {:>3} | {:>7}",
-        "map", "size", "teams", "roles", "chains", "daily/ceil", "%ceil", "udons", "ref#1", "rank", "inv", "time"
+        "{:<16} | {:>5} | {:>5} | {:<8} | {:>7} | {:>10} | {:>6} | {:>6} | {:>9} | {:>5} | {:>10} | {:>3} | {:>7}",
+        "map", "size", "teams", "roles", "chains", "daily/ceil", "%ceil", "udons", "ref#1", "arena", "real", "inv", "time"
     );
     println!(
-        "{:-<16}-+-{:-<5}-+-{:-<5}-+-{:-<8}-+-{:-<7}-+-{:-<10}-+-{:-<6}-+-{:-<6}-+-{:-<9}-+-{:-<4}-+-{:-<3}-+-{:-<7}",
-        "", "", "", "", "", "", "", "", "", "", "", ""
+        "{:-<16}-+-{:-<5}-+-{:-<5}-+-{:-<8}-+-{:-<7}-+-{:-<10}-+-{:-<6}-+-{:-<6}-+-{:-<9}-+-{:-<5}-+-{:-<10}-+-{:-<3}-+-{:-<7}",
+        "", "", "", "", "", "", "", "", "", "", "", "", ""
     );
     let _ = stdout().flush();
 }
@@ -684,10 +737,11 @@ fn print_table_row(row: &MapBenchRow, width: i32, height: i32) {
         (Some(d), None) => format!("{}", d),
         _ => "-".to_string(),
     };
-    let rank_s = format!("#{}", row.rank);
+    let arena_s = format!("#{}", row.rank);
+    let real_s = format_real_rank(row).unwrap_or_else(|| "-".to_string());
     let time_s = format!("{:.2}s", row.elapsed_sec);
     println!(
-        "{:<16} | {:>5} | {:>5} | {:<8} | {:>7} | {:>10} | {:>6} | {:>6} | {:>9} | {:>4} | {:>3} | {:>7}",
+        "{:<16} | {:>5} | {:>5} | {:<8} | {:>7} | {:>10} | {:>6} | {:>6} | {:>9} | {:>5} | {:>10} | {:>3} | {:>7}",
         row.map_name,
         size_s,
         row.teams,
@@ -697,7 +751,8 @@ fn print_table_row(row: &MapBenchRow, width: i32, height: i32) {
         pct_s,
         row.udons,
         ref_s,
-        rank_s,
+        arena_s,
+        real_s,
         row.invalid_days,
         time_s
     );
@@ -709,17 +764,21 @@ fn print_suite_footer(suite_label: &str, rows: &[MapBenchRow]) {
         println!("--- {}: 0 maps matched filter ---", suite_label);
         return;
     }
+    let refs: Vec<&MapBenchRow> = rows.iter().collect();
     let tot_chains: i32 = rows.iter().map(|r| r.unique_chains).sum();
     let max_chains: i32 = rows.iter().map(|r| r.num_chains).sum();
     let tot_daily: i32 = rows.iter().map(|r| r.daily_sum).sum();
     let tot_ceil: i32 = rows.iter().map(|r| r.ceiling).sum();
     let mean_pct: f64 = rows.iter().map(|r| r.pct_ceiling).sum::<f64>() / (rows.len() as f64);
     let tot_udons: i32 = rows.iter().map(|r| r.udons).sum();
-    let rank1_cnt = rows.iter().filter(|r| r.rank == 1).count();
+    let arena1_cnt = rows.iter().filter(|r| r.rank == 1).count();
+    let real_maps = rows.iter().filter(|r| r.ref_rank.is_some()).count();
+    let real1_cnt = rows.iter().filter(|r| r.ref_rank == Some(1)).count();
+    let deficit = suite_deficit_to_top1(&refs);
     let tot_inv: i32 = rows.iter().map(|r| r.invalid_days).sum();
     let tot_sec: f64 = rows.iter().map(|r| r.elapsed_sec).sum();
     println!(
-        "--- {} TOTAL ({} maps): chains={}/{}, daily={}/{}, mean_%ceil={:.2}%, udons={}, #1={}/{}, inv={}, time={:.2}s ---",
+        "--- {} TOTAL ({} maps): chains={}/{}, daily={}/{}, mean_%ceil={:.2}%, udons={}, arena_#1={}/{}, real_#1={}/{}, deficit_to_top1={}, inv={}, time={:.2}s ---",
         suite_label,
         rows.len(),
         tot_chains,
@@ -728,8 +787,11 @@ fn print_suite_footer(suite_label: &str, rows: &[MapBenchRow]) {
         tot_ceil,
         mean_pct,
         tot_udons,
-        rank1_cnt,
+        arena1_cnt,
         rows.len(),
+        real1_cnt,
+        real_maps,
+        deficit,
         tot_inv,
         tot_sec
     );
@@ -852,22 +914,7 @@ pub fn bench_vn_practice(
             ref_top1,
             verbose_days,
         );
-
-        if let Some(lb) = entry.get("leaderboard").and_then(|v| v.as_arr()) {
-            if !lb.is_empty() {
-                let our_key = (row.unique_chains, row.daily_sum, row.udons);
-                let mut proj_rank = 1i32;
-                for item in lb {
-                    let rc = item.get("chains").and_then(|x| x.as_i32()).unwrap_or(0);
-                    let rd = item.get("daily").and_then(|x| x.as_i32()).unwrap_or(0);
-                    let ru = item.get("udons").and_then(|x| x.as_i32()).unwrap_or(0);
-                    if (rc, rd, ru) > our_key {
-                        proj_rank += 1;
-                    }
-                }
-                row.rank = proj_rank;
-            }
-        }
+        apply_ref_leaderboard(&mut row, &parse_vn_leaderboard(entry));
 
         print_table_row(&row, cfg.width, cfg.height);
         rows.push(row);
@@ -932,19 +979,10 @@ pub fn bench_jp_official(
         let cfg = parse_match_config(&val)
             .map_err(|e| format!("map {} invalid config: {}", stem, e))?;
 
-        let ref_top1 = tops_doc
-            .as_ref()
-            .and_then(|doc| doc.get(stem))
-            .and_then(|v| v.as_arr())
-            .and_then(|arr| arr.first())
-            .and_then(|r0| r0.as_arr())
-            .and_then(|cols| {
-                let d = cols.get(3).and_then(|x| x.as_i32())?;
-                let u = cols.get(4).and_then(|x| x.as_i32()).unwrap_or(0);
-                Some((d, u))
-            });
+        let lb = parse_jp_leaderboard(tops_doc.as_ref(), stem);
+        let ref_top1 = lb.first().map(|&(_, d, u)| (d, u));
 
-        let row = run_multi_team_arena_map(
+        let mut row = run_multi_team_arena_map(
             "jp",
             stem,
             &cfg,
@@ -954,6 +992,7 @@ pub fn bench_jp_official(
             ref_top1,
             verbose_days,
         );
+        apply_ref_leaderboard(&mut row, &lb);
         print_table_row(&row, cfg.width, cfg.height);
         rows.push(row);
     }
@@ -1008,7 +1047,25 @@ fn row_to_json(r: &MapBenchRow) -> JsonVal {
         ("ceiling".to_string(), JsonVal::Num(r.ceiling as f64)),
         ("pct_ceiling".to_string(), JsonVal::Num(round2(r.pct_ceiling))),
         ("udons".to_string(), JsonVal::Num(r.udons as f64)),
-        ("rank".to_string(), JsonVal::Num(r.rank as f64)),
+        ("arena_rank".to_string(), JsonVal::Num(r.rank as f64)),
+        (
+            "ref_rank".to_string(),
+            r.ref_rank
+                .map(|v| JsonVal::Num(v as f64))
+                .unwrap_or(JsonVal::Null),
+        ),
+        (
+            "ref_teams".to_string(),
+            r.ref_teams
+                .map(|v| JsonVal::Num(v as f64))
+                .unwrap_or(JsonVal::Null),
+        ),
+        (
+            "real_rank".to_string(),
+            format_real_rank(r)
+                .map(JsonVal::Str)
+                .unwrap_or(JsonVal::Null),
+        ),
         (
             "ref_top1_daily".to_string(),
             r.ref_top1_daily
@@ -1048,7 +1105,10 @@ fn suite_summary_json(rows: &[&MapBenchRow]) -> JsonVal {
         0.0
     };
     let udons: i32 = rows.iter().map(|r| r.udons).sum();
-    let rank1 = rows.iter().filter(|r| r.rank == 1).count();
+    let arena_rank1 = rows.iter().filter(|r| r.rank == 1).count();
+    let ref_maps = rows.iter().filter(|r| r.ref_rank.is_some()).count();
+    let ref_rank1 = rows.iter().filter(|r| r.ref_rank == Some(1)).count();
+    let deficit = suite_deficit_to_top1(rows);
     let inv: i32 = rows.iter().map(|r| r.invalid_days).sum();
     let sec = round3(rows.iter().map(|r| r.elapsed_sec).sum::<f64>());
     JsonVal::Obj(vec![
@@ -1059,7 +1119,10 @@ fn suite_summary_json(rows: &[&MapBenchRow]) -> JsonVal {
         ("ceiling".to_string(), JsonVal::Num(ceiling as f64)),
         ("mean_pct_ceiling".to_string(), JsonVal::Num(mean_pct)),
         ("udons".to_string(), JsonVal::Num(udons as f64)),
-        ("rank1_count".to_string(), JsonVal::Num(rank1 as f64)),
+        ("arena_rank1_count".to_string(), JsonVal::Num(arena_rank1 as f64)),
+        ("ref_maps".to_string(), JsonVal::Num(ref_maps as f64)),
+        ("ref_rank1_count".to_string(), JsonVal::Num(ref_rank1 as f64)),
+        ("deficit_to_top1".to_string(), JsonVal::Num(deficit as f64)),
         ("invalid_days".to_string(), JsonVal::Num(inv as f64)),
         ("elapsed_sec".to_string(), JsonVal::Num(sec)),
     ])
@@ -1217,6 +1280,8 @@ pub fn write_bench_results_with_budget(
             vn_rows.iter().map(|r| r.pct_ceiling).sum::<f64>() / (vn_rows.len() as f64),
         );
         let vr1 = vn_rows.iter().filter(|r| r.rank == 1).count();
+        let vrr1 = vn_rows.iter().filter(|r| r.ref_rank == Some(1)).count();
+        let vdef = suite_deficit_to_top1(&vn_rows);
         let vinv: i32 = vn_rows.iter().map(|r| r.invalid_days).sum();
         sb_pairs.push(("vn_maps".to_string(), JsonVal::Num(vn_rows.len() as f64)));
         sb_pairs.push(("vn_chains".to_string(), JsonVal::Num(vc as f64)));
@@ -1224,7 +1289,9 @@ pub fn write_bench_results_with_budget(
         sb_pairs.push(("vn_ceiling".to_string(), JsonVal::Num(vceil as f64)));
         sb_pairs.push(("vn_mean_pct".to_string(), JsonVal::Num(vpct)));
         sb_pairs.push(("vn_udons".to_string(), JsonVal::Num(vu as f64)));
-        sb_pairs.push(("vn_rank1".to_string(), JsonVal::Num(vr1 as f64)));
+        sb_pairs.push(("vn_arena_rank1".to_string(), JsonVal::Num(vr1 as f64)));
+        sb_pairs.push(("vn_real_rank1".to_string(), JsonVal::Num(vrr1 as f64)));
+        sb_pairs.push(("vn_deficit_to_top1".to_string(), JsonVal::Num(vdef as f64)));
         sb_pairs.push(("vn_invalid_days".to_string(), JsonVal::Num(vinv as f64)));
     }
     if !jp_rows.is_empty() {
@@ -1236,6 +1303,8 @@ pub fn write_bench_results_with_budget(
             jp_rows.iter().map(|r| r.pct_ceiling).sum::<f64>() / (jp_rows.len() as f64),
         );
         let jr1 = jp_rows.iter().filter(|r| r.rank == 1).count();
+        let jrr1 = jp_rows.iter().filter(|r| r.ref_rank == Some(1)).count();
+        let jdef = suite_deficit_to_top1(&jp_rows);
         let jinv: i32 = jp_rows.iter().map(|r| r.invalid_days).sum();
         sb_pairs.push(("jp_maps".to_string(), JsonVal::Num(jp_rows.len() as f64)));
         sb_pairs.push(("jp_chains".to_string(), JsonVal::Num(jc as f64)));
@@ -1243,7 +1312,9 @@ pub fn write_bench_results_with_budget(
         sb_pairs.push(("jp_ceiling".to_string(), JsonVal::Num(jceil as f64)));
         sb_pairs.push(("jp_mean_pct".to_string(), JsonVal::Num(jpct)));
         sb_pairs.push(("jp_udons".to_string(), JsonVal::Num(ju as f64)));
-        sb_pairs.push(("jp_rank1".to_string(), JsonVal::Num(jr1 as f64)));
+        sb_pairs.push(("jp_arena_rank1".to_string(), JsonVal::Num(jr1 as f64)));
+        sb_pairs.push(("jp_real_rank1".to_string(), JsonVal::Num(jrr1 as f64)));
+        sb_pairs.push(("jp_deficit_to_top1".to_string(), JsonVal::Num(jdef as f64)));
         sb_pairs.push(("jp_invalid_days".to_string(), JsonVal::Num(jinv as f64)));
     }
 
@@ -1256,14 +1327,15 @@ pub fn write_bench_results_with_budget(
             } else {
                 key.push_str(&r.map_name);
             }
-            (
-                key,
-                JsonVal::Obj(vec![
-                    ("daily".to_string(), JsonVal::Num(r.daily_sum as f64)),
-                    ("udons".to_string(), JsonVal::Num(r.udons as f64)),
-                    ("rank".to_string(), JsonVal::Num(r.rank as f64)),
-                ]),
-            )
+            let mut mp = vec![
+                ("daily".to_string(), JsonVal::Num(r.daily_sum as f64)),
+                ("udons".to_string(), JsonVal::Num(r.udons as f64)),
+                ("arena_rank".to_string(), JsonVal::Num(r.rank as f64)),
+            ];
+            if let Some(rr) = r.ref_rank {
+                mp.push(("ref_rank".to_string(), JsonVal::Num(rr as f64)));
+            }
+            (key, JsonVal::Obj(mp))
         })
         .collect();
     sb_pairs.push(("per_map".to_string(), JsonVal::Obj(per_map_pairs)));
@@ -1385,6 +1457,8 @@ mod tests {
             pct_ceiling: 100.0,
             udons: 520,
             rank: 1,
+            ref_rank: Some(1),
+            ref_teams: Some(3),
             ref_top1_daily: Some(320),
             ref_top1_udons: Some(509),
             invalid_days: 0,
@@ -1401,6 +1475,10 @@ mod tests {
             Some("rust_v2_standalone")
         );
         assert_eq!(parsed_out.get("invalid_days").and_then(|v| v.as_i32()), Some(0));
+        let row0 = &parsed_out.get("rows").unwrap().as_arr().unwrap()[0];
+        assert_eq!(row0.get("arena_rank").and_then(|v| v.as_i32()), Some(1));
+        assert_eq!(row0.get("ref_rank").and_then(|v| v.as_i32()), Some(1));
+        assert_eq!(row0.get("real_rank").and_then(|v| v.as_str()), Some("real #1/3"));
 
         let sb_raw =
             fs::read_to_string(tmp.join(".collab/scoreboard.jsonl")).expect("read scoreboard");
@@ -1415,5 +1493,63 @@ mod tests {
         assert_eq!(sb_json.get("invalid_days").and_then(|v| v.as_i32()), Some(0));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_truthful_ref_rank_and_deficit() {
+        let make = |chains: i32, daily: i32, udons: i32| MapBenchRow {
+            suite: "jp".to_string(),
+            map_name: "final_m1".to_string(),
+            teams: 10,
+            unique_chains: chains,
+            num_chains: 25,
+            daily_sum: daily,
+            ceiling: 175,
+            pct_ceiling: 82.8,
+            udons,
+            rank: 1,
+            ref_rank: None,
+            ref_teams: None,
+            ref_top1_daily: None,
+            ref_top1_udons: None,
+            invalid_days: 0,
+            elapsed_sec: 1.0,
+            roles: vec![0, 0, 0, 0, 1],
+        };
+
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let tops = parse_json(
+            &fs::read_to_string(root.join("official/jp/results/top_scores.json")).unwrap(),
+        )
+        .unwrap();
+        let lb = parse_jp_leaderboard(Some(&tops), "final_m1");
+        assert_eq!(lb.len(), 5);
+
+        // Worse than #4 Ichinoseki (25,147,174) -> #5/5, beating #5 New Mongol (25,145,155)
+        let mut r_145 = make(25, 145, 157);
+        apply_ref_leaderboard(&mut r_145, &lb);
+        assert_eq!(r_145.ref_rank, Some(5));
+        assert_eq!(r_145.ref_teams, Some(5));
+        assert_eq!(r_145.ref_top1_daily, Some(159));
+        assert_eq!(format_real_rank(&r_145).as_deref(), Some("real #5/5"));
+
+        // Exact tie with #1 Tokyo (25,159,171) -> 0 strictly better -> #1/5
+        let mut r_tie = make(25, 159, 171);
+        apply_ref_leaderboard(&mut r_tie, &lb);
+        assert_eq!(r_tie.ref_rank, Some(1));
+
+        // Beat #1 -> #1/5
+        let mut r_beat = make(25, 160, 175);
+        apply_ref_leaderboard(&mut r_beat, &lb);
+        assert_eq!(r_beat.ref_rank, Some(1));
+
+        // Worse than all 5 -> #6/5
+        let mut r_worse = make(25, 140, 120);
+        apply_ref_leaderboard(&mut r_worse, &lb);
+        assert_eq!(r_worse.ref_rank, Some(6));
+
+        // Deficit = max(0, 159-145) + max(0, 159-160) = 14 + 0 = 14
+        let deficit = suite_deficit_to_top1(&[&r_145, &r_beat]);
+        assert_eq!(deficit, 14);
     }
 }
