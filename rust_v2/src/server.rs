@@ -17,9 +17,10 @@
 //! ponytail: one thread per connection + one global Mutex; fine for <=100 teams on loopback/LAN.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::arena::TeamRuntimeState;
@@ -41,14 +42,24 @@ pub struct ServeOptions {
     pub verbose: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DayRoadStat {
+    pub day: i32,
+    pub busy: usize,
+    pub jams: usize,
+    pub road_stays: i64,
+}
+
 struct Team {
     id: i64,
     name: String,
     token: Option<String>,
     bot: bool,
     kinds: Vec<i32>,
+    kinds_selected: bool,
     st: TeamRuntimeState,
     pending: Option<FlatPlan>,
+    days_submitted: i32,
     submissions: i32,
 }
 
@@ -61,6 +72,9 @@ pub struct LocalMatch {
     tracker: TrafficTracker,
     day: usize,
     day_started: Option<f64>,
+    created_at: f64,
+    kind_wait_sec: f64,
+    day_stats: Vec<DayRoadStat>,
     revision: i32,
 }
 
@@ -100,11 +114,34 @@ impl LocalMatch {
         // Last key wins in JsonVal::get, so appending overrides the captured values.
         let mut served = opts.cfg_json.clone();
         if let JsonVal::Obj(pairs) = &mut served {
-            pairs.push(("players".to_string(), num(players)));
-            pairs.push(("startsAt".to_string(), num(now_unix())));
-            if let Some(s) = opts.day_seconds {
-                let n = opts.cfg_json.get("daySteps").and_then(|d| d.as_arr()).map_or(0, |a| a.len());
-                pairs.push(("daySeconds".to_string(), JsonVal::Arr(vec![num(s); n])));
+            let prob_slot = pairs
+                .iter_mut()
+                .rev()
+                .find(|(k, _)| k == "problem")
+                .and_then(|(_, v)| match v {
+                    JsonVal::Obj(inner) => Some(inner),
+                    _ => None,
+                });
+            if let Some(prob) = prob_slot {
+                prob.push(("players".to_string(), num(players)));
+                prob.push(("startsAt".to_string(), num(now_unix())));
+                if let Some(s) = opts.day_seconds {
+                    let n = prob
+                        .iter()
+                        .rev()
+                        .find(|(k, _)| k == "daySteps")
+                        .and_then(|(_, d)| d.as_arr())
+                        .map_or(0, |a| a.len());
+                    prob.push(("daySeconds".to_string(), JsonVal::Arr(vec![num(s); n])));
+                }
+                pairs.retain(|(k, _)| k != "teams");
+            } else {
+                pairs.push(("players".to_string(), num(players)));
+                pairs.push(("startsAt".to_string(), num(now_unix())));
+                if let Some(s) = opts.day_seconds {
+                    let n = opts.cfg_json.get("daySteps").and_then(|d| d.as_arr()).map_or(0, |a| a.len());
+                    pairs.push(("daySeconds".to_string(), JsonVal::Arr(vec![num(s); n])));
+                }
             }
         }
         let cfg = parse_match_config(&served)?;
@@ -117,11 +154,29 @@ impl LocalMatch {
             teams: Vec::new(),
             day: 0,
             day_started: None,
+            created_at: now_unix(),
+            kind_wait_sec: 0.0,
+            day_stats: Vec::new(),
             revision: 0,
             opts,
         };
         m.reset();
         Ok(m)
+    }
+
+    pub fn set_kind_wait_sec(&mut self, sec: f64) {
+        self.kind_wait_sec = sec.max(0.0);
+    }
+
+    pub fn n_days(&self) -> usize {
+        self.cfg.day_steps.len()
+    }
+
+    /// Resolves any remaining days (used after all self-play child processes have exited).
+    pub fn finish_remaining_days(&mut self) {
+        while !self.finished() {
+            self.resolve_day();
+        }
     }
 
     /// Back to day 0; human slots keep their tokens.
@@ -137,14 +192,18 @@ impl LocalMatch {
                 token: old_tokens.get(i).cloned().flatten(),
                 bot,
                 kinds: if bot { self.bot_roles.clone() } else { vec![0; na] },
+                kinds_selected: bot,
                 st: TeamRuntimeState::new(&self.cfg),
                 pending: None,
+                days_submitted: 0,
                 submissions: 0,
             });
         }
         self.tracker = TrafficTracker::new(self.cfg.busy, self.cfg.jammed);
         self.day = 0;
         self.day_started = None;
+        self.created_at = now_unix();
+        self.day_stats.clear();
     }
 
     fn players(&self) -> i32 {
@@ -232,6 +291,7 @@ impl LocalMatch {
             return Err("agent types are locked once the match has started".to_string());
         }
         self.teams[ti].kinds = kinds;
+        self.teams[ti].kinds_selected = true;
         Ok(())
     }
 
@@ -253,6 +313,9 @@ impl LocalMatch {
             return Err(format!("invalid plan (sim error_code {})", tr.error_code));
         }
         let t = &mut self.teams[ti];
+        if t.pending.is_none() {
+            t.days_submitted += 1;
+        }
         t.pending = Some(plan);
         t.submissions += 1;
         self.revision += 1;
@@ -266,6 +329,8 @@ impl LocalMatch {
 
     fn resolve_day(&mut self) {
         let (rs, grid) = self.grid();
+        let busy = rs.iter().filter(|&&s| s == 1).count();
+        let jams = rs.iter().filter(|&&s| s == 2).count();
         let d1 = self.day + 1;
         let ds = self.cfg.day_steps[self.day];
         let na = self.cfg.num_agents;
@@ -289,9 +354,21 @@ impl LocalMatch {
                 }
             })
             .collect();
+        let mut road_stays = 0i64;
         for tr in &traces {
+            for c in 0..self.cfg.num_cells.min(tr.stays.len()) {
+                if self.cfg.is_road[c] != 0 {
+                    road_stays += tr.stays[c] as i64;
+                }
+            }
             self.tracker.record_stays(d1, &tr.stays, &self.cfg.is_road);
         }
+        self.day_stats.push(DayRoadStat {
+            day: d1 as i32,
+            busy,
+            jams,
+            road_stays,
+        });
         for (t, tr) in self.teams.iter_mut().zip(&traces) {
             t.st.apply_trace(na, tr);
             t.pending = None;
@@ -303,7 +380,15 @@ impl LocalMatch {
             .filter(|(t, _)| !t.bot || self.opts.verbose)
             .map(|(t, tr)| format!("{}:+{}c/{}u", t.name, tr.daily_chains, tr.udons))
             .collect();
-        println!("[serve] {} day {}/{} resolved: {}", self.opts.map_name, d1, self.cfg.day_steps.len(), summary.join(" "));
+        println!(
+            "[serve] {} day {}/{} resolved (busy={} jam={}): {}",
+            self.opts.map_name,
+            d1,
+            self.cfg.day_steps.len(),
+            busy,
+            jams,
+            summary.join(" ")
+        );
         self.day += 1;
     }
 
@@ -361,10 +446,23 @@ impl LocalMatch {
                         ("cumulative_daily_types", num(d)),
                         ("total_servings", num(u)),
                         ("cumulative_response_time", num(0.0)),
-                        ("missed_selection", JsonVal::Bool(false)),
-                        ("days_submitted", num(t.submissions)),
+                        ("missed_selection", JsonVal::Bool(!t.bot && !t.kinds_selected)),
+                        ("days_submitted", num(t.days_submitted)),
+                        ("revisions_submitted", num(t.submissions)),
                     ]),
                 )
+            })
+            .collect();
+        let days = self
+            .day_stats
+            .iter()
+            .map(|d| {
+                obj(vec![
+                    ("day", num(d.day)),
+                    ("busy", num(d.busy as f64)),
+                    ("jams", num(d.jams as f64)),
+                    ("road_stays", num(d.road_stays as f64)),
+                ])
             })
             .collect();
         to_json_string(&obj(vec![
@@ -372,6 +470,7 @@ impl LocalMatch {
             ("day", num(self.day as f64)),
             ("ranking", JsonVal::Arr(ranking)),
             ("detail", JsonVal::Obj(det)),
+            ("days", JsonVal::Arr(days)),
         ]))
     }
 
@@ -389,7 +488,12 @@ impl LocalMatch {
                 let acc = b.get("account").and_then(|v| v.as_str()).unwrap_or("");
                 let tok = format!("local-{}", acc);
                 match self.team_by_token(&tok) {
-                    Ok(i) => (200, to_json_string(&obj(vec![("id", num(self.teams[i].id as f64)), ("token", JsonVal::Str(tok)), ("is_admin", JsonVal::Bool(false))]))),
+                    Ok(i) => {
+                        if !acc.is_empty() {
+                            self.teams[i].name = acc.to_string();
+                        }
+                        (200, to_json_string(&obj(vec![("id", num(self.teams[i].id as f64)), ("token", JsonVal::Str(tok)), ("is_admin", JsonVal::Bool(false))])))
+                    }
                     Err(e) => e,
                 }
             }
@@ -443,6 +547,14 @@ impl LocalMatch {
                 }
             }
             ("GET", "/api/game/day") | ("GET", "/") => {
+                if self.day == 0
+                    && self.day_started.is_none()
+                    && self.kind_wait_sec > 0.0
+                    && self.teams.iter().any(|t| !t.bot && !t.kinds_selected)
+                    && now_unix() < self.created_at + self.kind_wait_sec
+                {
+                    return (409, detail("waiting for agent-types selection"));
+                }
                 self.ensure_started();
                 self.tick();
                 if self.finished() {
@@ -558,6 +670,69 @@ fn handle(mut stream: TcpStream, m: &Mutex<LocalMatch>) {
     let _ = stream.flush();
 }
 
+pub struct ServerHandle {
+    pub addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    accept_h: Option<JoinHandle<()>>,
+    tick_h: Option<JoinHandle<()>>,
+}
+
+impl ServerHandle {
+    pub fn base_url(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    pub fn stop(&mut self) {
+        if !self.stop.swap(true, Ordering::SeqCst) {
+            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(100));
+        }
+        if let Some(h) = self.accept_h.take() {
+            let _ = h.join();
+        }
+        if let Some(h) = self.tick_h.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for ServerHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub fn spawn_server(listener: TcpListener, m: Arc<Mutex<LocalMatch>>) -> Result<ServerHandle, String> {
+    let addr = listener.local_addr().map_err(|e| format!("local_addr: {}", e))?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_tick = Arc::clone(&stop);
+    let m_tick = Arc::clone(&m);
+    let tick_h = thread::spawn(move || {
+        while !stop_tick.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(50));
+            if stop_tick.load(Ordering::SeqCst) {
+                break;
+            }
+            m_tick.lock().unwrap_or_else(|p| p.into_inner()).tick();
+        }
+    });
+    let stop_acc = Arc::clone(&stop);
+    let accept_h = thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            if stop_acc.load(Ordering::SeqCst) {
+                break;
+            }
+            let m = Arc::clone(&m);
+            thread::spawn(move || handle(stream, &m));
+        }
+    });
+    Ok(ServerHandle {
+        addr,
+        stop,
+        accept_h: Some(accept_h),
+        tick_h: Some(tick_h),
+    })
+}
+
 /// Serves forever on `listener` (a ticker thread resolves deadline days).
 pub fn serve_on(listener: TcpListener, m: LocalMatch) {
     let m = Arc::new(Mutex::new(m));
@@ -572,7 +747,7 @@ pub fn serve_on(listener: TcpListener, m: LocalMatch) {
     }
 }
 
-/// Finds a captured map config (`config` field) by name in `.bench/vn/*_maps.json`.
+/// Finds a map config by name in `.bench/vn/*_maps.json` or `official/jp/maps/*.json`.
 pub fn find_bench_map(repo_root: &std::path::Path, name: &str) -> Result<JsonVal, String> {
     let mut known = Vec::new();
     for f in [".bench/vn/practice_maps.json", ".bench/vn/mock_contest_maps.json"] {
@@ -584,6 +759,21 @@ pub fn find_bench_map(repo_root: &std::path::Path, name: &str) -> Result<JsonVal
                 return m.get("config").cloned().ok_or_else(|| format!("{} in {} has no config", n, f));
             }
             known.push(n.to_string());
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(repo_root.join("official/jp/maps")) {
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else { continue };
+            if !fname.to_ascii_lowercase().ends_with(".json") || fname.eq_ignore_ascii_case("example_config.json") {
+                continue;
+            }
+            let Some(stem) = p.file_stem().and_then(|s| s.to_str()) else { continue };
+            if stem.eq_ignore_ascii_case(name) {
+                let text = std::fs::read_to_string(&p).map_err(|e| format!("{}: {}", p.display(), e))?;
+                return parse_json(&text).map_err(|e| format!("{}: {}", p.display(), e));
+            }
+            known.push(stem.to_string());
         }
     }
     Err(format!("map '{}' not found (known: {})", name, known.join(", ")))
@@ -641,6 +831,8 @@ mod tests {
         assert_eq!(me.get("distinct_types").and_then(|v| v.as_i64()), Some(rep.unique_chains as i64));
         assert_eq!(me.get("cumulative_daily_types").and_then(|v| v.as_i64()), Some(rep.daily_chains_sum as i64));
         assert_eq!(me.get("total_servings").and_then(|v| v.as_i64()), Some(rep.total_udons as i64));
+        assert_eq!(me.get("days_submitted").and_then(|v| v.as_i64()), Some(3));
+        assert_eq!(res.get("days").and_then(|v| v.as_arr()).map(|a| a.len()), Some(3));
 
         // Second human token is rejected (only 1 slot); bad plans are 400 without state change.
         let mut lm = LocalMatch::new(ServeOptions {
@@ -681,10 +873,16 @@ mod tests {
         assert!(body.contains("endsAt"));
         let (code, body) = lm.route("POST", "/", "jp-a", "[[-60],[-60],[-60]]");
         assert_eq!(code, 200, "{}", body);
+        let (code2, body2) = lm.route("POST", "/", "jp-a", "[[-60],[-60],[-60]]");
+        assert_eq!(code2, 200, "{}", body2);
         assert_eq!(lm.day, 0, "deadline mode never resolves early");
         thread::sleep(Duration::from_millis(250));
         lm.tick();
         assert_eq!(lm.day, 1);
+        // team 1 submitted 2 revisions on day 0 -> days_submitted == 1, revisions_submitted == 2
+        assert_eq!(lm.teams[0].days_submitted, 1);
+        assert_eq!(lm.teams[0].submissions, 2);
+        assert_eq!(lm.teams[1].days_submitted, 0);
         // team 2 never played: it waited in place with full fuel
         assert_eq!(lm.teams[1].st.agent_cells, lm.cfg.agent_starts);
     }
