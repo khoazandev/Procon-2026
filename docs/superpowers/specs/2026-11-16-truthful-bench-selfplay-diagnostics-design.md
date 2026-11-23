@@ -1,4 +1,4 @@
-# Truthful Bench, Self-Play Arena & JP Gap Diagnostics — Design
+/u# Truthful Bench, Self-Play Arena & JP Gap Diagnostics — Design
 
 Date: 2026-11-16 · Owner: CLI 1 (agy) · Status: approved by user (chat, 12:47)
 

@@ -9,9 +9,9 @@ use crate::json::{parse_json, to_json_string, JsonVal};
 use crate::polish::score_config_plan;
 use crate::roles::allocate_fleet_roles;
 use crate::seeder::{seed_day_fast, TacticalStyle};
-use crate::sim::{simulate_day_trace, SimTraceResult, TrafficTracker};
-use crate::solver::solve_day_full;
-use crate::wire::{make_emergency_wait_plan, parse_match_config, MatchConfig};
+use crate::sim::{simulate_day_trace, FlatPlan, SimTraceResult, TrafficTracker};
+use crate::solver::{solve_day_matheuristic, MatheuristicOptions};
+use crate::wire::{encode_wire_plan, make_emergency_wait_plan, parse_match_config, MatchConfig};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct MapBenchRow {
@@ -125,7 +125,9 @@ fn solve_team0_day(
     day_1idx: usize,
     budget_sec: f64,
     eff_threads: usize,
-) -> (SimTraceResult, i64, bool, f64) {
+    search_variant: u64,
+    previous_spot_tours: Option<&[Vec<i32>]>,
+) -> (SimTraceResult, FlatPlan, i64, bool, f64) {
     let day_t0 = Instant::now();
     let na = eff_cfg.num_agents;
     let day_0idx = day_1idx - 1;
@@ -160,6 +162,7 @@ fn solve_team0_day(
     );
 
     let mut best_trace: Option<SimTraceResult> = None;
+    let mut best_plan: Option<FlatPlan> = None;
     let mut best_score = i64::MIN / 2;
     if p1_trace.valid {
         best_score = score_config_plan(
@@ -171,11 +174,13 @@ fn solve_team0_day(
             &p1_trace,
         );
         best_trace = Some(p1_trace);
+        best_plan = Some(seed_out.plan);
     }
 
     if budget_sec > 0.0 {
-        let day_seed = 2026u64.wrapping_add((day_0idx as u64).wrapping_mul(97));
-        let summary = solve_day_full(
+        let day_seed = 2026u64.wrapping_add((day_0idx as u64).wrapping_mul(97))
+            ^ search_variant.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let summary = solve_day_matheuristic(
             eff_cfg,
             road_state,
             prev_stays_opt,
@@ -188,6 +193,11 @@ fn solve_team0_day(
             budget_sec * 1000.0,
             day_seed,
             eff_threads,
+            MatheuristicOptions {
+                coverage_columns: search_variant % 3 == 2,
+                previous_spot_tours,
+                ..MatheuristicOptions::default()
+            },
         );
         let p2_trace = simulate_day_trace(
             grid,
@@ -214,16 +224,23 @@ fn solve_team0_day(
                 day_1idx as i32,
                 &p2_trace,
             );
-            if best_trace.is_none() || p2_score > best_score {
+            let preserves_solo_coverage = eff_cfg.players == 1
+                && best_trace.as_ref().is_some_and(|first| {
+                    p2_trace.daily_chains == first.daily_chains
+                        && p2_trace.daily_chain_mask.popcount_andnot(&t0_state.match_chains)
+                            == first.daily_chain_mask.popcount_andnot(&t0_state.match_chains)
+                });
+            if best_trace.is_none() || p2_score > best_score || preserves_solo_coverage {
                 best_score = p2_score;
                 best_trace = Some(p2_trace);
+                best_plan = Some(summary.plan);
             }
         }
     }
 
-    let (final_trace, was_invalid) = match best_trace {
-        Some(tr) => (tr, false),
-        None => {
+    let (final_trace, final_plan, was_invalid) = match (best_trace, best_plan) {
+        (Some(tr), Some(pl)) => (tr, pl, false),
+        _ => {
             let wait_plan = make_emergency_wait_plan(na, ds);
             let mut tr = simulate_day_trace(
                 grid,
@@ -267,12 +284,12 @@ fn solve_team0_day(
                 day_1idx as i32,
                 &tr,
             );
-            (tr, true)
+            (tr, wait_plan, true)
         }
     };
 
     let elapsed_ms = day_t0.elapsed().as_secs_f64() * 1000.0;
-    (final_trace, best_score, was_invalid, elapsed_ms)
+    (final_trace, final_plan, best_score, was_invalid, elapsed_ms)
 }
 
 pub(crate) fn run_multi_team_arena_with_detail(
@@ -309,6 +326,7 @@ pub(crate) fn run_multi_team_arena_with_detail(
 
     let mut prev_road_stays = vec![0i32; eff_cfg.num_cells];
     let mut has_prev_stays = false;
+    let mut prev_spot_tours: Option<Vec<Vec<i32>>> = None;
     let mut invalid_days = 0i32;
     let mut detail = ArenaMatchDetail {
         day_road_states: Vec::with_capacity(n_days),
@@ -333,7 +351,7 @@ pub(crate) fn run_multi_team_arena_with_detail(
             None
         };
 
-        let (t0_trace, t0_score, was_invalid, t0_ms) = solve_team0_day(
+        let (t0_trace, _t0_plan, t0_score, was_invalid, t0_ms) = solve_team0_day(
             &eff_cfg,
             &grid,
             &road_state,
@@ -343,6 +361,8 @@ pub(crate) fn run_multi_team_arena_with_detail(
             d,
             budget_sec,
             eff_threads,
+            0,
+            prev_spot_tours.as_deref(),
         );
         if was_invalid {
             invalid_days += 1;
@@ -479,6 +499,22 @@ pub(crate) fn run_multi_team_arena_with_detail(
             daily_chains: t0_trace.daily_chains,
             udons: t0_trace.udons,
         });
+        if n_teams == 1 && t0_trace.valid && t0_trace.daily_chains >= (eff_cfg.num_chains as i32) - 2 {
+            let mut tours = vec![Vec::new(); na];
+            let mut seen = [BitMask256::default(); crate::grid::MAX_AGENTS];
+            for cells in t0_trace.trace_cells.iter().skip(1) {
+                for a in 0..na {
+                    let spot = eff_cfg.cell_spot[cells[a] as usize];
+                    if t0_trace.agent_collected_spots[a].get(spot) && !seen[a].get(spot) {
+                        seen[a].set(spot);
+                        tours[a].push(spot);
+                    }
+                }
+            }
+            prev_spot_tours = Some(tours);
+        } else {
+            prev_spot_tours = None;
+        }
         t0_state.apply_trace(na, &t0_trace);
         for (r_state, tr) in rivals.iter_mut().zip(rival_traces.iter()) {
             r_state.apply_trace(na, tr);
@@ -558,6 +594,44 @@ pub fn run_vn_practice_map(
     ref_top1: Option<(i32, i32)>,
     verbose_days: bool,
 ) -> MapBenchRow {
+    run_vn_practice_map_with_retries(map_name, cfg, budget_sec, threads, ref_top1, verbose_days, 0)
+}
+
+fn search_full_coverage<T>(
+    mut path: Vec<T>,
+    days: usize,
+    retries: usize,
+    mut advance: impl FnMut(usize, usize, &T) -> Option<T>,
+) -> Option<Vec<T>> {
+    let mut tried = vec![0; days + 1];
+    for attempt in 1..=retries {
+        while path.len() > 1 && tried[path.len()] >= 3 {
+            tried[path.len()] = 0;
+            path.pop();
+        }
+        let day = path.len();
+        let state = path.last()?;
+        tried[day] += 1;
+        if let Some(next) = advance(day, attempt, state) {
+            path.push(next);
+            if day == days {
+                return Some(path);
+            }
+            tried[day + 1] = 0;
+        }
+    }
+    None
+}
+
+fn run_vn_practice_map_with_retries(
+    map_name: &str,
+    cfg: &MatchConfig,
+    budget_sec: f64,
+    threads: usize,
+    ref_top1: Option<(i32, i32)>,
+    verbose_days: bool,
+    coverage_retries: usize,
+) -> MapBenchRow {
     let t_start = Instant::now();
     let eff_threads = resolve_threads(threads);
     let n_teams = cfg.players.max(1);
@@ -566,47 +640,53 @@ pub fn run_vn_practice_map(
 
     let na = eff_cfg.num_agents;
     let n_days = eff_cfg.day_steps.len();
-    let t0_roles = allocate_fleet_roles(&eff_cfg, 250.0);
+    let mut t0_roles = allocate_fleet_roles(&eff_cfg, 250.0);
 
-    let mut tracker = TrafficTracker::new(eff_cfg.busy, eff_cfg.jammed);
-    let mut t0_state = TeamRuntimeState::new(&eff_cfg);
-    let mut prev_road_stays = vec![0i32; eff_cfg.num_cells];
-    let mut has_prev_stays = false;
-    let mut invalid_days = 0i32;
+    #[derive(Clone)]
+    struct Checkpoint {
+        tracker: TrafficTracker,
+        team: TeamRuntimeState,
+        invalid_days: i32,
+        spot_tours: Option<Vec<Vec<i32>>>,
+    }
+    let initial = Checkpoint {
+        tracker: TrafficTracker::new(eff_cfg.busy, eff_cfg.jammed),
+        team: TeamRuntimeState::new(&eff_cfg),
+        invalid_days: 0,
+        spot_tours: None,
+    };
+    let target = eff_cfg.num_chains as i32;
+    let retry = coverage_retries > 0 && budget_sec > 0.0 && n_teams == 1;
+    let mut prefix = if retry { vec![initial.clone()] } else { Vec::new() };
 
-    for d in 1..=n_days {
-        let road_state = tracker.compute_road_state(d, eff_cfg.num_cells, &eff_cfg.is_road, n_teams);
+    let advance = |d: usize, variant: usize, state: &Checkpoint, roles: &[i32]| {
+        let road_state = state.tracker.compute_road_state(d, eff_cfg.num_cells, &eff_cfg.is_road, n_teams);
         let grid = Box::new(GridInfo::new(
             eff_cfg.width,
             eff_cfg.height,
             &eff_cfg.terrain,
             &road_state,
         ));
-        let prev_stays_opt = if has_prev_stays {
-            Some(prev_road_stays.as_slice())
-        } else {
-            None
-        };
+        let prev_stays_opt = state.tracker.daily_stops.get(d.saturating_sub(1)).map(Vec::as_slice);
 
-        let (t0_trace, t0_score, was_invalid, t0_ms) = solve_team0_day(
+        let (t0_trace, _t0_plan, t0_score, was_invalid, t0_ms) = solve_team0_day(
             &eff_cfg,
             &grid,
             &road_state,
             prev_stays_opt,
-            &t0_roles,
-            &t0_state,
+            roles,
+            &state.team,
             d,
             budget_sec,
             eff_threads,
+            variant as u64,
+            state.spot_tours.as_deref().filter(|_| variant % 3 != 2),
         );
-        if was_invalid {
-            invalid_days += 1;
-        }
 
-        if verbose_days {
+        if verbose_days && variant == 0 {
             let new_c = t0_trace
                 .daily_chain_mask
-                .popcount_andnot(&t0_state.match_chains);
+                .popcount_andnot(&state.team.match_chains);
             let cong = road_state.iter().filter(|&&s| s == 1).count();
             let jam = road_state.iter().filter(|&&s| s == 2).count();
             println!(
@@ -625,16 +705,127 @@ pub fn run_vn_practice_map(
             let _ = stdout().flush();
         }
 
-        tracker.record_stays(d, &t0_trace.stays, &eff_cfg.is_road);
-        prev_road_stays.fill(0);
-        for c in 0..eff_cfg.num_cells.min(t0_trace.stays.len()) {
-            if eff_cfg.is_road[c] != 0 {
-                prev_road_stays[c] = t0_trace.stays[c];
+        let spot_tours = if n_teams == 1 && t0_trace.valid && t0_trace.daily_chains >= target - 2 {
+            let mut tours = vec![Vec::new(); na];
+            let mut seen = [BitMask256::default(); crate::grid::MAX_AGENTS];
+            for cells in t0_trace.trace_cells.iter().skip(1) {
+                for a in 0..na {
+                    let spot = eff_cfg.cell_spot[cells[a] as usize];
+                    if t0_trace.agent_collected_spots[a].get(spot) && !seen[a].get(spot) {
+                        seen[a].set(spot);
+                        tours[a].push(spot);
+                    }
+                }
+            }
+            Some(tours)
+        } else {
+            None
+        };
+        let mut next = Checkpoint {
+            tracker: state.tracker.clone(),
+            team: state.team.clone(),
+            invalid_days: state.invalid_days + i32::from(was_invalid),
+            spot_tours,
+        };
+        next.tracker.record_stays(d, &t0_trace.stays, &eff_cfg.is_road);
+        next.team.apply_trace(na, &t0_trace);
+        next
+    };
+    let mut current = initial.clone();
+    for d in 1..=n_days {
+        let next = advance(d, 0, &current, &t0_roles);
+        if prefix.len() == d && next.invalid_days == 0 && next.team.daily_sum == d as i32 * target {
+            prefix.push(next.clone());
+        }
+        current = next;
+    }
+    let mut role_trials = 0;
+    if retry && eff_cfg.jammed <= 2.5 && n_days > 0
+        && current.team.daily_sum < n_days as i32 * target
+        && t0_roles.iter().filter(|&&role| role == 1).count() == 1
+    {
+        let initial_tanker = t0_roles.iter().position(|&role| role == 1).unwrap();
+        let starts_to_try = (coverage_retries / (3 * n_days)).min(na.saturating_sub(1));
+        for tanker in (0..na).filter(|&a| a != initial_tanker).take(starts_to_try) {
+            let mut roles = vec![0; na];
+            roles[tanker] = 1;
+            let mut alt = initial.clone();
+            let mut alt_prefix = vec![initial.clone()];
+            for day in 1..=n_days {
+                role_trials += 1;
+                alt = advance(day, role_trials, &alt, &roles);
+                if alt_prefix.len() == day && alt.invalid_days == 0
+                    && alt.team.daily_sum == day as i32 * target
+                {
+                    alt_prefix.push(alt.clone());
+                }
+            }
+            println!("  [{map_name} coverage] tanker={} full through day {}/{} score={}",
+                tanker + 1, alt_prefix.len() - 1, n_days, alt.team.daily_sum);
+            if alt.invalid_days == 0
+                && (alt.team.daily_sum, alt.team.udons) > (current.team.daily_sum, current.team.udons)
+            {
+                current = alt;
+                prefix = alt_prefix;
+                t0_roles = roles;
+                if current.team.daily_sum == n_days as i32 * target {
+                    break;
+                }
             }
         }
-        has_prev_stays = true;
-        t0_state.apply_trace(na, &t0_trace);
     }
+    let coverage_retries = coverage_retries - role_trials;
+    if coverage_retries > 0 && retry && current.team.daily_sum < n_days as i32 * target {
+        let mut attempted = 0;
+        let mut deepest = prefix.len() - 1;
+        let mut closest = None;
+        let incumbent_gap = n_days as i32 * target - current.team.daily_sum;
+        let branch_budget = coverage_retries.saturating_sub(n_days).max(1);
+        let found = search_full_coverage(prefix, n_days, branch_budget, |d, variant, state| {
+            attempted = variant;
+            let next = advance(d, role_trials + variant, state, &t0_roles);
+            let gap = d as i32 * target - next.team.daily_sum;
+            if next.invalid_days == 0 && gap < incumbent_gap
+                && n_days - d <= coverage_retries.saturating_sub(branch_budget)
+                && closest.as_ref().is_none_or(|(key, _)| (d, -gap) > *key)
+            {
+                closest = Some(((d, -gap), next.clone()));
+            }
+            if gap == 0 && next.invalid_days == 0 && d > deepest {
+                deepest = d;
+                println!("  [{map_name} coverage] full through day {d}/{n_days} at attempt {variant}");
+            }
+            (next.invalid_days == 0 && next.team.daily_sum == d as i32 * target).then_some(next)
+        });
+        if let Some(mut path) = found {
+            if verbose_days {
+                for (i, pair) in path.windows(2).enumerate() {
+                    println!(
+                        "  [{map_name} coverage day={}] chains={} udons={}",
+                        i + 1,
+                        pair[1].team.daily_sum - pair[0].team.daily_sum,
+                        pair[1].team.udons - pair[0].team.udons,
+                    );
+                }
+            }
+            current = path.pop().unwrap();
+            println!("  [{map_name} coverage] full after {} extra day solves", attempted + role_trials);
+        } else {
+            if let Some(((last_day, _), mut next)) = closest {
+                for day in last_day + 1..=n_days {
+                    attempted += 1;
+                    next = advance(day, attempted + role_trials, &next, &t0_roles);
+                }
+                if next.invalid_days == 0 && next.team.daily_sum > current.team.daily_sum {
+                    current = next;
+                }
+            }
+            println!("  [{map_name} coverage] best {} after {} extra day solves",
+                current.team.daily_sum, attempted + role_trials);
+        }
+    }
+    let t0_state = current.team;
+    let invalid_days = current.invalid_days;
 
     let unique_chains = t0_state.match_chains.popcount();
     let num_chains = eff_cfg.num_chains as i32;
@@ -893,6 +1084,17 @@ pub fn bench_vn_practice(
     filter: Option<&str>,
     verbose_days: bool,
 ) -> Result<Vec<MapBenchRow>, String> {
+    bench_vn_practice_with_retries(repo_root, budget_sec, threads, filter, verbose_days, 0)
+}
+
+pub fn bench_vn_practice_with_retries(
+    repo_root: &Path,
+    budget_sec: f64,
+    threads: usize,
+    filter: Option<&str>,
+    verbose_days: bool,
+    coverage_retries: usize,
+) -> Result<Vec<MapBenchRow>, String> {
     let path = repo_root.join(".bench/vn/practice_maps.json");
     let raw = fs::read_to_string(&path)
         .map_err(|e| format!("failed to read {}: {}", path.display(), e))?;
@@ -924,13 +1126,14 @@ pub fn bench_vn_practice(
         let cfg = parse_match_config(cfg_val)
             .map_err(|e| format!("map {} invalid config: {}", name, e))?;
         let ref_top1 = extract_top1_pair(entry);
-        let mut row = run_vn_practice_map(
+        let mut row = run_vn_practice_map_with_retries(
             name,
             &cfg,
             budget_sec,
             eff_threads,
             ref_top1,
             verbose_days,
+            coverage_retries,
         );
         apply_ref_leaderboard(&mut row, &parse_vn_leaderboard(entry));
 
@@ -1574,6 +1777,585 @@ pub fn classify_day_missed_chains(
     out
 }
 
+const CHECKPOINT_SCHEMA_VERSION: i32 = 1;
+const SOLO_SEED_POLICY: &str = "vn_solo_v0";
+
+fn compute_map_hash(cfg: &MatchConfig) -> String {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |v: u64| {
+        h ^= v;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    };
+    mix(cfg.width as u64);
+    mix(cfg.height as u64);
+    mix(cfg.players as u64);
+    mix(cfg.fuel_limit as u64);
+    mix(cfg.busy.to_bits());
+    mix(cfg.jammed.to_bits());
+    for &t in &cfg.terrain {
+        mix(t as u64);
+    }
+    for &a in &cfg.agent_starts {
+        mix(a as u64);
+    }
+    for &ds in &cfg.day_steps {
+        mix(ds as u64);
+    }
+    for sp in &cfg.spots {
+        mix(sp.pos as u64);
+        mix(sp.brand as u64);
+        mix(sp.stocks as u64);
+    }
+    format!("0x{:016x}", h)
+}
+
+fn encode_mask_hex(m: &BitMask256) -> JsonVal {
+    JsonVal::Arr(
+        m.w.iter()
+            .map(|&w| JsonVal::Str(format!("0x{:016x}", w)))
+            .collect(),
+    )
+}
+
+fn decode_mask_hex(v: &JsonVal) -> Result<BitMask256, String> {
+    let arr = v
+        .as_arr()
+        .ok_or_else(|| "match_mask must be a 4-element hex array".to_string())?;
+    if arr.len() != 4 {
+        return Err(format!("match_mask length {} != 4", arr.len()));
+    }
+    let mut out = BitMask256::default();
+    for (i, item) in arr.iter().enumerate() {
+        let s = item
+            .as_str()
+            .ok_or_else(|| format!("match_mask[{}] must be a hex string", i))?;
+        let hex = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")).unwrap_or(s);
+        out.w[i] = u64::from_str_radix(hex, 16)
+            .map_err(|e| format!("invalid hex in match_mask[{}] '{}': {}", i, s, e))?;
+    }
+    Ok(out)
+}
+
+fn extract_solo_spot_tours(
+    eff_cfg: &MatchConfig,
+    t0_trace: &SimTraceResult,
+) -> Option<Vec<Vec<i32>>> {
+    let target = eff_cfg.num_chains as i32;
+    if eff_cfg.players == 1 && t0_trace.valid && t0_trace.daily_chains >= target - 2 {
+        let na = eff_cfg.num_agents;
+        let mut tours = vec![Vec::new(); na];
+        let mut seen = [BitMask256::default(); crate::grid::MAX_AGENTS];
+        for cells in t0_trace.trace_cells.iter().skip(1) {
+            for a in 0..na {
+                let spot = eff_cfg.cell_spot[cells[a] as usize];
+                if spot >= 0 && t0_trace.agent_collected_spots[a].get(spot) && !seen[a].get(spot) {
+                    seen[a].set(spot);
+                    tours[a].push(spot);
+                }
+            }
+        }
+        Some(tours)
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct SoloDayCheckpoint {
+    version: i32,
+    map_hash: String,
+    day: usize,
+    seed_policy: String,
+    roles: Vec<i32>,
+    positions: Vec<i32>,
+    fuels: Vec<i32>,
+    match_mask: BitMask256,
+    accum_daily_chains: i32,
+    accum_udons: i32,
+    invalid_days: i32,
+    prev_spot_tours: Option<Vec<Vec<i32>>>,
+    preceding_stays: Vec<(usize, Vec<i32>)>,
+    recorded_road_state: Vec<i32>,
+}
+
+impl SoloDayCheckpoint {
+    fn capture(
+        eff_cfg: &MatchConfig,
+        map_hash: &str,
+        day: usize,
+        roles: &[i32],
+        tracker: &TrafficTracker,
+        team: &TeamRuntimeState,
+        invalid_days: i32,
+        spot_tours: Option<&[Vec<i32>]>,
+        road_state: &[i32],
+    ) -> Self {
+        let mut preceding_stays = Vec::new();
+        for k in [day.saturating_sub(2), day.saturating_sub(1)] {
+            if k >= 1 && preceding_stays.iter().all(|&(ek, _)| ek != k) {
+                let row = tracker
+                    .daily_stops
+                    .get(k)
+                    .cloned()
+                    .unwrap_or_else(|| vec![0i32; eff_cfg.num_cells]);
+                preceding_stays.push((k, row));
+            }
+        }
+        Self {
+            version: CHECKPOINT_SCHEMA_VERSION,
+            map_hash: map_hash.to_string(),
+            day,
+            seed_policy: SOLO_SEED_POLICY.to_string(),
+            roles: roles.to_vec(),
+            positions: team.agent_cells.clone(),
+            fuels: team.agent_fuels.clone(),
+            match_mask: team.match_chains,
+            accum_daily_chains: team.daily_sum,
+            accum_udons: team.udons,
+            invalid_days,
+            prev_spot_tours: spot_tours.map(|s| s.to_vec()),
+            preceding_stays,
+            recorded_road_state: road_state.to_vec(),
+        }
+    }
+
+    fn to_json(&self) -> JsonVal {
+        let tours_val = match &self.prev_spot_tours {
+            Some(tours) => JsonVal::Arr(
+                tours
+                    .iter()
+                    .map(|t| JsonVal::Arr(t.iter().map(|&s| JsonVal::Num(s as f64)).collect()))
+                    .collect(),
+            ),
+            None => JsonVal::Null,
+        };
+        let stays_val = JsonVal::Arr(
+            self.preceding_stays
+                .iter()
+                .map(|(d, row)| {
+                    JsonVal::Obj(vec![
+                        ("day".to_string(), JsonVal::Num(*d as f64)),
+                        (
+                            "stays".to_string(),
+                            JsonVal::Arr(row.iter().map(|&x| JsonVal::Num(x as f64)).collect()),
+                        ),
+                    ])
+                })
+                .collect(),
+        );
+        JsonVal::Obj(vec![
+            ("version".to_string(), JsonVal::Num(self.version as f64)),
+            ("map_hash".to_string(), JsonVal::Str(self.map_hash.clone())),
+            ("day".to_string(), JsonVal::Num(self.day as f64)),
+            ("seed_policy".to_string(), JsonVal::Str(self.seed_policy.clone())),
+            (
+                "roles".to_string(),
+                JsonVal::Arr(self.roles.iter().map(|&r| JsonVal::Num(r as f64)).collect()),
+            ),
+            (
+                "positions".to_string(),
+                JsonVal::Arr(self.positions.iter().map(|&c| JsonVal::Num(c as f64)).collect()),
+            ),
+            (
+                "fuels".to_string(),
+                JsonVal::Arr(self.fuels.iter().map(|&f| JsonVal::Num(f as f64)).collect()),
+            ),
+            ("match_mask".to_string(), encode_mask_hex(&self.match_mask)),
+            ("accum_daily_chains".to_string(), JsonVal::Num(self.accum_daily_chains as f64)),
+            ("accum_udons".to_string(), JsonVal::Num(self.accum_udons as f64)),
+            ("invalid_days".to_string(), JsonVal::Num(self.invalid_days as f64)),
+            ("prev_spot_tours".to_string(), tours_val),
+            ("preceding_stays".to_string(), stays_val),
+            (
+                "recorded_road_state".to_string(),
+                JsonVal::Arr(
+                    self.recorded_road_state
+                        .iter()
+                        .map(|&s| JsonVal::Num(s as f64))
+                        .collect(),
+                ),
+            ),
+        ])
+    }
+
+    fn parse_i32_vec(v: Option<&JsonVal>, name: &str) -> Result<Vec<i32>, String> {
+        let arr = v
+            .and_then(|x| x.as_arr())
+            .ok_or_else(|| format!("missing or invalid array '{}'", name))?;
+        arr.iter()
+            .enumerate()
+            .map(|(i, x)| {
+                x.as_i32()
+                    .ok_or_else(|| format!("invalid integer at {}[{}]", name, i))
+            })
+            .collect()
+    }
+
+    fn from_json(v: &JsonVal) -> Result<Self, String> {
+        let version = v
+            .get("version")
+            .and_then(|x| x.as_i32())
+            .ok_or_else(|| "missing checkpoint version".to_string())?;
+        let map_hash = v
+            .get("map_hash")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| "missing checkpoint map_hash".to_string())?
+            .to_string();
+        let day = v
+            .get("day")
+            .and_then(|x| x.as_i32())
+            .filter(|&d| d >= 1)
+            .ok_or_else(|| "missing or invalid checkpoint day".to_string())?
+            as usize;
+        let seed_policy = v
+            .get("seed_policy")
+            .and_then(|x| x.as_str())
+            .ok_or_else(|| "missing checkpoint seed_policy".to_string())?
+            .to_string();
+        let roles = Self::parse_i32_vec(v.get("roles"), "roles")?;
+        let positions = Self::parse_i32_vec(v.get("positions"), "positions")?;
+        let fuels = Self::parse_i32_vec(v.get("fuels"), "fuels")?;
+        let match_mask = decode_mask_hex(
+            v.get("match_mask")
+                .ok_or_else(|| "missing checkpoint match_mask".to_string())?,
+        )?;
+        let accum_daily_chains = v
+            .get("accum_daily_chains")
+            .and_then(|x| x.as_i32())
+            .ok_or_else(|| "missing accum_daily_chains".to_string())?;
+        let accum_udons = v
+            .get("accum_udons")
+            .and_then(|x| x.as_i32())
+            .ok_or_else(|| "missing accum_udons".to_string())?;
+        let invalid_days = v
+            .get("invalid_days")
+            .and_then(|x| x.as_i32())
+            .ok_or_else(|| "missing invalid_days".to_string())?;
+        let prev_spot_tours = match v.get("prev_spot_tours") {
+            None | Some(JsonVal::Null) => None,
+            Some(tv) => {
+                let outer = tv
+                    .as_arr()
+                    .ok_or_else(|| "prev_spot_tours must be null or array".to_string())?;
+                let mut tours = Vec::with_capacity(outer.len());
+                for (ai, inner) in outer.iter().enumerate() {
+                    tours.push(Self::parse_i32_vec(
+                        Some(inner),
+                        &format!("prev_spot_tours[{}]", ai),
+                    )?);
+                }
+                Some(tours)
+            }
+        };
+        let ps_arr = v
+            .get("preceding_stays")
+            .and_then(|x| x.as_arr())
+            .ok_or_else(|| "missing preceding_stays".to_string())?;
+        let mut preceding_stays = Vec::with_capacity(ps_arr.len());
+        for (idx, item) in ps_arr.iter().enumerate() {
+            let sd = item
+                .get("day")
+                .and_then(|x| x.as_i32())
+                .filter(|&d| d >= 1)
+                .ok_or_else(|| format!("invalid preceding_stays[{}].day", idx))?
+                as usize;
+            let row = Self::parse_i32_vec(
+                item.get("stays"),
+                &format!("preceding_stays[{}].stays", idx),
+            )?;
+            preceding_stays.push((sd, row));
+        }
+        let recorded_road_state =
+            Self::parse_i32_vec(v.get("recorded_road_state"), "recorded_road_state")?;
+        Ok(Self {
+            version,
+            map_hash,
+            day,
+            seed_policy,
+            roles,
+            positions,
+            fuels,
+            match_mask,
+            accum_daily_chains,
+            accum_udons,
+            invalid_days,
+            prev_spot_tours,
+            preceding_stays,
+            recorded_road_state,
+        })
+    }
+
+    fn restore(
+        &self,
+        eff_cfg: &MatchConfig,
+        expected_hash: &str,
+    ) -> Result<(Vec<i32>, TrafficTracker, TeamRuntimeState, i32, Option<Vec<Vec<i32>>>), String>
+    {
+        if self.version != CHECKPOINT_SCHEMA_VERSION {
+            return Err(format!(
+                "unsupported checkpoint version {} (expected {})",
+                self.version, CHECKPOINT_SCHEMA_VERSION
+            ));
+        }
+        if self.map_hash != expected_hash {
+            return Err(format!(
+                "checkpoint map_hash {} != current map_hash {}",
+                self.map_hash, expected_hash
+            ));
+        }
+        if self.seed_policy != SOLO_SEED_POLICY {
+            return Err(format!(
+                "checkpoint seed_policy '{}' != '{}'",
+                self.seed_policy, SOLO_SEED_POLICY
+            ));
+        }
+        if self.roles.len() != eff_cfg.num_agents
+            || self.positions.len() != eff_cfg.num_agents
+            || self.fuels.len() != eff_cfg.num_agents
+        {
+            return Err("checkpoint agent array length mismatch".to_string());
+        }
+        let mut tracker = TrafficTracker::new(eff_cfg.busy, eff_cfg.jammed);
+        for (sd, stays) in &self.preceding_stays {
+            if stays.len() != eff_cfg.num_cells {
+                return Err(format!(
+                    "preceding_stays day {} length {} != num_cells {}",
+                    sd,
+                    stays.len(),
+                    eff_cfg.num_cells
+                ));
+            }
+            tracker.record_stays(*sd, stays, &eff_cfg.is_road);
+        }
+        let recomputed_rs =
+            tracker.compute_road_state(self.day, eff_cfg.num_cells, &eff_cfg.is_road, 1);
+        if recomputed_rs != self.recorded_road_state {
+            return Err(format!(
+                "recomputed road_state at day {} does not match recorded_road_state",
+                self.day
+            ));
+        }
+        let team = TeamRuntimeState {
+            agent_cells: self.positions.clone(),
+            agent_fuels: self.fuels.clone(),
+            match_chains: self.match_mask,
+            daily_sum: self.accum_daily_chains,
+            udons: self.accum_udons,
+        };
+        Ok((
+            self.roles.clone(),
+            tracker,
+            team,
+            self.invalid_days,
+            self.prev_spot_tours.clone(),
+        ))
+    }
+}
+
+fn find_checkpoint_in_doc(doc: &JsonVal, day: usize) -> Result<SoloDayCheckpoint, String> {
+    let cps = doc
+        .get("checkpoints")
+        .and_then(|x| x.as_arr())
+        .ok_or_else(|| "state-in JSON missing 'checkpoints' array".to_string())?;
+    for item in cps {
+        if item.get("day").and_then(|x| x.as_i32()) == Some(day as i32) {
+            return SoloDayCheckpoint::from_json(item);
+        }
+    }
+    Err(format!("checkpoint for day {} not found in state-in JSON", day))
+}
+
+#[cfg(test)]
+#[derive(Clone, Debug, PartialEq)]
+struct SoloReplayStepOut {
+    day: usize,
+    road_state: Vec<i32>,
+    end_cells: Vec<i32>,
+    end_fuels: Vec<i32>,
+    daily_mask: BitMask256,
+    end_match_mask: BitMask256,
+    accum_daily_chains: i32,
+    accum_udons: i32,
+    next_spot_tours: Option<Vec<Vec<i32>>>,
+}
+
+#[cfg(test)]
+fn record_solo_actions_to_checkpoint_json(
+    cfg: &MatchConfig,
+    roles: &[i32],
+    daily_wire_actions: &[Vec<Vec<i32>>],
+) -> Result<(String, Vec<SoloReplayStepOut>), String> {
+    use crate::wire::decode_wire_plan;
+    let mut eff_cfg = cfg.clone();
+    eff_cfg.players = 1;
+    let n_days = eff_cfg.day_steps.len();
+    if daily_wire_actions.len() != n_days {
+        return Err("daily_wire_actions length != n_days".to_string());
+    }
+    let map_hash = compute_map_hash(&eff_cfg);
+    let na = eff_cfg.num_agents;
+    let mut tracker = TrafficTracker::new(eff_cfg.busy, eff_cfg.jammed);
+    let mut team = TeamRuntimeState::new(&eff_cfg);
+    let mut invalid_days = 0i32;
+    let mut spot_tours: Option<Vec<Vec<i32>>> = None;
+    let mut cp_jsons = Vec::with_capacity(n_days + 1);
+    let mut day_jsons = Vec::with_capacity(n_days);
+    let mut steps_out = Vec::with_capacity(n_days);
+
+    for d in 1..=n_days {
+        let road_state = tracker.compute_road_state(d, eff_cfg.num_cells, &eff_cfg.is_road, 1);
+        let cp = SoloDayCheckpoint::capture(
+            &eff_cfg,
+            &map_hash,
+            d,
+            roles,
+            &tracker,
+            &team,
+            invalid_days,
+            spot_tours.as_deref(),
+            &road_state,
+        );
+        cp_jsons.push(cp.to_json());
+
+        let grid = GridInfo::new(eff_cfg.width, eff_cfg.height, &eff_cfg.terrain, &road_state);
+        let plan = decode_wire_plan(&grid, &team.agent_cells, &daily_wire_actions[d - 1])?;
+        let tr = simulate_day_trace(
+            &grid,
+            eff_cfg.day_steps[d - 1],
+            eff_cfg.fuel_limit,
+            eff_cfg.num_spots,
+            na,
+            &eff_cfg.cell_spot,
+            &eff_cfg.spot_chain,
+            &eff_cfg.spot_stock,
+            roles,
+            &team.agent_cells,
+            &team.agent_fuels,
+            None,
+            &plan,
+            true,
+        );
+        if !tr.valid {
+            return Err(format!("day {} recorded actions invalid: err={}", d, tr.error_code));
+        }
+        spot_tours = extract_solo_spot_tours(&eff_cfg, &tr);
+        tracker.record_stays(d, &tr.stays, &eff_cfg.is_road);
+        team.apply_trace(na, &tr);
+        let wire_enc = encode_wire_plan(na, &plan);
+        let act_json = JsonVal::Arr(
+            wire_enc
+                .iter()
+                .map(|seq| JsonVal::Arr(seq.iter().map(|&v| JsonVal::Num(v as f64)).collect()))
+                .collect(),
+        );
+        day_jsons.push(JsonVal::Obj(vec![
+            ("day".to_string(), JsonVal::Num(d as f64)),
+            ("accepted_actions".to_string(), act_json),
+        ]));
+        steps_out.push(SoloReplayStepOut {
+            day: d,
+            road_state,
+            end_cells: team.agent_cells.clone(),
+            end_fuels: team.agent_fuels.clone(),
+            daily_mask: tr.daily_chain_mask,
+            end_match_mask: team.match_chains,
+            accum_daily_chains: team.daily_sum,
+            accum_udons: team.udons,
+            next_spot_tours: spot_tours.clone(),
+        });
+        let _ = &mut invalid_days;
+    }
+
+    let doc = JsonVal::Obj(vec![
+        ("version".to_string(), JsonVal::Num(CHECKPOINT_SCHEMA_VERSION as f64)),
+        ("map_hash".to_string(), JsonVal::Str(map_hash)),
+        ("checkpoints".to_string(), JsonVal::Arr(cp_jsons)),
+        ("days".to_string(), JsonVal::Arr(day_jsons)),
+    ]);
+    Ok((to_json_string(&doc), steps_out))
+}
+
+#[cfg(test)]
+fn replay_recorded_window_from_checkpoint(
+    cfg: &MatchConfig,
+    doc: &JsonVal,
+    from_day: usize,
+    to_day: usize,
+) -> Result<Vec<SoloReplayStepOut>, String> {
+    use crate::wire::decode_wire_plan;
+    let mut eff_cfg = cfg.clone();
+    eff_cfg.players = 1;
+    let n_days = eff_cfg.day_steps.len();
+    if from_day == 0 || to_day == 0 || from_day > to_day || to_day > n_days {
+        return Err(format!("invalid replay window {}..={} for {} days", from_day, to_day, n_days));
+    }
+    let map_hash = compute_map_hash(&eff_cfg);
+    let cp = find_checkpoint_in_doc(doc, from_day)?;
+    let (roles, mut tracker, mut team, _inv, _) = cp.restore(&eff_cfg, &map_hash)?;
+    let mut spot_tours;
+    let days_arr = doc
+        .get("days")
+        .and_then(|x| x.as_arr())
+        .ok_or_else(|| "missing days array in checkpoint doc".to_string())?;
+    let na = eff_cfg.num_agents;
+    let mut out = Vec::with_capacity(to_day - from_day + 1);
+
+    for d in from_day..=to_day {
+        let day_entry = days_arr
+            .iter()
+            .find(|item| item.get("day").and_then(|x| x.as_i32()) == Some(d as i32))
+            .ok_or_else(|| format!("recorded actions for day {} not found", d))?;
+        let raw_acts = day_entry
+            .get("accepted_actions")
+            .and_then(|x| x.as_arr())
+            .ok_or_else(|| format!("missing accepted_actions on day {}", d))?;
+        let mut wire: Vec<Vec<i32>> = Vec::with_capacity(raw_acts.len());
+        for (ai, av) in raw_acts.iter().enumerate() {
+            wire.push(SoloDayCheckpoint::parse_i32_vec(
+                Some(av),
+                &format!("accepted_actions[{}]", ai),
+            )?);
+        }
+        let road_state = tracker.compute_road_state(d, eff_cfg.num_cells, &eff_cfg.is_road, 1);
+        let grid = GridInfo::new(eff_cfg.width, eff_cfg.height, &eff_cfg.terrain, &road_state);
+        let plan = decode_wire_plan(&grid, &team.agent_cells, &wire)?;
+        let tr = simulate_day_trace(
+            &grid,
+            eff_cfg.day_steps[d - 1],
+            eff_cfg.fuel_limit,
+            eff_cfg.num_spots,
+            na,
+            &eff_cfg.cell_spot,
+            &eff_cfg.spot_chain,
+            &eff_cfg.spot_stock,
+            &roles,
+            &team.agent_cells,
+            &team.agent_fuels,
+            None,
+            &plan,
+            true,
+        );
+        if !tr.valid {
+            return Err(format!("replayed day {} invalid: err={}", d, tr.error_code));
+        }
+        spot_tours = extract_solo_spot_tours(&eff_cfg, &tr);
+        tracker.record_stays(d, &tr.stays, &eff_cfg.is_road);
+        team.apply_trace(na, &tr);
+        out.push(SoloReplayStepOut {
+            day: d,
+            road_state,
+            end_cells: team.agent_cells.clone(),
+            end_fuels: team.agent_fuels.clone(),
+            daily_mask: tr.daily_chain_mask,
+            end_match_mask: team.match_chains,
+            accum_daily_chains: team.daily_sum,
+            accum_udons: team.udons,
+            next_spot_tours: spot_tours.clone(),
+        });
+    }
+    Ok(out)
+}
+
 pub fn diagnose_map(
     repo_root: &Path,
     map_name: &str,
@@ -1583,40 +2365,241 @@ pub fn diagnose_map(
     threads: usize,
     out_path: &Path,
 ) -> Result<(), String> {
+    diagnose_map_ext(
+        repo_root, map_name, cfg_json, teams, budget_sec, threads, out_path, 1, None, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn diagnose_map_ext(
+    repo_root: &Path,
+    map_name: &str,
+    cfg_json: &JsonVal,
+    teams: i32,
+    budget_sec: f64,
+    threads: usize,
+    out_path: &Path,
+    from_day: usize,
+    to_day: Option<usize>,
+    state_in: Option<&Path>,
+) -> Result<(), String> {
     let cfg = parse_match_config(cfg_json).map_err(|e| format!("{}: {}", map_name, e))?;
+    let n_days = cfg.day_steps.len();
+    let end_day = to_day.unwrap_or(n_days);
+    if from_day == 0 || end_day == 0 || from_day > end_day || end_day > n_days {
+        return Err(format!(
+            "invalid day window {}..={} for {}-day map {}",
+            from_day, end_day, n_days, map_name
+        ));
+    }
+    if from_day > 1 && state_in.is_none() {
+        return Err("diagnose --from-day > 1 requires --state-in <FILE>".to_string());
+    }
+    let eff_teams = teams.max(1);
+    let windowed = from_day > 1 || to_day.is_some() || state_in.is_some();
+    if windowed && eff_teams != 1 {
+        return Err("windowed replay currently supports solo VN (--teams 1) only".to_string());
+    }
+
     let tops_doc = fs::read_to_string(repo_root.join("official/jp/results/top_scores.json"))
         .ok()
         .and_then(|s| parse_json(&s).ok());
     let jp_lb = parse_jp_leaderboard(tops_doc.as_ref(), map_name);
     let ref_top1 = jp_lb.first().map(|&(_, d, u)| (d, u));
 
-    let eff_teams = teams.max(1);
-    let (mut row, detail) = run_multi_team_arena_with_detail(
-        "diagnose",
-        map_name,
-        &cfg,
-        eff_teams,
-        budget_sec,
-        threads,
-        ref_top1,
-        false,
-    );
+    let mut cp_jsons: Vec<JsonVal> = Vec::new();
+    let mut day_actions_jsons: Vec<Option<JsonVal>> = Vec::new();
+    let mut prefix_summary_opt: Option<(i32, i32)> = None;
+    let mut window_summary_opt: Option<(usize, usize, i32, i32, i32)> = None;
+    let mut map_hash_opt: Option<String> = None;
+
+    let (mut row, detail, solved_start_day) = if eff_teams == 1 {
+        let t_start = Instant::now();
+        let eff_threads = resolve_threads(threads);
+        let mut eff_cfg = cfg.clone();
+        eff_cfg.players = 1;
+        let na = eff_cfg.num_agents;
+        let map_hash = compute_map_hash(&eff_cfg);
+        map_hash_opt = Some(map_hash.clone());
+
+        let (roles, mut tracker, mut team, mut invalid_days, mut spot_tours) =
+            if let Some(in_path) = state_in {
+                let raw_in = fs::read_to_string(in_path)
+                    .map_err(|e| format!("read {}: {}", in_path.display(), e))?;
+                let in_doc = parse_json(&raw_in)
+                    .map_err(|e| format!("parse {}: {}", in_path.display(), e))?;
+                let cp = find_checkpoint_in_doc(&in_doc, from_day)?;
+                cp.restore(&eff_cfg, &map_hash)?
+            } else {
+                let r = allocate_fleet_roles(&eff_cfg, 250.0);
+                (
+                    r,
+                    TrafficTracker::new(eff_cfg.busy, eff_cfg.jammed),
+                    TeamRuntimeState::new(&eff_cfg),
+                    0i32,
+                    None,
+                )
+            };
+
+        let prefix_daily = team.daily_sum;
+        let prefix_udons = team.udons;
+        prefix_summary_opt = Some((prefix_daily, prefix_udons));
+
+        let mut detail = ArenaMatchDetail {
+            day_road_states: Vec::with_capacity(end_day - from_day + 1),
+            total_road_stays_per_day: Vec::with_capacity(end_day - from_day + 1),
+            day_snaps: Vec::with_capacity(end_day - from_day + 1),
+        };
+
+        for d in from_day..=end_day {
+            let road_state = tracker.compute_road_state(d, eff_cfg.num_cells, &eff_cfg.is_road, 1);
+            let cp = SoloDayCheckpoint::capture(
+                &eff_cfg,
+                &map_hash,
+                d,
+                &roles,
+                &tracker,
+                &team,
+                invalid_days,
+                spot_tours.as_deref(),
+                &road_state,
+            );
+            cp_jsons.push(cp.to_json());
+
+            let grid = Box::new(GridInfo::new(
+                eff_cfg.width,
+                eff_cfg.height,
+                &eff_cfg.terrain,
+                &road_state,
+            ));
+            let prev_stays_opt = tracker.daily_stops.get(d.saturating_sub(1)).map(Vec::as_slice);
+            let (t0_trace, t0_plan, _t0_score, was_invalid, _t0_ms) = solve_team0_day(
+                &eff_cfg,
+                &grid,
+                &road_state,
+                prev_stays_opt,
+                &roles,
+                &team,
+                d,
+                budget_sec,
+                eff_threads,
+                0,
+                spot_tours.as_deref(),
+            );
+
+            let mut stays_sum = 0i64;
+            for c in 0..eff_cfg.num_cells.min(t0_trace.stays.len()) {
+                if eff_cfg.is_road[c] != 0 {
+                    stays_sum += t0_trace.stays[c] as i64;
+                }
+            }
+            detail.day_road_states.push(road_state);
+            detail.total_road_stays_per_day.push(stays_sum);
+            detail.day_snaps.push(DayTraceSnap {
+                start_cells: team.agent_cells.clone(),
+                start_fuels: team.agent_fuels.clone(),
+                collected_mask: t0_trace.daily_chain_mask,
+                daily_chains: t0_trace.daily_chains,
+                udons: t0_trace.udons,
+            });
+            let wire_enc = encode_wire_plan(na, &t0_plan);
+            day_actions_jsons.push(Some(JsonVal::Arr(
+                wire_enc
+                    .iter()
+                    .map(|seq| JsonVal::Arr(seq.iter().map(|&v| JsonVal::Num(v as f64)).collect()))
+                    .collect(),
+            )));
+
+            spot_tours = extract_solo_spot_tours(&eff_cfg, &t0_trace);
+            invalid_days += i32::from(was_invalid);
+            tracker.record_stays(d, &t0_trace.stays, &eff_cfg.is_road);
+            team.apply_trace(na, &t0_trace);
+        }
+
+        if end_day < n_days {
+            let next_d = end_day + 1;
+            let next_rs =
+                tracker.compute_road_state(next_d, eff_cfg.num_cells, &eff_cfg.is_road, 1);
+            let next_cp = SoloDayCheckpoint::capture(
+                &eff_cfg,
+                &map_hash,
+                next_d,
+                &roles,
+                &tracker,
+                &team,
+                invalid_days,
+                spot_tours.as_deref(),
+                &next_rs,
+            );
+            cp_jsons.push(next_cp.to_json());
+        }
+
+        let win_days = (end_day - from_day + 1) as i32;
+        let win_ceil = (eff_cfg.num_chains as i32) * win_days;
+        let win_daily = team.daily_sum - prefix_daily;
+        let win_udons = team.udons - prefix_udons;
+        window_summary_opt = Some((from_day, end_day, win_daily, win_ceil, win_udons));
+
+        let unique_chains = team.match_chains.popcount();
+        let num_chains = eff_cfg.num_chains as i32;
+        let total_days_eval = end_day as i32;
+        let ceiling = num_chains * total_days_eval;
+        let pct_ceiling = if ceiling > 0 {
+            100.0 * (team.daily_sum as f64) / (ceiling as f64)
+        } else {
+            100.0
+        };
+        let row = MapBenchRow {
+            suite: "diagnose".to_string(),
+            map_name: map_name.to_string(),
+            teams: 1,
+            unique_chains,
+            num_chains,
+            daily_sum: team.daily_sum,
+            ceiling,
+            pct_ceiling,
+            udons: team.udons,
+            rank: 1,
+            ref_rank: None,
+            ref_teams: None,
+            ref_top1_daily: ref_top1.map(|x| x.0),
+            ref_top1_udons: ref_top1.map(|x| x.1),
+            invalid_days,
+            elapsed_sec: t_start.elapsed().as_secs_f64(),
+            roles,
+        };
+        (row, detail, from_day)
+    } else {
+        let (r, det) = run_multi_team_arena_with_detail(
+            "diagnose",
+            map_name,
+            &cfg,
+            eff_teams,
+            budget_sec,
+            threads,
+            ref_top1,
+            false,
+        );
+        day_actions_jsons.resize(det.day_snaps.len(), None);
+        (r, det, 1usize)
+    };
     apply_ref_leaderboard(&mut row, &jp_lb);
 
     let real_s = format_real_rank(&row).unwrap_or_else(|| "-".to_string());
     println!(
-        "\n=== DIAGNOSE {} ({}x{}, chains={}, days={}, teams={}, roles={}, budget={:.2}s) ===",
+        "\n=== DIAGNOSE {} ({}x{}, chains={}, days={}..={}, teams={}, roles={}, budget={:.2}s) ===",
         map_name,
         cfg.width,
         cfg.height,
         cfg.num_chains,
-        cfg.day_steps.len(),
+        solved_start_day,
+        end_day,
         eff_teams,
         format_roles_short(&row.roles),
         budget_sec
     );
     println!(
-        "Result: chains={}/{}, daily={}/{} ({:.1}%), udons={}, ref#1={:?}, rank={} ({})",
+        "Result: chains={}/{}, daily={}/{} ({:.1}%), udons={}, ref#1={:?}, rank={} ({}), elapsed={:.3}s",
         row.unique_chains,
         row.num_chains,
         row.daily_sum,
@@ -1625,8 +2608,17 @@ pub fn diagnose_map(
         row.udons,
         row.ref_top1_daily,
         row.rank,
-        real_s
+        real_s,
+        row.elapsed_sec
     );
+    if let (Some((p_d, p_u)), Some((wf, wt, w_d, w_c, w_u))) =
+        (prefix_summary_opt, window_summary_opt)
+    {
+        println!(
+            "Window (days {}..={}): daily={}/{}, udons={} | Prefix (days 1..{}): daily={}, udons={}",
+            wf, wt, w_d, w_c, w_u, wf, p_d, p_u
+        );
+    }
     println!(
         "{:>3} | {:>5} | {:>8} | {:>10} | {:>7} | {:>13} | {:>18} | {:>12}",
         "day", "steps", "busy/jam", "p_fuel", "got/tot", "unreach_steps", "unreach_fuel(tank)", "reach_missed"
@@ -1640,11 +2632,12 @@ pub fn diagnose_map(
     let mut tot_fuel = 0usize;
     let mut tot_tanker_resc = 0usize;
     let mut tot_missed = 0usize;
-    let mut day_jsons = Vec::with_capacity(cfg.day_steps.len());
+    let mut day_jsons = Vec::with_capacity(detail.day_snaps.len());
 
-    for (d0, snap) in detail.day_snaps.iter().enumerate() {
-        let ds = cfg.day_steps[d0];
-        let rs = &detail.day_road_states[d0];
+    for (idx, snap) in detail.day_snaps.iter().enumerate() {
+        let day_1idx = solved_start_day + idx;
+        let ds = cfg.day_steps[day_1idx - 1];
+        let rs = &detail.day_road_states[idx];
         let busy = rs.iter().filter(|&&s| s == 1).count();
         let jams = rs.iter().filter(|&&s| s == 2).count();
         let grid = GridInfo::new(cfg.width, cfg.height, &cfg.terrain, rs);
@@ -1676,7 +2669,7 @@ pub fn diagnose_map(
 
         println!(
             "{:>3} | {:>5} | {:>8} | {:>10} | {:>7} | {:>13} | {:>18} | {:>12}",
-            d0 + 1,
+            day_1idx,
             ds,
             format!("{}/{}", busy, jams),
             format!("{}..{}", f_min, f_max),
@@ -1705,11 +2698,19 @@ pub fn diagnose_map(
                 ])
             })
             .collect();
-        day_jsons.push(JsonVal::Obj(vec![
-            ("day".to_string(), JsonVal::Num((d0 + 1) as f64)),
+        let mut day_fields = vec![
+            ("day".to_string(), JsonVal::Num(day_1idx as f64)),
             ("day_steps".to_string(), JsonVal::Num(ds as f64)),
             ("busy_roads".to_string(), JsonVal::Num(busy as f64)),
             ("jammed_roads".to_string(), JsonVal::Num(jams as f64)),
+            (
+                "start_cells".to_string(),
+                JsonVal::Arr(snap.start_cells.iter().map(|&x| JsonVal::Num(x as f64)).collect()),
+            ),
+            (
+                "start_fuels".to_string(),
+                JsonVal::Arr(snap.start_fuels.iter().map(|&x| JsonVal::Num(x as f64)).collect()),
+            ),
             ("patrol_fuel_min".to_string(), JsonVal::Num(f_min as f64)),
             ("patrol_fuel_max".to_string(), JsonVal::Num(f_max as f64)),
             ("collected_chains".to_string(), JsonVal::Num(snap.daily_chains as f64)),
@@ -1719,7 +2720,11 @@ pub fn diagnose_map(
             ("tanker_rescuable".to_string(), JsonVal::Num(u_tank as f64)),
             ("reachable_missed".to_string(), JsonVal::Num(r_miss as f64)),
             ("missed_chains".to_string(), JsonVal::Arr(missed_arr)),
-        ]));
+        ];
+        if let Some(Some(acts_j)) = day_actions_jsons.get(idx) {
+            day_fields.push(("accepted_actions".to_string(), acts_j.clone()));
+        }
+        day_jsons.push(JsonVal::Obj(day_fields));
     }
 
     let dominant = [
@@ -1747,24 +2752,58 @@ pub fn diagnose_map(
             let _ = fs::create_dir_all(p);
         }
     }
-    let doc = JsonVal::Obj(vec![
+    let mut top_fields = vec![
+        ("version".to_string(), JsonVal::Num(CHECKPOINT_SCHEMA_VERSION as f64)),
         ("map_name".to_string(), JsonVal::Str(map_name.to_string())),
         ("budget_sec".to_string(), JsonVal::Num(round3(budget_sec))),
         ("teams".to_string(), JsonVal::Num(eff_teams as f64)),
+        ("from_day".to_string(), JsonVal::Num(solved_start_day as f64)),
+        ("to_day".to_string(), JsonVal::Num(end_day as f64)),
         ("bench_row".to_string(), row_to_json(&row)),
-        (
-            "totals".to_string(),
+    ];
+    if let Some(mh) = map_hash_opt {
+        top_fields.push(("map_hash".to_string(), JsonVal::Str(mh)));
+    }
+    if let Some((p_d, p_u)) = prefix_summary_opt {
+        top_fields.push((
+            "prefix".to_string(),
             JsonVal::Obj(vec![
-                ("missed_chain_days".to_string(), JsonVal::Num((tot_steps + tot_fuel + tot_missed) as f64)),
-                ("unreachable_steps".to_string(), JsonVal::Num(tot_steps as f64)),
-                ("unreachable_fuel".to_string(), JsonVal::Num(tot_fuel as f64)),
-                ("tanker_rescuable".to_string(), JsonVal::Num(tot_tanker_resc as f64)),
-                ("reachable_missed".to_string(), JsonVal::Num(tot_missed as f64)),
-                ("dominant_class".to_string(), JsonVal::Str(dominant.to_string())),
+                ("days_before".to_string(), JsonVal::Num(solved_start_day.saturating_sub(1) as f64)),
+                ("daily_sum".to_string(), JsonVal::Num(p_d as f64)),
+                ("udons".to_string(), JsonVal::Num(p_u as f64)),
             ]),
-        ),
-        ("days".to_string(), JsonVal::Arr(day_jsons)),
-    ]);
+        ));
+    }
+    if let Some((wf, wt, w_d, w_c, w_u)) = window_summary_opt {
+        top_fields.push((
+            "window".to_string(),
+            JsonVal::Obj(vec![
+                ("from_day".to_string(), JsonVal::Num(wf as f64)),
+                ("to_day".to_string(), JsonVal::Num(wt as f64)),
+                ("days_solved".to_string(), JsonVal::Num((wt - wf + 1) as f64)),
+                ("daily_sum".to_string(), JsonVal::Num(w_d as f64)),
+                ("ceiling".to_string(), JsonVal::Num(w_c as f64)),
+                ("udons".to_string(), JsonVal::Num(w_u as f64)),
+            ]),
+        ));
+    }
+    top_fields.push((
+        "totals".to_string(),
+        JsonVal::Obj(vec![
+            ("missed_chain_days".to_string(), JsonVal::Num((tot_steps + tot_fuel + tot_missed) as f64)),
+            ("unreachable_steps".to_string(), JsonVal::Num(tot_steps as f64)),
+            ("unreachable_fuel".to_string(), JsonVal::Num(tot_fuel as f64)),
+            ("tanker_rescuable".to_string(), JsonVal::Num(tot_tanker_resc as f64)),
+            ("reachable_missed".to_string(), JsonVal::Num(tot_missed as f64)),
+            ("dominant_class".to_string(), JsonVal::Str(dominant.to_string())),
+        ]),
+    ));
+    if !cp_jsons.is_empty() {
+        top_fields.push(("checkpoints".to_string(), JsonVal::Arr(cp_jsons)));
+    }
+    top_fields.push(("days".to_string(), JsonVal::Arr(day_jsons)));
+
+    let doc = JsonVal::Obj(top_fields);
     let mut pretty = String::new();
     write_pretty_json(&doc, 0, &mut pretty);
     pretty.push('\n');
@@ -1777,6 +2816,16 @@ pub fn diagnose_map(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coverage_search_rewinds_to_change_the_previous_day() {
+        let result = search_full_coverage(vec![0, 1], 2, 5, |day, _, before| match (day, before) {
+            (1, 0) => Some(2),
+            (2, 2) => Some(3),
+            _ => None,
+        });
+        assert_eq!(result, Some(vec![0, 2, 3]));
+    }
 
     #[test]
     fn test_20_team_arena_shared_traffic_and_ranking() {
@@ -2026,5 +3075,147 @@ mod tests {
         assert_eq!(d_tank[1].brand, 30);
         assert_eq!(d_tank[1].class, LossClass::UnreachableFuel);
         assert!(d_tank[1].tanker_rescuable);
+    }
+
+    #[test]
+    fn test_replay_checkpoint_matches_recorded_actions() {
+        // 1x66 strip: cell 1 is ROAD (wire=1 -> internal=3), cells 0 and 2..66 are PLAIN (wire=0).
+        // 64 spots at cells 2..66 with brands 0..64 (dense_chain 0..64, so chain 63 sets bit 63!).
+        // busyThreshold = 2, jammedThreshold = 4, players = 1:
+        // Day 1 stays[1] = 1 (< 2, smooth on Day 2); Day 2 stays[1] = 1 (< 2 alone, but Day 1+2 sum = 2 >= busy -> BUSY on Day 3!).
+        let mut cells_row = vec![0i32; 66];
+        cells_row[1] = 1; // wire=1 is ROAD
+        let spots_json: Vec<String> = (0..64)
+            .map(|b| format!(r#"{{"pos":{},"brand":{},"stocks":3}}"#, b + 2, b))
+            .collect();
+        let cells_str: Vec<String> = cells_row.iter().map(|c| c.to_string()).collect();
+        let raw = format!(
+            r#"{{
+              "daySeconds": [30, 30, 30, 30],
+              "daySteps": [36, 10, 10, 10],
+              "fuelLimits": 100,
+              "players": 1,
+              "busyThreshold": 2,
+              "jammedThreshold": 4,
+              "agents": [0, 18, 34, 50],
+              "spots": [{}],
+              "map": {{ "width": 66, "height": 1, "cells": [[{}]] }}
+            }}"#,
+            spots_json.join(","),
+            cells_str.join(",")
+        );
+        let cfg = parse_match_config(&parse_json(&raw).unwrap()).unwrap();
+        assert_eq!(cfg.num_chains, 64);
+        let g0 = GridInfo::new(cfg.width, cfg.height, &cfg.terrain, &vec![0; cfg.num_cells]);
+        let east = crate::grid::direction_between_cells(&g0, 0, 1).unwrap();
+        let west = crate::grid::direction_between_cells(&g0, 1, 0).unwrap();
+
+        // Day 1 (36 steps):
+        // A0 at 0 -> 1 (plain 2s) -> 2 (smooth road 1s, stays[1]=1!) -> .. -> 17 (15 plain moves = 30s, total 33s + wait 3s = 36s)
+        // A1 at 18 -> .. -> 33 (15 plain moves = 30s + wait 6s = 36s)
+        // A2 at 34 -> .. -> 49 (15 plain moves = 30s + wait 6s = 36s)
+        // A3 at 50 -> .. -> 65 (15 plain moves = 30s + wait 6s = 36s; collects spot at 65 = brand 63 -> sets bit 63!)
+        // Total Day 1 chains = 64/64 (>= 62 -> populates prev_spot_tours!).
+        let mut d1_a0 = vec![east; 17];
+        d1_a0.push(-3);
+        let mut d1_other = vec![east; 15];
+        d1_other.push(-6);
+        let day1_wire = vec![d1_a0, d1_other.clone(), d1_other.clone(), d1_other];
+
+        // At end of Day 1: A0=17, A1=33, A2=49, A3=65.
+        // Wait: let's have A0 walk back to 0 on Day 1? 17 moves = 33s leaves 3s. Instead, put a 5th patrol at 0? We have 4 agents;
+        // or let A1 start at 2 on Day 2: on Day 2 (10s), if A0 is at 2 on Day 1 end, A0 can step 2 -> 1 -> 2!
+        // Let's make A0 start at 17 and walk WEST 17..->1->2: 17->16->..->2 is 15 plain moves (30s), 2->1 is plain (2s, t=32), 1->2 is smooth road (1s, stays[1]=1, t=33), wait 3s (t=36)!
+        // Let's check: A0 starts at 17, walks 15 west to 2 (collects 17..2 = 16 spots!), steps 2->1 (2s), steps 1->2 (1s, stays[1]=1!), waits -3!
+        let raw_w = format!(
+            r#"{{
+              "daySeconds": [30, 30, 30, 30],
+              "daySteps": [36, 10, 10, 10],
+              "fuelLimits": 100,
+              "players": 1,
+              "busyThreshold": 2,
+              "jammedThreshold": 4,
+              "agents": [17, 18, 34, 50],
+              "spots": [{}],
+              "map": {{ "width": 66, "height": 1, "cells": [[{}]] }}
+            }}"#,
+            spots_json.join(","),
+            cells_str.join(",")
+        );
+        let cfg = parse_match_config(&parse_json(&raw_w).unwrap()).unwrap();
+        let mut d1_a0_w = vec![west; 16]; // 17->16->..->2 (15 moves = 30s) then 2->1 (1 move = 2s, total 32s)
+        d1_a0_w.push(east); // 1->2 on smooth road (1s, stays[1]=1, total 33s)
+        d1_a0_w.push(-3); // wait 3s -> 36s, ends at cell 2!
+        let mut d1_p = vec![east; 15];
+        d1_p.push(-6);
+        let d1_actions = vec![d1_a0_w, d1_p.clone(), d1_p.clone(), d1_p];
+
+        // Day 2 (10 steps): road_state[1] is STILL 0 (Day 1 stays[1]=1 < 2).
+        // A0 at 2 steps 2->1 (2s), 1->2 on smooth road (1s, stays[1]=1!), 2->3 (2s), wait -5 -> ends at 3!
+        let d2_actions = vec![
+            vec![west, east, east, -5],
+            vec![west, -8],
+            vec![west, -8],
+            vec![west, -8],
+        ];
+
+        // Day 3 (10 steps): Day 1 stays[1]=1 + Day 2 stays[1]=1 = 2 >= busy(2) -> road_state[1] == 1 (BUSY, step_cost=2)!
+        // A0 is at 3: steps 3->2 (2s), 2->1 (2s), 1->2 on BUSY road (now costs 2s! total 6s, stays[1]=2!), wait -4 -> 10s!
+        // Note: if road_state[1] had NOT been restored as BUSY (step_cost=2), [west, west, east, -4] would only take 2+2+1+4 = 9 != 10 and FAIL strict trace!
+        let d3_actions = vec![
+            vec![west, west, east, -4],
+            vec![west, -8],
+            vec![west, -8],
+            vec![west, -8],
+        ];
+
+        // Day 4 (10 steps): Day 2 stays[1]=1 + Day 3 stays[1]=2 = 3 (BUSY, step_cost=2; < jammed=4).
+        let d4_actions = vec![
+            vec![east, -8],
+            vec![east, -8],
+            vec![east, -8],
+            vec![east, -8],
+        ];
+
+        let roles = vec![0, 0, 0, 0];
+        let all_actions = [d1_actions, d2_actions, d3_actions, d4_actions];
+        let (full_doc_str, full_snaps) =
+            record_solo_actions_to_checkpoint_json(&cfg, &roles, &all_actions)
+                .expect("full 4-day recording must succeed");
+        let full_doc = parse_json(&full_doc_str).expect("valid JSON");
+        let _ = &day1_wire;
+
+        // Verify bit 63 is set in match_chains after Day 1 and preserved through JSON hex strings
+        assert_ne!(full_snaps[0].end_match_mask.w[0] & (1u64 << 63), 0);
+        assert!(full_snaps[0].next_spot_tours.is_some());
+        // Verify Day 2 road_state[1] == 0 (single day < busy), Day 3 road_state[1] == 1 (two-day sum >= busy)
+        assert_eq!(full_snaps[1].road_state[1], 0);
+        assert_eq!(full_snaps[2].road_state[1], 1);
+
+        // Resume from middle checkpoint (Day 3..=4) and replay recorded actions
+        let replayed = replay_recorded_window_from_checkpoint(&cfg, &full_doc, 3, 4)
+            .expect("window replay 3..=4 must succeed");
+        assert_eq!(replayed.len(), 2);
+        for (offset, rep) in replayed.iter().enumerate() {
+            let orig = &full_snaps[2 + offset];
+            assert_eq!(rep.road_state, orig.road_state);
+            assert_eq!(rep.end_cells, orig.end_cells);
+            assert_eq!(rep.end_fuels, orig.end_fuels);
+            assert_eq!(rep.daily_mask, orig.daily_mask);
+            assert_eq!(rep.end_match_mask, orig.end_match_mask);
+            assert_eq!(rep.accum_daily_chains, orig.accum_daily_chains);
+            assert_eq!(rep.accum_udons, orig.accum_udons);
+            assert_eq!(rep.next_spot_tours, orig.next_spot_tours);
+        }
+
+        // Error cases: mismatched map, missing checkpoint, out-of-range bounds
+        let mut wrong_cfg = cfg.clone();
+        wrong_cfg.busy = 3.0;
+        assert!(replay_recorded_window_from_checkpoint(&wrong_cfg, &full_doc, 3, 4).is_err());
+        assert!(replay_recorded_window_from_checkpoint(&cfg, &full_doc, 0, 4).is_err());
+        assert!(replay_recorded_window_from_checkpoint(&cfg, &full_doc, 3, 2).is_err());
+        assert!(replay_recorded_window_from_checkpoint(&cfg, &full_doc, 3, 5).is_err());
+        let empty_cp_doc = parse_json(r#"{"checkpoints":[],"days":[]}"#).unwrap();
+        assert!(replay_recorded_window_from_checkpoint(&cfg, &empty_cp_doc, 3, 4).is_err());
     }
 }

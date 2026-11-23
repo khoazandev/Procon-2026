@@ -2232,6 +2232,7 @@ fn run_beam_waves(
                 time_budget_ms: slice_ms,
                 seed: base_seed ^ (wave as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
                 source_tag: SOURCE_BEAM_REMOTE_PC2,
+                missed_chains_hint: BitMask256::default(),
             };
             ChokudaiBeamEngine::search_patrol_columns(&prob, &repr, &b_cfg)
         } else {
@@ -2250,6 +2251,7 @@ fn run_beam_waves(
                             time_budget_ms: slice_ms,
                             seed: seed_t,
                             source_tag: SOURCE_BEAM_REMOTE_PC2,
+                            missed_chains_hint: BitMask256::default(),
                         };
                         let cols =
                             ChokudaiBeamEngine::search_patrol_columns(prob_r, repr_r, &b_cfg);
@@ -2502,6 +2504,7 @@ fn execute_worker_prewarm_job(
             },
             seed: base_seed ^ (wave as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15),
             source_tag: SOURCE_BEAM_REMOTE_PC2,
+            missed_chains_hint: BitMask256::default(),
         };
         let cols = ChokudaiBeamEngine::search_patrol_columns(&prob, &repr, &b_cfg);
         for mut col in cols {

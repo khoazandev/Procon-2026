@@ -37,6 +37,7 @@ pub struct MatchConfig {
     pub busy: f64,
     pub jammed: f64,
     pub starts_at: f64,
+    pub base_chain_dist: Vec<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -350,6 +351,15 @@ pub fn parse_match_config(v: &JsonVal) -> Result<MatchConfig, String> {
         .get("startsAt")
         .and_then(|x| x.as_f64())
         .unwrap_or(0.0);
+    let base_chain_dist = crate::grid::build_base_chain_dist(
+        width,
+        height,
+        &terrain,
+        num_chains,
+        num_spots,
+        &spot_cell,
+        &spot_chain,
+    );
 
     Ok(MatchConfig {
         width,
@@ -374,6 +384,7 @@ pub fn parse_match_config(v: &JsonVal) -> Result<MatchConfig, String> {
         busy,
         jammed,
         starts_at,
+        base_chain_dist,
     })
 }
 

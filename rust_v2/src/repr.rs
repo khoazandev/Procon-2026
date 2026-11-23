@@ -1,3 +1,6 @@
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
+use std::thread;
+
 use crate::grid::{BitMask256, GridInfo, MAX_AGENTS, MAX_CELLS, MAX_CHAINS, MAX_SPOTS};
 use crate::wire::{MatchConfig, OpponentTeamObs};
 
@@ -432,7 +435,7 @@ impl IslandBridgePotential {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MacroArc {
     pub steps: u16,
     pub fuel: u16,
@@ -441,6 +444,22 @@ pub struct MacroArc {
     pub dir_offset: u32,
     pub dir_len: u16,
     pub flags: u16,
+    pub pass_sp: [i16; 2],
+}
+
+impl Default for MacroArc {
+    fn default() -> Self {
+        Self {
+            steps: 0,
+            fuel: 0,
+            jam_exposure: 0,
+            road_stays: 0,
+            dir_offset: 0,
+            dir_len: 0,
+            flags: 0,
+            pass_sp: [-1, -1],
+        }
+    }
 }
 
 pub struct MacroParetoGraph {
@@ -792,20 +811,38 @@ impl DayRepresentation {
 
         for c in 0..num_cells {
             if cfg.is_road[c] != 0 {
-                let our_s = prev_road_stays
-                    .and_then(|s| s.get(c))
-                    .copied()
-                    .unwrap_or(0) as f32;
-                let total_s = expected_rival_stays[c] + our_s;
-                let lambda = total_s.max(0.0);
-                let mu = lambda;
-                let sigma = lambda.sqrt().max(0.8);
+                let our_s = if current_day_1idx >= 2 {
+                    prev_road_stays
+                        .and_then(|s| s.get(c))
+                        .copied()
+                        .unwrap_or(0) as f32
+                } else {
+                    0.0
+                };
+                if cfg.players <= 1 {
+                    let proj = our_s + (grid.step_cost[c] as f32);
+                    if proj >= t_jam {
+                        p_busy_next[c] = 0.98;
+                        p_jam_next[c] = 0.92;
+                    } else if proj >= t_busy {
+                        p_busy_next[c] = 0.75;
+                        p_jam_next[c] = 0.08;
+                    } else {
+                        p_busy_next[c] = 0.05;
+                        p_jam_next[c] = 0.01;
+                    }
+                } else {
+                    let total_s = expected_rival_stays[c] + our_s;
+                    let lambda = total_s.max(0.0);
+                    let mu = lambda;
+                    let sigma = lambda.sqrt().max(0.8);
 
-                let z_busy = (t_busy - mu) / sigma;
-                let z_jam = (t_jam - mu) / sigma;
+                    let z_busy = (t_busy - mu) / sigma;
+                    let z_jam = (t_jam - mu) / sigma;
 
-                p_busy_next[c] = (1.0 / (1.0 + (-1.702 * (-z_busy)).exp())).clamp(0.0, 1.0);
-                p_jam_next[c] = (1.0 / (1.0 + (-1.702 * (-z_jam)).exp())).clamp(0.0, 1.0);
+                    p_busy_next[c] = (1.0 / (1.0 + (-1.702 * (-z_busy)).exp())).clamp(0.0, 1.0);
+                    p_jam_next[c] = (1.0 / (1.0 + (-1.702 * (-z_jam)).exp())).clamp(0.0, 1.0);
+                }
             }
         }
 
@@ -1146,13 +1183,32 @@ impl DayRepresentation {
         let mut arc_cnt = vec![0u8; total_pairs];
         let mut dir_pool = Vec::with_capacity(65536);
 
-        let mut ws = ParetoSearchWorkspace::new();
         let cur_ds_u16 = cur_ds as u16;
         let max_search_steps = (cur_ds_u16 + 8).max(64).min(1020);
         let max_search_fuel = (cfg.fuel_limit as u16).min(1000);
-        let mut scratch_dirs = [0u8; 1024];
 
-        for u in 0..num_nodes {
+        let hw_t = thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+        let n_workers = if num_nodes < 8 {
+            1
+        } else if cfg!(test) {
+            hw_t.clamp(2, 4).min(num_nodes)
+        } else {
+            hw_t.clamp(2, 16).min(num_nodes)
+        };
+
+        struct NodeRowOut {
+            row_arcs: Vec<[MacroArc; MAX_PARETO_K]>,
+            row_cnt: Vec<u8>,
+            row_dirs: Vec<u8>,
+        }
+
+        let compute_row = |u: usize, ws: &mut ParetoSearchWorkspace| -> NodeRowOut {
+            let mut row_arcs = vec![[MacroArc::default(); MAX_PARETO_K]; num_nodes];
+            let mut row_cnt = vec![0u8; num_nodes];
+            let mut row_dirs = Vec::with_capacity(num_nodes * 16);
+            let mut scratch_dirs = [0u8; 1024];
+            let mut scratch_cells = [0u16; 1024];
+
             let src_cell = node_cells[u] as usize;
             ws.reset(num_cells);
 
@@ -1215,8 +1271,12 @@ impl DayRepresentation {
                         }
 
                         let cand_jam = cur_lab.jam_exposure + p_jam_s0[nid] as u16;
-                        let cand_stays =
-                            cur_lab.road_stays + if grid.is_road[nid] != 0 { 1 } else { 0 };
+                        let cand_stays = cur_lab.road_stays
+                            + if grid.is_road[nid] != 0 {
+                                grid.step_cost[nid] as u16
+                            } else {
+                                0
+                            };
 
                         let k = ws.cell_label_cnt[nid] as usize;
 
@@ -1280,7 +1340,7 @@ impl DayRepresentation {
                             let exist_idx = ws.cell_labels[nid][i] as usize;
                             let exist = &arena[exist_idx];
                             if exist.steps == cand_steps && exist.fuel == cand_fuel {
-                                if cand_jam < exist.jam_exposure {
+                                if (cand_jam, cand_stays) < (exist.jam_exposure, exist.road_stays) {
                                     replace_idx = Some(i);
                                 } else {
                                     dominated = true;
@@ -1319,8 +1379,6 @@ impl DayRepresentation {
                 }
             }
 
-            let arcs_slice = &mut arcs[..];
-            let arc_cnt_slice = &mut arc_cnt[..];
             for v in 0..num_nodes {
                 if u == v {
                     continue;
@@ -1351,24 +1409,45 @@ impl DayRepresentation {
                         .then_with(|| b.jam_exposure.cmp(&a.jam_exposure))
                 });
 
-                let pair_idx = u * num_nodes + v;
                 let mut arc_slot = 0;
-
                 for lab in &active[..active_cnt] {
                     let mut curr_lab = *lab;
                     let mut d_len = 0usize;
                     while curr_lab.prev_label != u32::MAX && d_len < 1024 {
                         scratch_dirs[d_len] = curr_lab.dir_from_prev;
+                        scratch_cells[d_len] = curr_lab.cell;
                         d_len += 1;
                         curr_lab = arena[curr_lab.prev_label as usize];
                     }
 
-                    let dir_offset = dir_pool.len() as u32;
+                    let dir_offset = row_dirs.len() as u32;
                     let dir_len = d_len as u16;
                     scratch_dirs[..d_len].reverse();
-                    dir_pool.extend_from_slice(&scratch_dirs[..d_len]);
+                    scratch_cells[..d_len].reverse();
+                    row_dirs.extend_from_slice(&scratch_dirs[..d_len]);
 
-                    arcs_slice[pair_idx][arc_slot] = MacroArc {
+                    // Record up to 2 stocked intermediate pass-through spots along u -> v
+                    let mut pass_sp = [-1i16, -1i16];
+                    let mut pc = 0usize;
+                    for &ic_u16 in scratch_cells[..d_len.saturating_sub(1)].iter() {
+                        let ic = ic_u16 as usize;
+                        if ic < cfg.cell_spot.len() {
+                            let sp = cfg.cell_spot[ic];
+                            if sp >= 0
+                                && (sp as usize) < spot_stocks.len()
+                                && spot_stocks[sp as usize] > 0
+                                && pass_sp[0] != sp as i16
+                            {
+                                pass_sp[pc] = sp as i16;
+                                pc += 1;
+                                if pc >= 2 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    row_arcs[v][arc_slot] = MacroArc {
                         steps: lab.steps,
                         fuel: lab.fuel,
                         jam_exposure: lab.jam_exposure,
@@ -1376,10 +1455,68 @@ impl DayRepresentation {
                         dir_offset,
                         dir_len,
                         flags: 0,
+                        pass_sp,
                     };
                     arc_slot += 1;
                 }
-                arc_cnt_slice[pair_idx] = arc_slot as u8;
+                row_cnt[v] = arc_slot as u8;
+            }
+
+            NodeRowOut {
+                row_arcs,
+                row_cnt,
+                row_dirs,
+            }
+        };
+
+        let mut row_outs: Vec<Option<NodeRowOut>> = (0..num_nodes).map(|_| None).collect();
+        if n_workers <= 1 {
+            let mut ws = ParetoSearchWorkspace::new();
+            for (u, slot) in row_outs.iter_mut().enumerate() {
+                *slot = Some(compute_row(u, &mut ws));
+            }
+        } else {
+            let next_u = AtomicUsize::new(0);
+            let worker_lists: Vec<std::sync::Mutex<Vec<(usize, NodeRowOut)>>> =
+                (0..n_workers).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+            thread::scope(|scope| {
+                for wl in &worker_lists {
+                    let next_ref = &next_u;
+                    scope.spawn(move || {
+                        let mut ws = ParetoSearchWorkspace::new();
+                        let mut local = Vec::new();
+                        loop {
+                            let u = next_ref.fetch_add(1, AtomicOrd::Relaxed);
+                            if u >= num_nodes {
+                                break;
+                            }
+                            local.push((u, compute_row(u, &mut ws)));
+                        }
+                        *wl.lock().unwrap() = local;
+                    });
+                }
+            });
+            for wl in worker_lists {
+                for (u, ro) in wl.into_inner().unwrap() {
+                    row_outs[u] = Some(ro);
+                }
+            }
+        }
+
+        for (u, ro_opt) in row_outs.into_iter().enumerate() {
+            if let Some(ro) = ro_opt {
+                let base_dir_off = dir_pool.len() as u32;
+                dir_pool.extend_from_slice(&ro.row_dirs);
+                let row_base = u * num_nodes;
+                for v in 0..num_nodes {
+                    let c = ro.row_cnt[v] as usize;
+                    arc_cnt[row_base + v] = c as u8;
+                    for slot in 0..c {
+                        let mut a = ro.row_arcs[v][slot];
+                        a.dir_offset += base_dir_off;
+                        arcs[row_base + v][slot] = a;
+                    }
+                }
             }
         }
 

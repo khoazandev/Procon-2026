@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use hexudon_v2::arena::{
-    bench_jp_official, bench_vn_mock_contest, bench_vn_practice, diagnose_map, resolve_threads,
+    bench_jp_official, bench_vn_mock_contest, bench_vn_practice, bench_vn_practice_with_retries,
+    diagnose_map_ext, resolve_threads,
     write_bench_results_with_budget, MapBenchRow,
 };
 use hexudon_v2::http_client::{
@@ -51,6 +52,9 @@ pub struct DiagnoseArgs {
     pub teams: i32,
     pub threads: usize,
     pub out: Option<PathBuf>,
+    pub from_day: usize,
+    pub to_day: Option<usize>,
+    pub state_in: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -63,6 +67,9 @@ pub struct SelfPlayArgs {
     pub day_seconds: f64,
     pub out: PathBuf,
     pub verbose: bool,
+    pub server: ServerKind,
+    pub executables: Option<(PathBuf, PathBuf)>,
+    pub swap_slots: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -102,6 +109,7 @@ pub struct BenchSuiteArgs {
     pub maps: Option<String>,
     pub out: PathBuf,
     pub verbose_days: bool,
+    pub coverage_retries: usize,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -179,6 +187,7 @@ fn parse_bench_args(
     default_out: &str,
     default_teams: Option<i32>,
     allow_teams: bool,
+    allow_coverage: bool,
 ) -> Result<Option<BenchSuiteArgs>, String> {
     let mut budget_sec = 2.0f64;
     let mut teams = default_teams;
@@ -186,6 +195,7 @@ fn parse_bench_args(
     let mut maps: Option<String> = None;
     let mut out = PathBuf::from(default_out);
     let mut verbose_days = false;
+    let mut coverage_retries = 0;
 
     let mut i = 0usize;
     while i < tokens.len() {
@@ -212,6 +222,11 @@ fn parse_bench_args(
             "--verbose-days" | "--verbose" => {
                 verbose_days = true;
             }
+            "--coverage-retries" if allow_coverage => {
+                coverage_retries = parse_usize_flag(
+                    next_val(tokens, &mut i, "--coverage-retries")?, "--coverage-retries",
+                )?;
+            }
             other => return Err(format!("unknown option '{}' for benchmark subcommand", other)),
         }
         i += 1;
@@ -224,6 +239,7 @@ fn parse_bench_args(
         maps,
         out,
         verbose_days,
+        coverage_retries,
     }))
 }
 
@@ -467,7 +483,11 @@ fn parse_selfplay_args(tokens: &[String]) -> Result<CliCommand, String> {
         day_seconds: 6.0,
         out: PathBuf::from(".bench/selfplay.json"),
         verbose: false,
+        server: ServerKind::Vn,
+        executables: None,
+        swap_slots: false,
     };
+    let (mut baseline, mut candidate) = (None, None);
     let mut i = 0usize;
     while i < tokens.len() {
         match tokens[i].as_str() {
@@ -491,11 +511,24 @@ fn parse_selfplay_args(tokens: &[String]) -> Result<CliCommand, String> {
                 a.day_seconds = d;
             }
             "--out" => a.out = PathBuf::from(next_val(tokens, &mut i, "--out")?),
+            "--server" => a.server = match next_val(tokens, &mut i, "--server")? {
+                "vn" => ServerKind::Vn,
+                "jp" => ServerKind::Jp,
+                _ => return Err("selfplay --server must be vn or jp".into()),
+            },
+            "--baseline-exe" => baseline = Some(PathBuf::from(next_val(tokens, &mut i, "--baseline-exe")?)),
+            "--candidate-exe" => candidate = Some(PathBuf::from(next_val(tokens, &mut i, "--candidate-exe")?)),
+            "--swap-slots" => a.swap_slots = true,
             "--verbose" => a.verbose = true,
             other => return Err(format!("unknown option '{}' for 'selfplay'", other)),
         }
         i += 1;
     }
+    a.executables = match (baseline, candidate) {
+        (None, None) if !a.swap_slots => None,
+        (Some(a_exe), Some(b_exe)) if a.clients >= 2 => Some((a_exe, b_exe)),
+        _ => return Err("paired selfplay requires --baseline-exe and --candidate-exe, with at least two clients".into()),
+    };
     Ok(CliCommand::SelfPlay(a))
 }
 
@@ -506,6 +539,9 @@ fn parse_diagnose_args(tokens: &[String]) -> Result<CliCommand, String> {
         teams: 10,
         threads: 0,
         out: None,
+        from_day: 1,
+        to_day: None,
+        state_in: None,
     };
     let mut i = 0usize;
     while i < tokens.len() {
@@ -520,9 +556,34 @@ fn parse_diagnose_args(tokens: &[String]) -> Result<CliCommand, String> {
                 a.threads = parse_usize_flag(next_val(tokens, &mut i, "--threads")?, "--threads")?
             }
             "--out" => a.out = Some(PathBuf::from(next_val(tokens, &mut i, "--out")?)),
+            "--from-day" => {
+                let fd = parse_usize_flag(next_val(tokens, &mut i, "--from-day")?, "--from-day")?;
+                if fd == 0 {
+                    return Err("--from-day must be >= 1".to_string());
+                }
+                a.from_day = fd;
+            }
+            "--to-day" => {
+                let td = parse_usize_flag(next_val(tokens, &mut i, "--to-day")?, "--to-day")?;
+                if td == 0 {
+                    return Err("--to-day must be >= 1".to_string());
+                }
+                a.to_day = Some(td);
+            }
+            "--state-in" => {
+                a.state_in = Some(PathBuf::from(next_val(tokens, &mut i, "--state-in")?));
+            }
             other => return Err(format!("unknown option '{}' for 'diagnose'", other)),
         }
         i += 1;
+    }
+    if a.from_day > 1 && a.state_in.is_none() {
+        return Err("--from-day > 1 requires --state-in <FILE>".to_string());
+    }
+    if let Some(td) = a.to_day {
+        if td < a.from_day {
+            return Err("--to-day must be >= --from-day".to_string());
+        }
     }
     Ok(CliCommand::Diagnose(a))
 }
@@ -550,19 +611,19 @@ where
         "selfplay" => parse_selfplay_args(rest),
         "diagnose" => parse_diagnose_args(rest),
         "worker" => parse_worker_args(rest),
-        "bench-mock" => match parse_bench_args(rest, ".bench/mock_contest.json", None, false)? {
+        "bench-mock" => match parse_bench_args(rest, ".bench/mock_contest.json", None, false, false)? {
             Some(b) => Ok(CliCommand::BenchMock(b)),
             None => Ok(CliCommand::Help),
         },
-        "bench-vn" => match parse_bench_args(rest, ".bench/vn_rust.json", None, false)? {
+        "bench-vn" => match parse_bench_args(rest, ".bench/vn_rust.json", None, false, true)? {
             Some(b) => Ok(CliCommand::BenchVn(b)),
             None => Ok(CliCommand::Help),
         },
-        "bench-jp" => match parse_bench_args(rest, ".bench/jp_rust.json", Some(10), true)? {
+        "bench-jp" => match parse_bench_args(rest, ".bench/jp_rust.json", Some(10), true, false)? {
             Some(b) => Ok(CliCommand::BenchJp(b)),
             None => Ok(CliCommand::Help),
         },
-        "bench-all" => match parse_bench_args(rest, ".bench/rust_full_results.json", None, true)? {
+        "bench-all" => match parse_bench_args(rest, ".bench/rust_full_results.json", None, true, false)? {
             Some(b) => Ok(CliCommand::BenchAll(b)),
             None => Ok(CliCommand::Help),
         },
@@ -616,6 +677,7 @@ SERVE OPTIONS:
 SELFPLAY OPTIONS:
   hexudon selfplay [--map Q01] [--clients 20] [--bots 0] [--budget 0.5] [--threads 1]
                    [--day-seconds 6] [--out .bench/selfplay.json] [--verbose]
+                   [--server vn|jp] [--baseline-exe PATH --candidate-exe PATH [--swap-slots]]
 
 DIAGNOSE OPTIONS:
   hexudon diagnose [--map final_m1] [--budget 2.0] [--teams 10] [--threads 0] [--out .bench/diagnose_<map>.json]
@@ -626,6 +688,7 @@ WORKER OPTIONS:
 BENCHMARK OPTIONS:
   hexudon bench-mock [--budget 2.0] [--threads 0] [--maps <SUBSTR>] [--out .bench/mock_contest.json] [--verbose-days]
   hexudon bench-vn   [--budget 2.0] [--threads 0] [--maps <SUBSTR>] [--out .bench/vn_rust.json] [--verbose-days]
+                     [--coverage-retries N]  Extra offline day solves per map for full daily coverage
   hexudon bench-jp   [--budget 2.0] [--teams 10] [--threads 0] [--maps <SUBSTR>] [--out .bench/jp_rust.json] [--verbose-days]
   hexudon bench-all  [--budget 2.0] [--threads 0] [--out .bench/rust_full_results.json] [--verbose-days]",
         hexudon_v2::ENGINE_VERSION
@@ -719,14 +782,25 @@ fn vn_session(a: &AuthArgs) -> Result<VnSession, String> {
 }
 
 fn print_live_report(tag: &str, rep: &hexudon_v2::http_client::LiveMatchReport) {
+    for t in &rep.day_timings {
+        let timing = JsonVal::Obj(vec![
+            ("day".into(), JsonVal::Num(t.day as f64)),
+            ("optimize_ms".into(), JsonVal::Num(t.optimize_ms)),
+            ("ack_cutoff_slack_ms".into(), t.ack_cutoff_slack_ms.map_or(JsonVal::Null, JsonVal::Num)),
+            ("kept_initial_plan".into(), JsonVal::Bool(t.kept_initial_plan)),
+            ("uncertain_submission".into(), JsonVal::Bool(t.uncertain_submission)),
+        ]);
+        println!("HEXUDON_DAY {}", to_json_string(&timing));
+    }
     println!(
-        "{} match finished: days={} chains={} daily_sum={} udons={} mismatches={}",
+        "{} match finished: days={} chains={} daily_sum={} udons={} mismatches={} score_verified={}",
         tag,
         rep.days_completed,
         rep.unique_chains,
         rep.daily_chains_sum,
         rep.total_udons,
-        rep.mismatches.len()
+        rep.mismatches.len(),
+        !rep.day_timings.iter().any(|t| t.uncertain_submission),
     );
 }
 
@@ -1005,13 +1079,85 @@ fn spread_json(vals: &mut [i32]) -> (i32, f64, i32, JsonVal) {
     (min, med, max, j)
 }
 
+fn compare_selfplay_pair(baseline: &JsonVal, candidate: &JsonVal) -> Option<(&'static str, &'static str)> {
+    use std::cmp::Ordering;
+    for key in ["distinct_types", "cumulative_daily_types", "total_servings"] {
+        match candidate.get(key)?.as_i64()?.cmp(&baseline.get(key)?.as_i64()?) {
+            Ordering::Greater => return Some(("win", key)),
+            Ordering::Less => return Some(("loss", key)),
+            Ordering::Equal => {}
+        }
+    }
+    let a = baseline.get("cumulative_response_time")?.as_f64()?;
+    let b = candidate.get("cumulative_response_time")?.as_f64()?;
+    Some((match b.partial_cmp(&a)? {
+        Ordering::Less => "win",
+        Ordering::Greater => "loss",
+        Ordering::Equal => "tie",
+    }, "cumulative_response_time"))
+}
+
+const PAIRED_BASELINE_STRIP_ENVS: &[&str] = &[
+    "HEXUDON_MIDDAY_BEAM",
+    "HEXUDON_JOINT_EOD",
+    "HEXUDON_ARCHIVE_TAIL",
+    "HEXUDON_SHADOW_REJECT",
+    "HEXUDON_FIX_COL_SPLIT",
+    "HEXUDON_FIX_Q4_TIGHT76",
+    "HEXUDON_FIX_CORNER_SPAN",
+    "HEXUDON_FIX_SOLO_ALL",
+    "HEXUDON_CAND_OUTLIER_PARK",
+    "HEXUDON_CAND_HK_JAM_GUARD",
+    "HEXUDON_CAND_SINGLE_OV_SPLIT",
+    "HEXUDON_VN_COMBO",
+    "HEXUDON_DISABLE_CROWD_ROLLOUT",
+    "HEXUDON_DISABLE_VN_COMBO",
+];
+
 fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
     use hexudon_v2::server::{find_bench_map, spawn_server, LocalMatch, ServeOptions};
-    use std::process::{Command, Stdio};
+    use std::process::{Child, Command, Output, Stdio};
     use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    struct ChildRun {
+        name: String,
+        child: Child,
+        stdout: PathBuf,
+        stderr: PathBuf,
+    }
+
+    impl Drop for ChildRun {
+        fn drop(&mut self) {
+            if !matches!(self.child.try_wait(), Ok(Some(_))) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+    }
 
     let root = detect_repo_root();
     let out_path = resolve_out_path(&root, &a.out);
+    let log_dir = out_path.with_extension("logs");
+    std::fs::create_dir_all(&log_dir).map_err(|e| format!("create {}: {}", log_dir.display(), e))?;
+    let pair = a.executables.as_ref().map(|(old, new)| {
+        let resolve = |path: &Path| std::fs::canonicalize(path)
+            .map_err(|e| format!("open executable {}: {}", path.display(), e));
+        Ok::<_, String>((resolve(old)?, resolve(new)?))
+    }).transpose()?;
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {}", e))?;
+    let client_specs: Vec<_> = (0..a.clients).map(|slot| {
+        if let Some((old, new)) = &pair {
+            if slot < 2 {
+                return if (slot == 1) ^ a.swap_slots {
+                    ("candidate".to_string(), new)
+                } else {
+                    ("baseline".to_string(), old)
+                };
+            }
+        }
+        (format!("c{}", slot + 1), &exe)
+    }).collect();
     let cfg_json = find_bench_map(&root, &a.map)?;
     let mut lm = LocalMatch::new(ServeOptions {
         map_name: a.map.clone(),
@@ -1025,6 +1171,9 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
     if a.clients > 1 {
         lm.set_kind_wait_sec(5.0);
     }
+    for (slot, (name, _)) in client_specs.iter().enumerate() {
+        lm.reserve_client(slot, name, &format!("local-{}", name))?;
+    }
     let n_days = lm.n_days() as i32;
     let m = Arc::new(Mutex::new(lm));
     let listener = std::net::TcpListener::bind("127.0.0.1:0")
@@ -1032,7 +1181,7 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
     let mut srv = spawn_server(listener, Arc::clone(&m))?;
     let base_url = srv.base_url();
     let game_id = format!("local-{}", a.map);
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe: {}", e))?;
+    let protocol = match a.server { ServerKind::Vn => "vn", ServerKind::Jp => "jp" };
     let margin = (a.day_seconds - a.budget_sec).clamp(0.2, (a.day_seconds - 0.2).max(0.2));
 
     println!(
@@ -1040,23 +1189,20 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
         a.map, a.clients, a.bots, n_days, a.day_seconds, a.budget_sec, a.threads
     );
 
-    let t0 = std::time::Instant::now();
+    let t0 = Instant::now();
     let mut children = Vec::with_capacity(a.clients);
-    for i in 0..a.clients {
-        let cname = format!("c{}", i + 1);
-        let mut cmd = Command::new(&exe);
+    for (cname, executable) in &client_specs {
+        let stdout = log_dir.join(format!("{}.stdout.log", cname));
+        let stderr = log_dir.join(format!("{}.stderr.log", cname));
+        let mut cmd = Command::new(executable);
         cmd.args([
             "play",
             "--server",
-            "vn",
+            protocol,
             "--url",
             &base_url,
-            "--username",
-            &cname,
-            "--password",
-            "x",
-            "--game-id",
-            &game_id,
+            "--token",
+            &format!("local-{}", cname),
             "--mode",
             "live",
             "--margin",
@@ -1066,24 +1212,55 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
             "--threads",
             &a.threads.to_string(),
         ])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdout(Stdio::from(std::fs::File::create(&stdout).map_err(|e| format!("{}: {}", stdout.display(), e))?))
+        .stderr(Stdio::from(std::fs::File::create(&stderr).map_err(|e| format!("{}: {}", stderr.display(), e))?));
+        if pair.is_some() && cname != "candidate" {
+            for &flag in PAIRED_BASELINE_STRIP_ENVS {
+                cmd.env_remove(flag);
+            }
+        }
+        if a.server == ServerKind::Vn {
+            cmd.args(["--game-id", &game_id]);
+        }
         if a.verbose {
             cmd.arg("--verbose");
         }
         let child = cmd
             .spawn()
             .map_err(|e| format!("spawn client {}: {}", cname, e))?;
-        children.push((cname, child));
+        children.push(ChildRun { name: cname.clone(), child, stdout, stderr });
     }
 
-    let outputs: Vec<(String, std::io::Result<std::process::Output>)> = std::thread::scope(|sc| {
-        let handles: Vec<_> = children
-            .into_iter()
-            .map(|(cname, ch)| sc.spawn(move || (cname, ch.wait_with_output())))
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+    let child_budget = Duration::try_from_secs_f64(20.0 + n_days as f64 * a.day_seconds)
+        .map_err(|_| "selfplay timeout is out of range")?;
+    let mut timed_out = Vec::new();
+    loop {
+        let mut running = false;
+        for run in &mut children {
+            if run.child.try_wait().map_err(|e| format!("wait {}: {}", run.name, e))?.is_none() {
+                if t0.elapsed() >= child_budget {
+                    timed_out.push(run.name.clone());
+                    let _ = run.child.kill();
+                } else {
+                    running = true;
+                }
+            }
+        }
+        if !running {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let outputs: Vec<_> = children.into_iter().map(|mut run| {
+        let output = (|| -> std::io::Result<Output> {
+            Ok(Output {
+                status: run.child.wait()?,
+                stdout: std::fs::read(&run.stdout)?,
+                stderr: std::fs::read(&run.stderr)?,
+            })
+        })();
+        (run.name.clone(), output)
+    }).collect();
 
     // Clients exit right after submitting the final day; flush remaining day(s) before stopping.
     let res_str = {
@@ -1107,6 +1284,9 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
     let mut crashes = 0usize;
     let mut mismatch_clients = 0usize;
     let mut missed_day_teams = 0usize;
+    let mut invalid_plans = 0i32;
+    let mut late_plan_attempts = 0i32;
+    let mut uncertain_submissions = 0usize;
     let mut dailies = Vec::new();
     let mut udons = Vec::new();
     let mut client_json = Vec::with_capacity(outputs.len());
@@ -1121,10 +1301,20 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
             .and_then(|v| v.get("cumulative_daily_types"))
             .and_then(|x| x.as_i32())
             .unwrap_or(0);
+        let srv_chains = srv_det
+            .and_then(|v| v.get("distinct_types"))
+            .and_then(|x| x.as_i32())
+            .unwrap_or(0);
         let srv_udons = srv_det
             .and_then(|v| v.get("total_servings"))
             .and_then(|x| x.as_i32())
             .unwrap_or(0);
+        let bad_plans = srv_det.and_then(|v| v.get("invalid_plans"))
+            .and_then(JsonVal::as_i32).unwrap_or(0);
+        invalid_plans += bad_plans;
+        let late = srv_det.and_then(|v| v.get("late_plan_attempts"))
+            .and_then(JsonVal::as_i32).unwrap_or(0);
+        late_plan_attempts += late;
         if srv_days_sub < n_days {
             missed_day_teams += 1;
         }
@@ -1135,7 +1325,7 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
                 let stdout_s = String::from_utf8_lossy(&out.stdout);
                 let stderr_s = String::from_utf8_lossy(&out.stderr);
                 if let Some((days, chains, dsum, u, mm)) = parse_live_finish_line(&stdout_s) {
-                    let final_disagree = dsum != srv_daily || u != srv_udons;
+                    let final_disagree = chains != srv_chains || dsum != srv_daily || u != srv_udons;
                     let tot_mm = mm + i32::from(final_disagree);
                     if !out.status.success() || days < n_days {
                         crashes += 1;
@@ -1145,17 +1335,43 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
                     }
                     dailies.push(srv_daily);
                     udons.push(srv_udons);
+                    let timings: Vec<_> = stdout_s.lines().filter_map(|line| {
+                        parse_json(line.strip_prefix("HEXUDON_DAY ")?).ok()
+                    }).collect();
+                    let uncertain = timings.iter().filter(|t| {
+                        t.get("uncertain_submission").and_then(JsonVal::as_bool) == Some(true)
+                    }).count();
+                    uncertain_submissions += uncertain;
+                    let mut optimize_ms: Vec<_> = timings.iter().filter_map(|t| t.get("optimize_ms")?.as_f64()).collect();
+                    optimize_ms.sort_by(f64::total_cmp);
+                    let percentile = |percent: usize| if optimize_ms.is_empty() {
+                        JsonVal::Null
+                    } else {
+                        JsonVal::Num(optimize_ms[(optimize_ms.len() * percent).div_ceil(100) - 1])
+                    };
+                    let min_receipt_slack = srv_det.and_then(|d| d.get("daily_responses"))
+                        .and_then(JsonVal::as_arr).and_then(|rs| rs.iter().filter_map(|r| {
+                            let elapsed = r.get("seconds")?.as_f64()?;
+                            Some((a.day_seconds - elapsed) * 1_000.0)
+                        }).min_by(f64::total_cmp)).map_or(JsonVal::Null, JsonVal::Num);
                     client_json.push(JsonVal::Obj(vec![
                         ("name".to_string(), JsonVal::Str(cname)),
                         ("exit_code".to_string(), JsonVal::Num(code as f64)),
                         ("days".to_string(), JsonVal::Num(days as f64)),
                         ("days_submitted".to_string(), JsonVal::Num(srv_days_sub as f64)),
+                        ("invalid_plans".into(), JsonVal::Num(bad_plans as f64)),
+                        ("late_plan_attempts".into(), JsonVal::Num(late as f64)),
                         ("chains".to_string(), JsonVal::Num(chains as f64)),
                         ("daily_sum".to_string(), JsonVal::Num(dsum as f64)),
                         ("server_daily_sum".to_string(), JsonVal::Num(srv_daily as f64)),
                         ("udons".to_string(), JsonVal::Num(u as f64)),
                         ("server_udons".to_string(), JsonVal::Num(srv_udons as f64)),
                         ("mismatches".to_string(), JsonVal::Num(tot_mm as f64)),
+                        ("optimize_p95_ms".into(), percentile(95)),
+                        ("uncertain_submissions".into(), JsonVal::Num(uncertain as f64)),
+                        ("optimize_p99_ms".into(), percentile(99)),
+                        ("min_server_receipt_slack_ms".into(), min_receipt_slack),
+                        ("day_timings".into(), JsonVal::Arr(timings)),
                     ]));
                 } else {
                     crashes += 1;
@@ -1203,6 +1419,28 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
         .max()
         .unwrap_or(0);
 
+    let paired_result = if crashes == 0 && mismatch_clients == 0 && missed_day_teams == 0
+        && invalid_plans == 0 && late_plan_attempts == 0 && uncertain_submissions == 0
+    {
+        server_by_name.get("baseline").zip(server_by_name.get("candidate"))
+            .and_then(|(baseline, candidate)| compare_selfplay_pair(baseline, candidate))
+    } else {
+        None
+    };
+    let pair_json = paired_result.map_or(JsonVal::Null, |(outcome, criterion)| {
+        JsonVal::Obj(vec![
+            ("candidate_outcome".into(), JsonVal::Str(outcome.into())),
+            ("deciding_criterion".into(), JsonVal::Str(criterion.into())),
+        ])
+    });
+    let assignments = client_specs.iter().enumerate().map(|(slot, (name, exe))| {
+        JsonVal::Obj(vec![
+            ("slot".into(), JsonVal::Num((slot + 1) as f64)),
+            ("name".into(), JsonVal::Str(name.clone())),
+            ("executable".into(), JsonVal::Str(exe.to_string_lossy().into_owned())),
+        ])
+    }).collect();
+
     let report = JsonVal::Obj(vec![
         ("map".to_string(), JsonVal::Str(a.map.clone())),
         ("clients".to_string(), JsonVal::Num(a.clients as f64)),
@@ -1211,10 +1449,17 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
         ("day_seconds".to_string(), JsonVal::Num(a.day_seconds)),
         ("budget_sec".to_string(), JsonVal::Num(a.budget_sec)),
         ("threads".to_string(), JsonVal::Num(a.threads as f64)),
+        ("protocol".into(), JsonVal::Str(protocol.into())),
+        ("assignments".into(), JsonVal::Arr(assignments)),
+        ("pair".into(), pair_json),
+        ("timed_out_clients".into(), JsonVal::Arr(timed_out.into_iter().map(JsonVal::Str).collect())),
         ("elapsed_sec".to_string(), JsonVal::Num((elapsed_sec * 100.0).round() / 100.0)),
         ("crashes".to_string(), JsonVal::Num(crashes as f64)),
         ("mismatch_clients".to_string(), JsonVal::Num(mismatch_clients as f64)),
         ("missed_day_teams".to_string(), JsonVal::Num(missed_day_teams as f64)),
+        ("invalid_plans".into(), JsonVal::Num(invalid_plans as f64)),
+        ("late_plan_attempts".into(), JsonVal::Num(late_plan_attempts as f64)),
+        ("uncertain_submissions".into(), JsonVal::Num(uncertain_submissions as f64)),
         ("peak_busy_roads".to_string(), JsonVal::Num(peak_busy as f64)),
         ("peak_jammed_roads".to_string(), JsonVal::Num(peak_jams as f64)),
         ("daily_spread".to_string(), d_spread),
@@ -1248,10 +1493,15 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
         u_med,
         u_max
     );
-    if crashes > 0 || mismatch_clients > 0 || missed_day_teams > 0 {
+    if let Some((outcome, criterion)) = paired_result {
+        println!("  candidate {} by {}", outcome, criterion);
+    }
+    if crashes > 0 || mismatch_clients > 0 || missed_day_teams > 0
+        || invalid_plans > 0 || late_plan_attempts > 0 || uncertain_submissions > 0
+    {
         return Err(format!(
-            "selfplay failed pass criteria: crashes={} mismatch_clients={} missed_day_teams={}",
-            crashes, mismatch_clients, missed_day_teams
+            "selfplay failed pass criteria: crashes={} mismatch_clients={} missed_day_teams={} invalid_plans={} late_plan_attempts={} uncertain_submissions={}",
+            crashes, mismatch_clients, missed_day_teams, invalid_plans, late_plan_attempts, uncertain_submissions
         ));
     }
     Ok(())
@@ -1280,7 +1530,19 @@ fn run_cli() -> Result<(), String> {
                 .out
                 .unwrap_or_else(|| PathBuf::from(format!(".bench/diagnose_{}.json", a.map)));
             let out_path = resolve_out_path(&root, &out_rel);
-            diagnose_map(&root, &a.map, &cfg_json, a.teams, a.budget_sec, a.threads, &out_path)
+            let state_in_path = a.state_in.as_ref().map(|p| resolve_out_path(&root, p));
+            diagnose_map_ext(
+                &root,
+                &a.map,
+                &cfg_json,
+                a.teams,
+                a.budget_sec,
+                a.threads,
+                &out_path,
+                a.from_day,
+                a.to_day,
+                state_in_path.as_deref(),
+            )
         }
         CliCommand::Worker(w) => {
             hexudon_v2::cluster::run_worker_blocking(&w.connect, resolve_threads(w.threads))
@@ -1302,15 +1564,21 @@ fn run_cli() -> Result<(), String> {
         CliCommand::BenchVn(b) => {
             let root = detect_repo_root();
             let out_path = resolve_out_path(&root, &b.out);
-            let rows = bench_vn_practice(
+            let rows = bench_vn_practice_with_retries(
                 &root,
                 b.budget_sec,
                 b.threads,
                 b.maps.as_deref(),
                 b.verbose_days,
+                b.coverage_retries,
             )?;
             write_bench_results_with_budget(&root, &out_path, &rows, Some(b.budget_sec))?;
             println!("Saved {} rows -> {}", rows.len(), out_path.display());
+            if b.coverage_retries > 0 && (rows.is_empty() || rows.iter().any(|row| {
+                row.daily_sum != row.ceiling || row.invalid_days > 0
+            })) {
+                return Err("full coverage was not reached on every selected VN map".into());
+            }
             Ok(())
         }
         CliCommand::BenchJp(b) => {
@@ -1379,6 +1647,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn selfplay_accepts_paired_clients_and_protocol() {
+        assert!(parse_cli_args([
+            "hexudon", "selfplay", "--clients", "2", "--server", "jp",
+            "--baseline-exe", "old.exe", "--candidate-exe", "new.exe", "--swap-slots",
+        ]).is_ok());
+        assert!(parse_cli_args(["hexudon", "selfplay", "--baseline-exe", "old.exe"]).is_err());
+        assert!(parse_cli_args(["hexudon", "selfplay", "--candidate-exe", "new.exe"]).is_err());
+        for req in [
+            "HEXUDON_FIX_COL_SPLIT",
+            "HEXUDON_FIX_Q4_TIGHT76",
+            "HEXUDON_FIX_CORNER_SPAN",
+            "HEXUDON_FIX_SOLO_ALL",
+            "HEXUDON_CAND_OUTLIER_PARK",
+            "HEXUDON_CAND_HK_JAM_GUARD",
+            "HEXUDON_CAND_SINGLE_OV_SPLIT",
+            "HEXUDON_VN_COMBO",
+            "HEXUDON_DISABLE_CROWD_ROLLOUT",
+            "HEXUDON_DISABLE_VN_COMBO",
+        ] {
+            assert!(PAIRED_BASELINE_STRIP_ENVS.contains(&req), "missing strip env {req}");
+        }
+    }
+
+    #[test]
     fn test_cli_arg_parsing_all_subcommands() {
         let cmd_all = parse_cli_args([
             "hexudon",
@@ -1397,6 +1689,7 @@ mod tests {
                 maps: None,
                 out: PathBuf::from(".bench/rust_full_results.json"),
                 verbose_days: true,
+                coverage_retries: 0,
             })
         );
 
@@ -1521,10 +1814,13 @@ mod tests {
                 maps: Some("Q01".to_string()),
                 out: PathBuf::from(".bench/custom_mock.json"),
                 verbose_days: false,
+                coverage_retries: 0,
             })
         );
 
-        let cmd_vn = parse_cli_args(["hexudon", "bench-vn", "--maps", "Q2"]).expect("parse bench-vn");
+        let cmd_vn = parse_cli_args([
+            "hexudon", "bench-vn", "--maps", "Q2", "--coverage-retries", "50",
+        ]).expect("parse bench-vn");
         assert_eq!(
             cmd_vn,
             CliCommand::BenchVn(BenchSuiteArgs {
@@ -1534,6 +1830,7 @@ mod tests {
                 maps: Some("Q2".to_string()),
                 out: PathBuf::from(".bench/vn_rust.json"),
                 verbose_days: false,
+                coverage_retries: 50,
             })
         );
 
@@ -1555,6 +1852,7 @@ mod tests {
                 maps: None,
                 out: PathBuf::from(".bench/jp_rust.json"),
                 verbose_days: false,
+                coverage_retries: 0,
             })
         );
 
@@ -1606,6 +1904,38 @@ mod tests {
                 assert_eq!(d.budget_sec, 2.0);
             }
             other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn parse_diagnose_accepts_from_day_and_state_in() {
+        let cmd = parse_cli_args([
+            "hexudon",
+            "diagnose",
+            "--map",
+            "Q1",
+            "--teams",
+            "1",
+            "--budget",
+            "0.05",
+            "--from-day",
+            "6",
+            "--to-day",
+            "8",
+            "--state-in",
+            ".bench/diagnose_Q1.json",
+        ])
+        .expect("diagnose flags should parse");
+        match cmd {
+            CliCommand::Diagnose(d) => {
+                assert_eq!(d.from_day, 6);
+                assert_eq!(d.to_day, Some(8));
+                assert_eq!(
+                    d.state_in.as_deref(),
+                    Some(std::path::Path::new(".bench/diagnose_Q1.json"))
+                );
+            }
+            _ => panic!("expected Diagnose command"),
         }
     }
 

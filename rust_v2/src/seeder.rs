@@ -77,17 +77,17 @@ impl LazySssp {
             let eff_players = (cfg.players.max(1)) as f64;
             let eff_busy = if cfg.busy > 0.0 { cfg.busy } else { 4.0 };
             let eff_jam = if cfg.jammed > eff_busy { cfg.jammed } else { eff_busy * 2.0 };
-            let fragile = (eff_busy * eff_players <= 2.5) && (eff_jam * eff_players > 2.5);
-            let urgency = if next_ds <= 75 { 1.35 } else { 0.95 };
+            let fragile = eff_busy * eff_players <= 2.5;
+            let urgency = if next_ds <= 76 { 1.35 } else { 0.95 };
             for c in 0..n {
                 if grid.is_road[c] != 0 {
                     let sc_c = grid.step_cost[c] as i32;
                     let proj_flow = (sc_c as f64) / eff_players;
                     if proj_flow >= eff_jam {
-                        let base = if fragile { 9_000.0 } else { 5_500.0 };
+                        let base = if fragile { 14_000.0 } else { 5_500.0 };
                         road_pen[c] = (base * urgency) as i32;
                     } else if proj_flow >= eff_busy {
-                        let base = if fragile { 2_600.0 } else { 1_400.0 };
+                        let base = if fragile { 5_200.0 } else { 1_400.0 };
                         road_pen[c] = (base * urgency) as i32;
                     }
                 }
@@ -864,8 +864,15 @@ fn dfs_seed_eod_sweep(
         for (j, &aj) in avail.iter().enumerate() {
             if (vis_mask & (1u8 << j)) == 0 && p_cell[aj] == end_c && p_t[aj] <= t_meet {
                 let deficit = (fuel_limit - p_f[aj]).max(0) as i64;
-                let mult = if p_f[aj] < danger_line { 320 } else { 95 };
-                gain += deficit * mult + if p_f[aj] == 0 { 8_000 } else { 0 };
+                let starve_l = danger_line.min(20).max(6);
+                let mult = if p_f[aj] < starve_l {
+                    1_800
+                } else if p_f[aj] < danger_line {
+                    420
+                } else {
+                    95
+                };
+                gain += deficit * mult + if p_f[aj] < 6 { 45_000 } else { 0 };
                 co_mask |= 1u8 << j;
             }
         }
@@ -928,6 +935,16 @@ pub fn seed_day_fast(
     } else {
         0
     };
+    let next2_ds = if (day_idx + 2) < cfg.day_steps.len() {
+        cfg.day_steps[day_idx + 2]
+    } else {
+        next_ds
+    };
+    let eff_players = (cfg.players.max(1)) as f64;
+    let eff_busy = if cfg.busy > 0.0 { cfg.busy } else { 4.0 };
+    let fragile = !is_last_day && eff_busy * eff_players <= 2.5;
+    let horizon_min_ds = next_ds.min(next2_ds);
+    let sssp_next_ds = if fragile { horizon_min_ds } else { next_ds };
     let danger_line = if is_last_day {
         0
     } else {
@@ -936,7 +953,13 @@ pub fn seed_day_fast(
 
     let primary_mode = match style {
         TacticalStyle::Blitz => 0,
-        TacticalStyle::Balanced => 3,
+        TacticalStyle::Balanced => {
+            if fragile && horizon_min_ds <= 76 {
+                4
+            } else {
+                3
+            }
+        }
         TacticalStyle::Eco => 1,
     };
 
@@ -962,7 +985,7 @@ pub fn seed_day_fast(
         spot_stocks,
         agent_cells,
         is_last_day,
-        next_ds,
+        sssp_next_ds,
         primary_mode,
     );
 

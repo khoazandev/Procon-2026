@@ -1,4 +1,4 @@
-param([switch]$Test)
+param([switch]$Test, [switch]$Fast)
 $ErrorActionPreference = "Stop"
 
 $RustRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -23,16 +23,18 @@ if ($Test) {
 }
 
 $sw = [System.Diagnostics.Stopwatch]::StartNew()
+$ProfileArg = if ($Fast) { "--profile=dev-fast" } else { "--release" }
+$ProfileDir = if ($Fast) { "dev-fast" } else { "release" }
 $prevFlags = $env:RUSTFLAGS
 $env:RUSTFLAGS = "-C target-cpu=native -C link-arg=-static"
 try {
-    & cargo +stable-x86_64-pc-windows-gnu build --release --target x86_64-pc-windows-gnullvm --manifest-path $CargoToml
+    & cargo +stable-x86_64-pc-windows-gnu build $ProfileArg --target x86_64-pc-windows-gnullvm --manifest-path $CargoToml
     if ($LASTEXITCODE -ne 0) { throw "rust_v2 build failed with exit code $LASTEXITCODE" }
 } finally {
     $env:RUSTFLAGS = $prevFlags
 }
 
-$RelDir = Join-Path $RustRoot "target\x86_64-pc-windows-gnullvm\release"
+$RelDir = Join-Path $RustRoot "target\x86_64-pc-windows-gnullvm\$ProfileDir"
 $OldDll = Join-Path $BinDir "hexudon_v2.dll"
 if (Test-Path $OldDll) { Remove-Item $OldDll -Force }
 $ExeOut = Join-Path $BinDir "hexudon.exe"

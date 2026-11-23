@@ -21,6 +21,7 @@ use crate::wire::{
 #[derive(Debug)]
 pub enum ApiError {
     PlanRejected(String),
+    SubmissionWindowClosed,
     NotOpenYet,
     HttpStatus(u16, String),
     Transport(String),
@@ -31,6 +32,7 @@ impl fmt::Display for ApiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             ApiError::PlanRejected(msg) => write!(f, "PlanRejected: {}", msg),
+            ApiError::SubmissionWindowClosed => write!(f, "submission deadline elapsed before sending"),
             ApiError::NotOpenYet => write!(f, "NotOpenYet"),
             ApiError::HttpStatus(code, msg) => write!(f, "HTTP {}: {}", code, msg),
             ApiError::Transport(msg) => write!(f, "Transport: {}", msg),
@@ -54,6 +56,10 @@ pub trait MatchServerApi {
     fn submit_kinds(&mut self, kinds: &[i32]) -> Result<(), ApiError>;
     fn get_day(&mut self) -> Result<Option<JsonVal>, ApiError>;
     fn submit_plan(&mut self, day: i32, actions: &[Vec<i32>]) -> Result<JsonVal, ApiError>;
+    fn next_plan_request_at(&self) -> Instant {
+        Instant::now()
+    }
+    fn set_plan_deadline(&mut self, _deadline: Option<Instant>) {}
     fn get_result(&mut self) -> Result<Option<JsonVal>, ApiError>;
 }
 
@@ -65,6 +71,16 @@ pub struct LiveMatchReport {
     pub unique_chains: i32,
     pub daily_chains_sum: i32,
     pub total_udons: i32,
+    pub day_timings: Vec<LiveDayTiming>,
+}
+
+#[derive(Clone, Debug)]
+pub struct LiveDayTiming {
+    pub day: usize,
+    pub optimize_ms: f64,
+    pub ack_cutoff_slack_ms: Option<f64>,
+    pub kept_initial_plan: bool,
+    pub uncertain_submission: bool,
 }
 
 fn url_encode_component(input: &str) -> String {
@@ -166,7 +182,7 @@ fn find_crlf(buf: &[u8], start: usize) -> Option<(usize, usize)> {
     None
 }
 
-fn read_chunked_body(stream: &mut TcpStream, initial: &[u8]) -> Result<Vec<u8>, ApiError> {
+fn read_chunked_body(stream: &mut TcpStream, initial: &[u8], deadline: Option<Instant>) -> Result<Vec<u8>, ApiError> {
     let mut raw = Vec::with_capacity(initial.len() + 1024);
     raw.extend_from_slice(initial);
     let mut cursor = 0usize;
@@ -178,6 +194,7 @@ fn read_chunked_body(stream: &mut TcpStream, initial: &[u8]) -> Result<Vec<u8>, 
             if let Some(bounds) = find_crlf(&raw, cursor) {
                 break bounds;
             }
+            let _ = stream.set_read_timeout(Some(request_timeout(deadline, Duration::from_secs(5))?));
             let n = read_some(stream, &mut tmp)?;
             if n == 0 {
                 return Err(ApiError::Transport(
@@ -204,6 +221,7 @@ fn read_chunked_body(stream: &mut TcpStream, initial: &[u8]) -> Result<Vec<u8>, 
         }
 
         while raw.len() - cursor < chunk_size + 2 {
+            let _ = stream.set_read_timeout(Some(request_timeout(deadline, Duration::from_secs(5))?));
             let n = read_some(stream, &mut tmp)?;
             if n == 0 {
                 return Err(ApiError::Transport(
@@ -234,6 +252,8 @@ fn send_http_tcp(
     full_url: &str,
     auth_header: Option<(&str, &str)>,
     body: Option<&[u8]>,
+    deadline: Option<Instant>,
+    intended_day: Option<i32>,
 ) -> Result<(u16, Vec<u8>), ApiError> {
     let (host, port, host_header, target) = parse_http_url(full_url)?;
     if target.contains('\r')
@@ -246,10 +266,10 @@ fn send_http_tcp(
         ));
     }
 
-    let timeout = Duration::from_secs(5);
+    let timeout = || request_timeout(deadline, Duration::from_secs(5));
     let mut stream = if let Ok(ip) = host.parse::<IpAddr>() {
         let sa = SocketAddr::new(ip, port);
-        TcpStream::connect_timeout(&sa, timeout)
+        TcpStream::connect_timeout(&sa, timeout()?)
             .map_err(|e| ApiError::Transport(format!("connect {}: {}", sa, e)))?
     } else {
         let addrs: Vec<SocketAddr> = (host.as_str(), port)
@@ -265,7 +285,7 @@ fn send_http_tcp(
         let mut connected = None;
         let mut last_err = None;
         for sa in addrs {
-            match TcpStream::connect_timeout(&sa, timeout) {
+            match TcpStream::connect_timeout(&sa, timeout()?) {
                 Ok(s) => {
                     connected = Some(s);
                     break;
@@ -289,8 +309,11 @@ fn send_http_tcp(
     };
 
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(timeout));
-    let _ = stream.set_write_timeout(Some(timeout));
+
+    let paced_read = |stream: &mut TcpStream, bytes: &mut [u8]| {
+        let _ = stream.set_read_timeout(Some(timeout()?));
+        read_some(stream, bytes)
+    };
 
     let mut req_head = String::with_capacity(256);
     req_head.push_str(method);
@@ -299,6 +322,11 @@ fn send_http_tcp(
     req_head.push_str(" HTTP/1.1\r\nHost: ");
     req_head.push_str(&host_header);
     req_head.push_str("\r\nAccept: application/json\r\nConnection: close\r\n");
+    if let Some(day) = intended_day.filter(|_| {
+        host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+    }) {
+        req_head.push_str(&format!("X-Hexudon-Intended-Day: {day}\r\n"));
+    }
 
     if let Some((hk, hv)) = auth_header {
         if hk.contains('\r') || hk.contains('\n') || hv.contains('\r') || hv.contains('\n') {
@@ -318,11 +346,13 @@ fn send_http_tcp(
     }
     req_head.push_str("\r\n");
 
+    let _ = stream.set_write_timeout(Some(timeout()?));
     stream
         .write_all(req_head.as_bytes())
         .map_err(|e| ApiError::Transport(format!("write request headers: {}", e)))?;
     if let Some(b) = body {
         if !b.is_empty() {
+            let _ = stream.set_write_timeout(Some(timeout()?));
             stream
                 .write_all(b)
                 .map_err(|e| ApiError::Transport(format!("write request body: {}", e)))?;
@@ -343,7 +373,7 @@ fn send_http_tcp(
                 "HTTP response headers exceeded 64 KiB".to_string(),
             ));
         }
-        let n = read_some(&mut stream, &mut tmp)?;
+        let n = paced_read(&mut stream, &mut tmp)?;
         if n == 0 {
             return Err(ApiError::Transport(
                 "connection closed before HTTP response headers completed".to_string(),
@@ -393,14 +423,14 @@ fn send_http_tcp(
 
     let initial_body = &buf[body_start..];
     let out_body = if is_chunked {
-        read_chunked_body(&mut stream, initial_body)?
+        read_chunked_body(&mut stream, initial_body, deadline)?
     } else if let Some(cl) = content_length {
         let mut out = Vec::with_capacity(cl);
         let take_init = initial_body.len().min(cl);
         out.extend_from_slice(&initial_body[..take_init]);
         while out.len() < cl {
             let want = (cl - out.len()).min(tmp.len());
-            let n = read_some(&mut stream, &mut tmp[..want])?;
+            let n = paced_read(&mut stream, &mut tmp[..want])?;
             if n == 0 {
                 return Err(ApiError::Transport(format!(
                     "premature EOF reading Content-Length body ({}/{})",
@@ -414,7 +444,7 @@ fn send_http_tcp(
     } else {
         let mut out = initial_body.to_vec();
         loop {
-            let n = read_some(&mut stream, &mut tmp)?;
+            let n = paced_read(&mut stream, &mut tmp)?;
             if n == 0 {
                 break;
             }
@@ -458,11 +488,13 @@ fn send_http_curl(
     full_url: &str,
     auth_header: Option<(&str, &str)>,
     body: Option<&[u8]>,
+    deadline: Option<Instant>,
 ) -> Result<(u16, Vec<u8>), ApiError> {
+    let timeout = request_timeout(deadline, Duration::from_secs(8))?;
     let mut cmd = Command::new("curl.exe");
     cmd.arg("-sS")
         .arg("--max-time")
-        .arg("8")
+        .arg(format!("{:.6}", timeout.as_secs_f64().max(0.000001)))
         .arg("-X")
         .arg(method)
         .arg("-H")
@@ -518,10 +550,30 @@ pub fn send_http_request(
     auth_header: Option<(&str, &str)>,
     body: Option<&[u8]>,
 ) -> Result<(u16, Vec<u8>), ApiError> {
+    send_http_request_with_deadline(method, full_url, auth_header, body, None, None)
+}
+
+fn request_timeout(deadline: Option<Instant>, cap: Duration) -> Result<Duration, ApiError> {
+    let timeout = deadline.map_or(cap, |end| cap.min(end.saturating_duration_since(Instant::now())));
+    if timeout.is_zero() {
+        Err(ApiError::Transport("request deadline elapsed".to_string()))
+    } else {
+        Ok(timeout)
+    }
+}
+
+fn send_http_request_with_deadline(
+    method: &str,
+    full_url: &str,
+    auth_header: Option<(&str, &str)>,
+    body: Option<&[u8]>,
+    deadline: Option<Instant>,
+    intended_day: Option<i32>,
+) -> Result<(u16, Vec<u8>), ApiError> {
     if full_url.len() >= 7 && full_url[..7].eq_ignore_ascii_case("http://") {
-        send_http_tcp(method, full_url, auth_header, body)
+        send_http_tcp(method, full_url, auth_header, body, deadline, intended_day)
     } else if full_url.len() >= 8 && full_url[..8].eq_ignore_ascii_case("https://") {
-        send_http_curl(method, full_url, auth_header, body)
+        send_http_curl(method, full_url, auth_header, body, deadline)
     } else {
         Err(ApiError::Transport(format!(
             "unsupported URL scheme in '{}'",
@@ -535,6 +587,8 @@ struct HttpCore {
     auth_header: Option<(String, String)>,
     min_interval: Duration,
     last_req: Option<Instant>,
+    plan_deadline: Option<Instant>,
+    intended_day: Option<i32>,
 }
 
 impl HttpCore {
@@ -548,6 +602,8 @@ impl HttpCore {
             auth_header,
             min_interval: Duration::from_millis(min_interval_ms),
             last_req: None,
+            plan_deadline: None,
+            intended_day: None,
         }
     }
 
@@ -563,12 +619,19 @@ impl HttpCore {
         self.last_req = Some(Instant::now());
     }
 
+    fn next_request_at(&self) -> Instant {
+        self.last_req.and_then(|last| last.checked_add(self.min_interval)).unwrap_or_else(Instant::now)
+    }
+
     fn request_raw(
         &mut self,
         method: &str,
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<(u16, Vec<u8>), ApiError> {
+        if self.plan_deadline.is_some_and(|end| self.next_request_at() >= end) {
+            return Err(ApiError::Transport("request deadline elapsed before pacing".into()));
+        }
         self.throttle();
         let full_url = if path.starts_with('/') {
             format!("{}{}", self.base_url, path)
@@ -579,7 +642,7 @@ impl HttpCore {
             .auth_header
             .as_ref()
             .map(|(k, v)| (k.as_str(), v.as_str()));
-        send_http_request(method, &full_url, auth_ref, body)
+        send_http_request_with_deadline(method, &full_url, auth_ref, body, self.plan_deadline, self.intended_day)
     }
 
     fn request_json(
@@ -653,6 +716,14 @@ impl MatchServerApi for JpServerClient {
         MatchMode::Live
     }
 
+    fn next_plan_request_at(&self) -> Instant {
+        self.http.next_request_at()
+    }
+
+    fn set_plan_deadline(&mut self, deadline: Option<Instant>) {
+        self.http.plan_deadline = deadline;
+    }
+
     fn get_config(&mut self) -> Result<Option<JsonVal>, ApiError> {
         self.http.get_optional_json("/setting")
     }
@@ -678,9 +749,12 @@ impl MatchServerApi for JpServerClient {
         self.http.get_optional_json("/")
     }
 
-    fn submit_plan(&mut self, _day: i32, actions: &[Vec<i32>]) -> Result<JsonVal, ApiError> {
+    fn submit_plan(&mut self, day: i32, actions: &[Vec<i32>]) -> Result<JsonVal, ApiError> {
         let body = wire_actions_to_json(actions);
-        match self.http.request_json("POST", "/", Some(&body))? {
+        self.http.intended_day = Some(day);
+        let reply = self.http.request_json("POST", "/", Some(&body));
+        self.http.intended_day = None;
+        match reply? {
             Some(val) => {
                 let rev_ok = val.as_obj().is_some()
                     && val
@@ -846,6 +920,12 @@ pub fn vn_practice_reset(base_url: &str, token: &str, game_id: &str) -> Result<(
 }
 
 impl MatchServerApi for VnServerClient {
+    fn next_plan_request_at(&self) -> Instant {
+        self.http.next_request_at()
+    }
+    fn set_plan_deadline(&mut self, deadline: Option<Instant>) {
+        self.http.plan_deadline = deadline;
+    }
     fn mode(&self) -> MatchMode {
         self.mode
     }
@@ -920,14 +1000,21 @@ pub(crate) fn submit_with_retry(
     verbose: bool,
 ) -> Result<JsonVal, ApiError> {
     let mut delay_ms = 200u64;
+    let mut previous_error = None;
     loop {
-        match api.submit_plan(day, actions) {
+        if Instant::now().max(api.next_plan_request_at()) >= hard_deadline {
+            return Err(previous_error.unwrap_or(ApiError::SubmissionWindowClosed));
+        }
+        api.set_plan_deadline(Some(hard_deadline));
+        let reply = api.submit_plan(day, actions);
+        api.set_plan_deadline(None);
+        match reply {
             Ok(val) => return Ok(val),
             Err(ApiError::PlanRejected(msg)) => {
                 if verbose {
                     eprintln!("[live] day {}: plan rejected (no retry): {}", day, msg);
                 }
-                return Err(ApiError::PlanRejected(msg));
+                return Err(previous_error.unwrap_or(ApiError::PlanRejected(msg)));
             }
             Err(err) => {
                 if verbose {
@@ -937,6 +1024,7 @@ pub(crate) fn submit_with_retry(
                 if Instant::now() + wait_dur >= hard_deadline {
                     return Err(err);
                 }
+                previous_error = Some(err);
                 thread::sleep(wait_dur);
                 delay_ms = (delay_ms * 2).min(2000);
             }
@@ -995,6 +1083,20 @@ pub fn run_live_match(
     )
 }
 
+fn day_poll_delay(normal: Duration, now: Instant, expected_open: Option<Instant>) -> Duration {
+    let Some(open) = expected_open else { return normal };
+    // Poll just past the announced boundary. A GET that arrives slightly early can
+    // consume the next request slot and delay the fresh state by the whole interval.
+    let poll_at = open + Duration::from_millis(5);
+    if now < poll_at {
+        normal.min(poll_at.duration_since(now))
+    } else if now.duration_since(open) < Duration::from_millis(250) {
+        normal.min(Duration::from_millis(15))
+    } else {
+        normal
+    }
+}
+
 pub fn run_live_match_with_cluster(
     api: &mut dyn MatchServerApi,
     margin_sec: f64,
@@ -1049,6 +1151,7 @@ pub fn run_live_match_with_cluster(
     let n_days = cfg.day_steps.len();
     let na = cfg.num_agents;
     let mut submissions_per_day = vec![0usize; n_days];
+    let mut day_timings = Vec::with_capacity(n_days);
     let mut mismatches: Vec<(usize, Vec<(i32, i32)>, Vec<(i32, i32)>)> = Vec::new();
     let mut match_collected_chains = BitMask256::default();
     let mut prev_road_stays: Box<[i32; MAX_CELLS]> = vec![0i32; MAX_CELLS]
@@ -1056,6 +1159,7 @@ pub fn run_live_match_with_cluster(
         .try_into()
         .unwrap();
     let mut has_prev_stays = false;
+    let mut prev_spot_tours: Option<Vec<Vec<i32>>> = None;
     let mut expected_pos_fuel: Option<Vec<(i32, i32)>> = None;
     let mut done_day: i32 = -1;
     let mut days_completed: usize = 0;
@@ -1063,6 +1167,7 @@ pub fn run_live_match_with_cluster(
     let mut total_udons: i32 = 0;
     let mut day_err_streak = 0usize;
     let mut day_backoff_ms = 200u64;
+    let mut next_day_open = None;
 
     while done_day < (n_days as i32) - 1 {
         let day_val = match api.get_day() {
@@ -1074,7 +1179,7 @@ pub fn run_live_match_with_cluster(
             Ok(None) => {
                 day_err_streak = 0;
                 day_backoff_ms = 200;
-                thread::sleep(poll_dur);
+                thread::sleep(day_poll_delay(poll_dur, Instant::now(), next_day_open));
                 continue;
             }
             Err(ApiError::PlanRejected(msg)) => return Err(ApiError::PlanRejected(msg)),
@@ -1094,7 +1199,7 @@ pub fn run_live_match_with_cluster(
 
         let info = parse_day_info(&day_val).map_err(ApiError::Parse)?;
         if info.day <= done_day || info.day >= n_days as i32 {
-            thread::sleep(poll_dur);
+            thread::sleep(day_poll_delay(poll_dur, Instant::now(), next_day_open));
             continue;
         }
 
@@ -1153,6 +1258,7 @@ pub fn run_live_match_with_cluster(
                     || ea < now_unix - 3600.0
             });
         let (soft_deadline, hard_deadline) = if is_self_paced {
+            next_day_open = None;
             let p_budget = if practice_budget_sec > 0.0 {
                 practice_budget_sec
             } else {
@@ -1165,9 +1271,10 @@ pub fn run_live_match_with_cluster(
             )
         } else {
             let ea = info.ends_at.unwrap_or(now_unix + day_sec);
+            next_day_open = now_inst.checked_add(Duration::from_secs_f64((ea - now_unix).max(0.0)));
             let rem = (ea - now_unix).min(day_sec);
             let hard_guard = (margin_sec * 0.5).clamp(0.05, 1.0);
-            let hard_rem = (rem - hard_guard).max(1.5);
+            let hard_rem = (rem - hard_guard).max(0.0);
             let soft_rem = (rem - margin_sec).min(hard_rem - 0.05).max(0.0);
             (
                 now_inst + Duration::from_secs_f64(soft_rem),
@@ -1237,15 +1344,23 @@ pub fn run_live_match_with_cluster(
         );
 
         let mut accepted_plan: Option<FlatPlan> = None;
-        if api.mode() == MatchMode::Live {
+        let mut last_ack = None;
+        let mut accepted_upgrade = false;
+        let mut uncertain_submission = false;
+        let mode = api.mode();
+        let mut submit_initial = |api: &mut dyn MatchServerApi| {
             let wire_p1 = encode_wire_plan(na, &p1_plan);
-            if submit_with_retry(api, day, &wire_p1, hard_deadline, verbose).is_ok() {
+            let initial = submit_with_retry(api, day, &wire_p1, hard_deadline, verbose);
+            if initial.is_ok() {
                 submissions_per_day[day_usize] += 1;
+                last_ack = Some(Instant::now());
                 accepted_plan = Some(p1_plan.clone());
-            } else if Instant::now() < hard_deadline {
+            } else if matches!(initial, Err(ApiError::PlanRejected(_))) && Instant::now() < hard_deadline {
                 let wire_fb = encode_wire_plan(na, &emergency_plan);
-                if submit_with_retry(api, day, &wire_fb, hard_deadline, verbose).is_ok() {
+                let fallback = submit_with_retry(api, day, &wire_fb, hard_deadline, verbose);
+                if fallback.is_ok() {
                     submissions_per_day[day_usize] += 1;
+                    last_ack = Some(Instant::now());
                     accepted_plan = Some(emergency_plan.clone());
                     p1_plan = emergency_plan.clone();
                     let fb_trace = simulate_day_trace(
@@ -1272,20 +1387,22 @@ pub fn run_live_match_with_cluster(
                         current_day_1idx,
                         &fb_trace,
                     );
+                } else if !matches!(fallback, Err(ApiError::PlanRejected(_) | ApiError::SubmissionWindowClosed)) {
+                    uncertain_submission = true;
                 }
+            } else if !matches!(initial, Err(ApiError::PlanRejected(_) | ApiError::SubmissionWindowClosed)) {
+                uncertain_submission = true;
             }
-        }
-
-        // Phase 2: Full Island ALNS/SA + Post-Polish within remaining soft budget
-        let now_p2 = Instant::now();
-        let rem_ms = if soft_deadline > now_p2 {
-            soft_deadline.duration_since(now_p2).as_secs_f64() * 1000.0
-        } else {
-            0.0
         };
 
-        let mut p2_better: Option<FlatPlan> = None;
-        if rem_ms >= 40.0 {
+        // Run the search while the live client waits for its first submission to be acknowledged.
+        // The API stays on the caller thread and retains its existing request pacing.
+        let optimize = || {
+            let start = Instant::now();
+            let rem_ms = soft_deadline.saturating_duration_since(start).as_secs_f64() * 1_000.0;
+            if rem_ms < 40.0 {
+                return (None, 0.0);
+            }
             let day_seed = 2026u64.wrapping_add((day as u64).wrapping_mul(97));
             let summary = solve_day_matheuristic(
                 &cfg,
@@ -1306,7 +1423,10 @@ pub fn run_live_match_with_cluster(
                     commander,
                     match_epoch,
                     enable_gpu_mc: true,
-                    enable_early_stop: matches!(api.mode(), MatchMode::Live | MatchMode::Competitive),
+                    enable_early_stop: matches!(mode, MatchMode::Live | MatchMode::Competitive),
+                    coverage_columns: false,
+                    previous_spot_tours: prev_spot_tours.as_deref(),
+                    deadline: Some(soft_deadline),
                 },
             );
             let tr2 = simulate_day_trace(
@@ -1325,7 +1445,7 @@ pub fn run_live_match_with_cluster(
                 &summary.plan,
                 true,
             );
-            if tr2.valid {
+            let validated = if tr2.valid {
                 let p2_score = score_config_plan(
                     &cfg,
                     prev_stays_opt,
@@ -1337,19 +1457,40 @@ pub fn run_live_match_with_cluster(
                 if cfg.players < 6 {
                     debug_assert_eq!(p2_score, summary.canonical_score);
                 }
-                if p2_score > base_score || (api.mode() == MatchMode::Live && accepted_plan.is_none()) {
-                    p2_better = Some(summary.plan);
-                }
-            }
-        }
+                Some((p2_score, summary.plan))
+            } else {
+                None
+            };
+            (validated, start.elapsed().as_secs_f64() * 1_000.0)
+        };
+        let (scored_upgrade, optimize_ms) = if mode == MatchMode::Live {
+            thread::scope(|scope| {
+                let search = scope.spawn(optimize);
+                submit_initial(api);
+                search.join().expect("day solver worker panicked")
+            })
+        } else {
+            optimize()
+        };
+        let p2_better = scored_upgrade.and_then(|(score, plan)| {
+            (score > base_score || (mode == MatchMode::Live && accepted_plan.is_none() && !uncertain_submission))
+                .then_some(plan)
+        });
 
         if api.mode() == MatchMode::Live {
             if let Some(better_plan) = p2_better {
                 if Instant::now() < hard_deadline {
                     let wire_p2 = encode_wire_plan(na, &better_plan);
-                    if submit_with_retry(api, day, &wire_p2, hard_deadline, verbose).is_ok() {
-                        submissions_per_day[day_usize] += 1;
-                        accepted_plan = Some(better_plan);
+                    match submit_with_retry(api, day, &wire_p2, hard_deadline, verbose) {
+                        Ok(_) => {
+                            submissions_per_day[day_usize] += 1;
+                            last_ack = Some(Instant::now());
+                            accepted_upgrade = true;
+                            accepted_plan = Some(better_plan);
+                            uncertain_submission = false;
+                        }
+                        Err(ApiError::PlanRejected(_) | ApiError::SubmissionWindowClosed) => {}
+                        Err(_) => uncertain_submission = true,
                     }
                 }
             }
@@ -1360,17 +1501,63 @@ pub fn run_live_match_with_cluster(
             }
             candidates.push(p1_plan);
             candidates.push(emergency_plan.clone());
-            for cand in candidates {
+            let has_upgrade = candidates.len() == 3;
+            for (i, cand) in candidates.into_iter().enumerate() {
                 if Instant::now() >= hard_deadline {
                     break;
                 }
                 let wire_cand = encode_wire_plan(na, &cand);
-                if submit_with_retry(api, day, &wire_cand, hard_deadline, verbose).is_ok() {
-                    submissions_per_day[day_usize] += 1;
-                    accepted_plan = Some(cand);
-                    break;
+                match submit_with_retry(api, day, &wire_cand, hard_deadline, verbose) {
+                    Ok(_) => {
+                        submissions_per_day[day_usize] += 1;
+                        last_ack = Some(Instant::now());
+                        accepted_upgrade = has_upgrade && i == 0;
+                        accepted_plan = Some(cand);
+                        break;
+                    }
+                    Err(ApiError::PlanRejected(_)) => {}
+                    Err(ApiError::SubmissionWindowClosed) => break,
+                    Err(_) => {
+                        uncertain_submission = true;
+                        break;
+                    }
                 }
             }
+        }
+
+        if mode != MatchMode::Live && accepted_plan.is_none() {
+            return Err(ApiError::Transport(format!(
+                "day {}: no self-paced submission was confirmed; the server may still be on this day",
+                current_day_1idx
+            )));
+        }
+
+        day_timings.push(LiveDayTiming {
+            day: current_day_1idx as usize,
+            optimize_ms,
+            ack_cutoff_slack_ms: last_ack.map(|ack| {
+                if ack <= hard_deadline {
+                    hard_deadline.duration_since(ack).as_secs_f64() * 1_000.0
+                } else {
+                    -ack.duration_since(hard_deadline).as_secs_f64() * 1_000.0
+                }
+            }),
+            kept_initial_plan: !accepted_upgrade,
+            uncertain_submission,
+        });
+
+        if uncertain_submission {
+            // The next day's server observations provide position and fuel, but
+            // they cannot prove which plan supplied this day's score and stays.
+            expected_pos_fuel = None;
+            has_prev_stays = false;
+            prev_spot_tours = None;
+            done_day = day;
+            days_completed += 1;
+            if verbose {
+                eprintln!("[live] day {}: unconfirmed final submission; skipping unverified score and traffic history", current_day_1idx);
+            }
+            continue;
         }
 
         let executed = accepted_plan.unwrap_or(emergency_plan);
@@ -1416,6 +1603,25 @@ pub fn run_live_match_with_cluster(
             }
         }
         has_prev_stays = true;
+        prev_spot_tours = if cfg.players == 1
+            && exec_trace.valid
+            && exec_trace.daily_chains >= cfg.num_chains as i32 - 2
+        {
+            let mut tours = vec![Vec::new(); na];
+            let mut seen = [BitMask256::default(); crate::grid::MAX_AGENTS];
+            for cells in exec_trace.trace_cells.iter().skip(1) {
+                for a in 0..na {
+                    let spot = cfg.cell_spot[cells[a] as usize];
+                    if exec_trace.agent_collected_spots[a].get(spot) && !seen[a].get(spot) {
+                        seen[a].set(spot);
+                        tours[a].push(spot);
+                    }
+                }
+            }
+            Some(tours)
+        } else {
+            None
+        };
         match_collected_chains.bitor_assign(&exec_trace.daily_chain_mask);
         daily_chains_sum += exec_trace.daily_chains;
         total_udons += exec_trace.udons;
@@ -1448,12 +1654,90 @@ pub fn run_live_match_with_cluster(
         unique_chains: match_collected_chains.popcount(),
         daily_chains_sum,
         total_udons,
+        day_timings,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_day_poll_does_not_sleep_past_the_next_day_open() {
+        let now = Instant::now();
+        let normal = Duration::from_millis(200);
+        let open = now + Duration::from_millis(37);
+        assert_eq!(day_poll_delay(normal, now, Some(open)), Duration::from_millis(42));
+        assert_eq!(day_poll_delay(normal, open, Some(open)), Duration::from_millis(5));
+        let poll_at = open + Duration::from_millis(5);
+        assert_eq!(day_poll_delay(normal, poll_at, Some(open)), Duration::from_millis(15));
+        assert_eq!(day_poll_delay(normal, open + Duration::from_secs(1), Some(open)), normal);
+        assert_eq!(day_poll_delay(normal, now, None), normal);
+    }
+
+    #[test]
+    fn live_optimization_uses_time_waiting_for_the_first_ack() {
+        struct DelayedAck { requests: usize, drop_ack: bool, mode: MatchMode }
+        impl MatchServerApi for DelayedAck {
+            fn mode(&self) -> MatchMode { self.mode }
+            fn get_config(&mut self) -> Result<Option<JsonVal>, ApiError> {
+                let raw = make_loopback_12x12_config_json()
+                    .replace("[30.0, 30.0]", "[1.0]").replace("[80, 80]", "[80]");
+                Ok(Some(parse_json(&raw).unwrap()))
+            }
+            fn submit_kinds(&mut self, _: &[i32]) -> Result<(), ApiError> { Ok(()) }
+            fn get_day(&mut self) -> Result<Option<JsonVal>, ApiError> {
+                let end = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs_f64() + 0.32;
+                let raw = format!(r#"{{"day":0,"endsAt":{},"agents":[{{"pos":0,"fuel":500}},{{"pos":5,"fuel":500}},{{"pos":11,"fuel":500}}],"traffics":[]}}"#, end);
+                Ok(Some(parse_json(&raw).unwrap()))
+            }
+            fn submit_plan(&mut self, _: i32, _: &[Vec<i32>]) -> Result<JsonVal, ApiError> {
+                self.requests += 1;
+                if self.requests == 1 {
+                    thread::sleep(Duration::from_millis(160));
+                    if self.drop_ack {
+                        return Err(ApiError::Transport("lost first acknowledgement".to_string()));
+                    }
+                } else if self.drop_ack {
+                    return Err(ApiError::PlanRejected("retry rejected after lost acknowledgement".into()));
+                }
+                Ok(JsonVal::Num(self.requests as f64))
+            }
+            fn get_result(&mut self) -> Result<Option<JsonVal>, ApiError> { Ok(None) }
+        }
+        let report = run_live_match(&mut DelayedAck { requests: 0, drop_ack: false, mode: MatchMode::Live }, 0.21, 1, 0.11, 1, false).unwrap();
+        assert_eq!(report.days_completed, 1);
+        assert!(report.submissions_per_day[0] >= 1);
+        assert!(report.day_timings[0].optimize_ms >= 5.0);
+        let mut lost_ack = DelayedAck { requests: 0, drop_ack: true, mode: MatchMode::Live };
+        let report = run_live_match(&mut lost_ack, 0.30, 1, 0.02, 1, false).unwrap();
+        assert_eq!(lost_ack.requests, 1, "an unconfirmed seed must not be replaced by WAIT");
+        assert!(report.day_timings[0].uncertain_submission);
+
+        let mut practice = DelayedAck { requests: 0, drop_ack: true, mode: MatchMode::Practice };
+        let result = run_live_match(&mut practice, 0.30, 1, 0.02, 1, false);
+        assert!(matches!(result, Err(ApiError::Transport(s)) if s.contains("no self-paced submission was confirmed")));
+        assert_eq!(practice.requests, 2);
+    }
+
+    #[test]
+    fn plan_transport_stops_waiting_for_an_ack_at_the_request_deadline() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/", listener.local_addr().unwrap());
+        let (done, stop) = std::sync::mpsc::channel();
+        let pending = thread::spawn(move || {
+            let (_stream, _) = listener.accept().unwrap();
+            let _ = stop.recv_timeout(Duration::from_secs(1));
+        });
+        let start = Instant::now();
+        let reply = send_http_request_with_deadline("POST", &url, None, Some(b"[]"),
+            Some(start + Duration::from_millis(60)), Some(0));
+        let ran = start.elapsed();
+        let _ = done.send(());
+        pending.join().unwrap();
+        assert!(matches!(reply, Err(ApiError::Transport(_))));
+        assert!(ran < Duration::from_millis(400), "ACK wait lasted {:?}", ran);
+    }
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1896,7 +2180,9 @@ mod tests {
         });
 
         let mut jp_client = JpServerClient::new(&server.base_url(), "jp-secret-token", 5);
-        let report = run_live_match(&mut jp_client, 0.2, 10, 0.25, 2, false)
+        // This debug fixture tests the acknowledged upgrade path, with enough
+        // search time to reach it under the parallel test runner.
+        let report = run_live_match(&mut jp_client, 0.2, 10, 0.75, 2, false)
             .expect("JP two-phase loopback match must succeed");
 
         assert_eq!(report.days_completed, 2);

@@ -5,6 +5,7 @@ pub mod beam;
 pub mod cluster;
 pub mod gpu_mc;
 pub mod grid;
+pub mod hk_vrp;
 pub mod http_client;
 pub mod json;
 pub mod polish;

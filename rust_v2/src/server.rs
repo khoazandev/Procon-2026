@@ -21,7 +21,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::arena::TeamRuntimeState;
 use crate::grid::GridInfo;
@@ -58,9 +58,29 @@ struct Team {
     kinds: Vec<i32>,
     kinds_selected: bool,
     st: TeamRuntimeState,
-    pending: Option<FlatPlan>,
+    pending: Option<Submission>,
+    responses: Vec<Option<AcceptedResponse>>,
     days_submitted: i32,
     submissions: i32,
+    invalid_plans: i32,
+    late_plan_attempts: i32,
+}
+
+#[derive(Clone, Copy)]
+struct AcceptedResponse {
+    elapsed: Duration,
+    revision: i32,
+}
+
+struct Submission {
+    plan: FlatPlan,
+    response: AcceptedResponse,
+}
+
+#[derive(Clone, Copy)]
+struct DayStart {
+    instant: Instant,
+    unix: f64,
 }
 
 pub struct LocalMatch {
@@ -71,7 +91,7 @@ pub struct LocalMatch {
     bot_roles: Vec<i32>,
     tracker: TrafficTracker,
     day: usize,
-    day_started: Option<f64>,
+    day_started: Option<DayStart>,
     created_at: f64,
     kind_wait_sec: f64,
     day_stats: Vec<DayRoadStat>,
@@ -168,6 +188,19 @@ impl LocalMatch {
         self.kind_wait_sec = sec.max(0.0);
     }
 
+    pub fn reserve_client(&mut self, slot: usize, name: &str, token: &str) -> Result<(), String> {
+        if self.day_started.is_some() || token.is_empty()
+            || self.teams.iter().any(|t| t.token.as_deref() == Some(token))
+        {
+            return Err("client token is unavailable".into());
+        }
+        let team = self.teams.get_mut(slot).filter(|t| !t.bot && t.token.is_none())
+            .ok_or("client slot is unavailable")?;
+        team.name = name.to_string();
+        team.token = Some(token.to_string());
+        Ok(())
+    }
+
     pub fn n_days(&self) -> usize {
         self.cfg.day_steps.len()
     }
@@ -195,8 +228,11 @@ impl LocalMatch {
                 kinds_selected: bot,
                 st: TeamRuntimeState::new(&self.cfg),
                 pending: None,
+                responses: Vec::with_capacity(self.cfg.day_steps.len()),
                 days_submitted: 0,
                 submissions: 0,
+                invalid_plans: 0,
+                late_plan_attempts: 0,
             });
         }
         self.tracker = TrafficTracker::new(self.cfg.busy, self.cfg.jammed);
@@ -218,26 +254,39 @@ impl LocalMatch {
         if self.opts.self_paced || self.finished() {
             return None;
         }
-        Some(self.day_started? + self.cfg.day_seconds.get(self.day).copied().unwrap_or(30.0))
+        Some(self.day_started?.unix + self.day_seconds())
+    }
+
+    fn day_seconds(&self) -> f64 {
+        self.cfg.day_seconds.get(self.day).copied().unwrap_or(30.0)
     }
 
     /// The match clock starts on the first day request / submission, not at process start.
-    fn ensure_started(&mut self) {
+    fn ensure_started(&mut self, instant: Instant) {
         if self.day_started.is_none() {
-            self.day_started = Some(now_unix());
+            self.day_started = Some(DayStart {
+                instant,
+                unix: now_unix() - instant.elapsed().as_secs_f64(),
+            });
         }
     }
 
     /// Deadline mode: resolve every day whose `endsAt` has passed.
     pub fn tick(&mut self) {
-        while let Some(ea) = self.ends_at() {
-            if now_unix() < ea {
+        self.tick_at(Instant::now());
+    }
+
+    fn tick_at(&mut self, instant: Instant) {
+        while !self.opts.self_paced && !self.finished() {
+            let Some(start) = self.day_started else { break };
+            let seconds = self.day_seconds();
+            let Ok(span) = Duration::try_from_secs_f64(seconds) else { break };
+            let Some(end) = start.instant.checked_add(span) else { break };
+            if instant < end {
                 break;
             }
             self.resolve_day();
-            if let Some(s) = self.day_started.as_mut() {
-                *s = ea; // keep the schedule even if the ticker was late
-            }
+            self.day_started = Some(DayStart { instant: end, unix: start.unix + seconds });
         }
     }
 
@@ -295,34 +344,49 @@ impl LocalMatch {
         Ok(())
     }
 
-    fn submit(&mut self, ti: usize, day: Option<i32>, wire: &[Vec<i32>]) -> Result<i32, String> {
-        self.ensure_started();
-        self.tick();
+    fn submit(&mut self, ti: usize, day: Option<i32>, wire: &[Vec<i32>], received: Instant) -> Result<i32, String> {
+        self.ensure_started(received);
+        self.tick_at(received);
         if self.finished() {
+            self.teams[ti].late_plan_attempts += 1;
             return Err("match finished".to_string());
         }
         if let Some(d) = day {
             if d != self.day as i32 {
+                self.teams[ti].late_plan_attempts += 1;
                 return Err(format!("day {} is not open (current day {})", d, self.day));
             }
         }
+        let elapsed = received
+            .checked_duration_since(self.day_started.unwrap().instant)
+            .ok_or("request received before the current day opened")?;
         let (_, grid) = self.grid();
-        let plan = decode_wire_plan(&grid, &self.teams[ti].st.agent_cells, wire)?;
+        let plan = match decode_wire_plan(&grid, &self.teams[ti].st.agent_cells, wire) {
+            Ok(plan) => plan,
+            Err(err) => {
+                self.teams[ti].invalid_plans += 1;
+                return Err(err);
+            }
+        };
         let tr = self.sim(&grid, &self.teams[ti], &plan, true);
         if !tr.valid {
+            self.teams[ti].invalid_plans += 1;
             return Err(format!("invalid plan (sim error_code {})", tr.error_code));
         }
         let t = &mut self.teams[ti];
+        if t.pending.as_ref().is_some_and(|s| s.response.elapsed > elapsed) {
+            return Err("request received before the active revision".to_string());
+        }
         if t.pending.is_none() {
             t.days_submitted += 1;
         }
-        t.pending = Some(plan);
-        t.submissions += 1;
         self.revision += 1;
         let rev = self.revision;
+        t.pending = Some(Submission { plan, response: AcceptedResponse { elapsed, revision: rev } });
+        t.submissions += 1;
         if self.opts.self_paced && self.teams.iter().all(|t| t.bot || t.pending.is_some()) {
             self.resolve_day();
-            self.day_started = Some(now_unix());
+            self.day_started = Some(DayStart { instant: Instant::now(), unix: now_unix() });
         }
         Ok(rev)
     }
@@ -344,7 +408,7 @@ impl LocalMatch {
                     let c = &self.cfg;
                     seed_day_fast(c, &rs, &c.spot_stock, &t.st.match_chains, &t.kinds, &t.st.agent_cells, &t.st.agent_fuels, d1 as i32, style).plan
                 } else {
-                    t.pending.clone().unwrap_or_else(|| make_emergency_wait_plan(na, ds))
+                    t.pending.as_ref().map(|s| s.plan.clone()).unwrap_or_else(|| make_emergency_wait_plan(na, ds))
                 };
                 let tr = self.sim(&grid, t, &plan, true);
                 if tr.valid {
@@ -371,7 +435,7 @@ impl LocalMatch {
         });
         for (t, tr) in self.teams.iter_mut().zip(&traces) {
             t.st.apply_trace(na, tr);
-            t.pending = None;
+            t.responses.push(t.pending.take().map(|s| s.response));
         }
         let summary: Vec<String> = self
             .teams
@@ -430,9 +494,23 @@ impl LocalMatch {
         (t.st.match_chains.popcount(), t.st.daily_sum, t.st.udons)
     }
 
+    fn response_time(team: &Team) -> Option<Duration> {
+        if team.bot || team.responses.is_empty() {
+            return None;
+        }
+        team.responses.iter().try_fold(Duration::ZERO, |sum, response| {
+            Some(sum + response.as_ref()?.elapsed)
+        })
+    }
+
     pub fn result_json(&self) -> String {
         let mut order: Vec<&Team> = self.teams.iter().collect();
         order.sort_by_key(|t| std::cmp::Reverse(Self::score(t)));
+        for tied in order.chunk_by_mut(|a, b| Self::score(a) == Self::score(b)) {
+            if tied.iter().all(|t| Self::response_time(t).is_some()) {
+                tied.sort_by_key(|t| Self::response_time(t));
+            }
+        }
         let ranking = order.iter().map(|t| JsonVal::Str(t.id.to_string())).collect();
         let det = order
             .iter()
@@ -445,10 +523,18 @@ impl LocalMatch {
                         ("distinct_types", num(c)),
                         ("cumulative_daily_types", num(d)),
                         ("total_servings", num(u)),
-                        ("cumulative_response_time", num(0.0)),
+                        ("cumulative_response_time", Self::response_time(t).map_or(JsonVal::Null, |d| num(d.as_secs_f64()))),
+                        ("daily_responses", JsonVal::Arr(t.responses.iter().map(|r| {
+                            r.map_or(JsonVal::Null, |r| obj(vec![
+                                ("seconds", num(r.elapsed.as_secs_f64())),
+                                ("revision", num(r.revision)),
+                            ]))
+                        }).collect())),
                         ("missed_selection", JsonVal::Bool(!t.bot && !t.kinds_selected)),
                         ("days_submitted", num(t.days_submitted)),
                         ("revisions_submitted", num(t.submissions)),
+                        ("invalid_plans", num(t.invalid_plans)),
+                        ("late_plan_attempts", num(t.late_plan_attempts)),
                     ]),
                 )
             })
@@ -476,6 +562,10 @@ impl LocalMatch {
 
     /// Routes one request; returns (status, JSON body).
     pub fn route(&mut self, method: &str, target: &str, token: &str, body: &str) -> (u16, String) {
+        self.route_received(method, target, token, body, Instant::now(), None)
+    }
+
+    fn route_received(&mut self, method: &str, target: &str, token: &str, body: &str, received: Instant, intended_day: Option<i32>) -> (u16, String) {
         let path = target.split('?').next().unwrap_or("");
         let body_json = || parse_json(body).map_err(|e| (400u16, detail(format!("bad JSON: {}", e))));
         let game_id = format!("local-{}", self.opts.map_name);
@@ -524,12 +614,12 @@ impl LocalMatch {
                     Ok(i) => i,
                     Err(e) => return e,
                 };
-                self.route_team(ti, method, path, body)
+                self.route_team(ti, method, path, body, received, intended_day)
             }
         }
     }
 
-    fn route_team(&mut self, ti: usize, method: &str, path: &str, body: &str) -> (u16, String) {
+    fn route_team(&mut self, ti: usize, method: &str, path: &str, body: &str, received: Instant, intended_day: Option<i32>) -> (u16, String) {
         let bad = |e: String| (400u16, detail(e));
         match (method, path) {
             ("GET", "/api/game/config") | ("GET", "/api/game/board") | ("GET", "/setting") => (200, self.served_cfg.clone()),
@@ -555,8 +645,8 @@ impl LocalMatch {
                 {
                     return (409, detail("waiting for agent-types selection"));
                 }
-                self.ensure_started();
-                self.tick();
+                self.ensure_started(received);
+                self.tick_at(received);
                 if self.finished() {
                     (409, detail("match finished"))
                 } else {
@@ -566,13 +656,20 @@ impl LocalMatch {
             ("POST", "/api/game/actions") | ("POST", "/api/game/practice/actions") | ("POST", "/api/game/competitive/actions") | ("POST", "/") => {
                 let parsed = parse_json(body).map_err(|e| format!("bad JSON: {}", e)).and_then(|b| {
                     if path == "/" {
-                        Ok((None, parse_actions(Some(&b))?))
+                        Ok((intended_day, parse_actions(Some(&b))?))
                     } else {
                         let day = b.get("day").and_then(|d| d.as_i32()).ok_or("missing day")?;
                         Ok((Some(day), parse_actions(b.get("actions"))?))
                     }
                 });
-                match parsed.and_then(|(day, wire)| self.submit(ti, day, &wire)) {
+                let (day, wire) = match parsed {
+                    Ok(v) => v,
+                    Err(e) => {
+                        self.teams[ti].invalid_plans += 1;
+                        return bad(e);
+                    }
+                };
+                match self.submit(ti, day, &wire, received) {
                     Ok(rev) if path == "/" => (200, format!(r#"{{"revision":{}}}"#, rev)),
                     Ok(rev) => (200, format!(r#"{{"valid":true,"accepted":true,"revision":{}}}"#, rev)),
                     Err(e) => bad(e),
@@ -593,6 +690,43 @@ struct Req {
     target: String,
     token: String,
     body: String,
+    intended_day: Option<i32>,
+}
+
+struct QueuedRequest {
+    req: Req,
+    received: Instant,
+    response: std::sync::mpsc::Sender<(u16, String)>,
+}
+
+struct MatchIngress {
+    state: Arc<Mutex<LocalMatch>>,
+    pending: Mutex<Vec<QueuedRequest>>,
+}
+
+impl MatchIngress {
+    fn new(state: Arc<Mutex<LocalMatch>>) -> Self {
+        Self { state, pending: Mutex::new(Vec::new()) }
+    }
+
+    fn drive(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        let (ready, watermark) = {
+            let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
+            (std::mem::take(&mut *pending), Instant::now())
+        };
+        // New requests receive a timestamp at or after this watermark. Finish
+        // every earlier request before resolving days up to the watermark.
+        for event in ready {
+            let q = event.req;
+            let out = state.route_received(&q.method, &q.target, &q.token, &q.body, event.received, q.intended_day);
+            if state.opts.verbose {
+                eprintln!("[serve] {} {} -> {}", q.method, q.target, out.0);
+            }
+            let _ = event.response.send(out);
+        }
+        state.tick_at(watermark);
+    }
 }
 
 fn read_req(stream: &mut TcpStream) -> Option<Req> {
@@ -614,6 +748,7 @@ fn read_req(stream: &mut TcpStream) -> Option<Req> {
     let mut first = lines.next()?.split_whitespace();
     let (method, target) = (first.next()?.to_string(), first.next()?.to_string());
     let (mut len, mut token) = (0usize, String::new());
+    let mut intended_day = None;
     for l in lines {
         let Some((k, v)) = l.split_once(':') else { continue };
         let (k, v) = (k.trim(), v.trim());
@@ -623,6 +758,8 @@ fn read_req(stream: &mut TcpStream) -> Option<Req> {
             token = v.strip_prefix("Bearer ").unwrap_or(v).to_string();
         } else if k.eq_ignore_ascii_case("procon-token") {
             token = v.to_string();
+        } else if k.eq_ignore_ascii_case("X-Hexudon-Intended-Day") {
+            intended_day = v.parse().ok();
         }
     }
     if len > 8 << 20 {
@@ -637,19 +774,18 @@ fn read_req(stream: &mut TcpStream) -> Option<Req> {
         body.extend_from_slice(&chunk[..n]);
     }
     body.truncate(len);
-    Some(Req { method, target, token, body: String::from_utf8_lossy(&body).to_string() })
+    Some(Req { method, target, token, body: String::from_utf8_lossy(&body).to_string(), intended_day })
 }
 
-fn handle(mut stream: TcpStream, m: &Mutex<LocalMatch>) {
+fn handle(mut stream: TcpStream, ingress: &MatchIngress) {
     let Some(req) = read_req(&mut stream) else { return };
-    let (status, body) = {
-        let mut g = m.lock().unwrap_or_else(|p| p.into_inner());
-        let out = g.route(&req.method, &req.target, &req.token, &req.body);
-        if g.opts.verbose {
-            eprintln!("[serve] {} {} -> {}", req.method, req.target, out.0);
-        }
-        out
-    };
+    let (response, answer) = std::sync::mpsc::channel();
+    {
+        let mut pending = ingress.pending.lock().unwrap_or_else(|p| p.into_inner());
+        pending.push(QueuedRequest { req, received: Instant::now(), response });
+    }
+    ingress.drive();
+    let Ok((status, body)) = answer.recv() else { return };
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -705,14 +841,15 @@ pub fn spawn_server(listener: TcpListener, m: Arc<Mutex<LocalMatch>>) -> Result<
     let addr = listener.local_addr().map_err(|e| format!("local_addr: {}", e))?;
     let stop = Arc::new(AtomicBool::new(false));
     let stop_tick = Arc::clone(&stop);
-    let m_tick = Arc::clone(&m);
+    let ingress = Arc::new(MatchIngress::new(m));
+    let m_tick = Arc::clone(&ingress);
     let tick_h = thread::spawn(move || {
         while !stop_tick.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(50));
             if stop_tick.load(Ordering::SeqCst) {
                 break;
             }
-            m_tick.lock().unwrap_or_else(|p| p.into_inner()).tick();
+            m_tick.drive();
         }
     });
     let stop_acc = Arc::clone(&stop);
@@ -721,8 +858,8 @@ pub fn spawn_server(listener: TcpListener, m: Arc<Mutex<LocalMatch>>) -> Result<
             if stop_acc.load(Ordering::SeqCst) {
                 break;
             }
-            let m = Arc::clone(&m);
-            thread::spawn(move || handle(stream, &m));
+            let ingress = Arc::clone(&ingress);
+            thread::spawn(move || handle(stream, &ingress));
         }
     });
     Ok(ServerHandle {
@@ -735,15 +872,15 @@ pub fn spawn_server(listener: TcpListener, m: Arc<Mutex<LocalMatch>>) -> Result<
 
 /// Serves forever on `listener` (a ticker thread resolves deadline days).
 pub fn serve_on(listener: TcpListener, m: LocalMatch) {
-    let m = Arc::new(Mutex::new(m));
-    let tick = Arc::clone(&m);
+    let ingress = Arc::new(MatchIngress::new(Arc::new(Mutex::new(m))));
+    let tick = Arc::clone(&ingress);
     thread::spawn(move || loop {
         thread::sleep(Duration::from_millis(50));
-        tick.lock().unwrap_or_else(|p| p.into_inner()).tick();
+        tick.drive();
     });
     for stream in listener.incoming().flatten() {
-        let m = Arc::clone(&m);
-        thread::spawn(move || handle(stream, &m));
+        let ingress = Arc::clone(&ingress);
+        thread::spawn(move || handle(stream, &ingress));
     }
 }
 
@@ -796,6 +933,66 @@ mod tests {
         [0,0,1,0,0,0,0,1,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,1,0],[0,0,0,1,0,0,0,0,0,0,0,0],
         [0,0,0,0,0,0,1,0,0,2,0,0],[0,1,0,0,0,0,0,0,0,0,0,0],[0,0,0,0,0,0,0,0,0,0,0,3]]}
     }"#;
+
+    #[test]
+    fn last_valid_revision_classifies_a_tied_match() {
+        let mut m = LocalMatch::new(ServeOptions {
+            map_name: "timing".into(),
+            cfg_json: parse_json(CFG).unwrap(),
+            teams: 2,
+            bots: 0,
+            self_paced: false,
+            day_seconds: None,
+            verbose: false,
+        })
+        .unwrap();
+        let wait = r#"{"day":0,"actions":[[-60],[-60],[-60]]}"#;
+        let submit = |m: &mut LocalMatch, token, body| {
+            m.route("POST", "/api/game/actions", token, body).0
+        };
+        assert_eq!(submit(&mut m, "a", wait), 200);
+        assert_eq!(submit(&mut m, "b", wait), 200);
+        thread::sleep(Duration::from_millis(10));
+        assert_eq!(submit(&mut m, "a", wait), 200);
+        assert_eq!(submit(&mut m, "b", r#"{"day":0,"actions":[[-1],[],[]]}"#), 400);
+        assert_eq!(submit(&mut m, "b", r#"{"day":1,"actions":[[-60],[-60],[-60]]}"#), 400);
+
+        m.resolve_day();
+        let result = parse_json(&m.result_json()).unwrap();
+        let order = result.get("ranking").and_then(JsonVal::as_arr).unwrap();
+        assert_eq!(order[0].as_str(), Some("2"));
+        let detail = result.get("detail").unwrap();
+        let a = detail.get("1").unwrap();
+        let b = detail.get("2").unwrap();
+        let time = |team: &JsonVal| team.get("cumulative_response_time").unwrap().as_f64().unwrap();
+        assert!(time(a) - time(b) >= 0.009);
+        assert_eq!(b.get("revisions_submitted").and_then(JsonVal::as_i32), Some(1));
+        assert_eq!(b.get("invalid_plans").and_then(JsonVal::as_i32), Some(1));
+        assert_eq!(b.get("late_plan_attempts").and_then(JsonVal::as_i32), Some(1));
+    }
+
+    #[test]
+    fn queued_request_received_before_cutoff_is_applied_before_tick() {
+        let mut m = LocalMatch::new(ServeOptions {
+            map_name: "queued".into(), cfg_json: parse_json(CFG).unwrap(), teams: 1, bots: 0,
+            self_paced: false, day_seconds: Some(1.0), verbose: false,
+        }).unwrap();
+        let start = Instant::now() - Duration::from_millis(1_100);
+        m.ensure_started(start);
+        let state = Arc::new(Mutex::new(m));
+        let ingress = MatchIngress::new(Arc::clone(&state));
+        let (tx, rx) = std::sync::mpsc::channel();
+        ingress.pending.lock().unwrap().push(QueuedRequest {
+            req: Req { method: "POST".into(), target: "/api/game/actions".into(), token: "a".into(),
+                body: r#"{"day":0,"actions":[[-60],[-60],[-60]]}"#.into(), intended_day: None },
+            received: start + Duration::from_millis(750), response: tx,
+        });
+        ingress.drive();
+        assert_eq!(rx.recv().unwrap().0, 200);
+        let m = state.lock().unwrap();
+        assert_eq!(m.day, 1);
+        assert_eq!(m.teams[0].responses[0].unwrap().elapsed, Duration::from_millis(750));
+    }
 
     #[test]
     fn test_local_server_vn_practice_e2e_with_bot() {

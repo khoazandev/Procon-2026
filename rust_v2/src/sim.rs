@@ -19,6 +19,17 @@ impl Default for FlatPlan {
     }
 }
 
+impl FlatPlan {
+    #[inline]
+    pub fn copy_active_from(&mut self, src: &Self) {
+        self.offsets = src.offsets;
+        let tl = src.total_len.min(self.kinds.len()).min(src.kinds.len());
+        self.total_len = tl;
+        self.kinds[..tl].copy_from_slice(&src.kinds[..tl]);
+        self.vals[..tl].copy_from_slice(&src.vals[..tl]);
+    }
+}
+
 #[derive(Clone)]
 pub struct SimEvalOut {
     pub valid: i32,

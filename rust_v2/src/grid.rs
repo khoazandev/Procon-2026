@@ -5,7 +5,7 @@ pub const MAX_SPOTS: usize = 256;
 pub const MAX_CHAINS: usize = 256;
 pub const MAX_ACT_PER_AGENT: usize = 1024;
 pub const ACT_SAFE_CAP: usize = 1008;
-pub const MAX_FRONT: usize = 24;
+pub const MAX_FRONT: usize = 64;
 
 pub const EVEN_DX: [i32; 6] = [0, 1, 1, 1, 0, -1];
 pub const EVEN_DY: [i32; 6] = [-1, -1, 0, 1, 1, 0];
@@ -202,6 +202,174 @@ struct HeapItem {
     node: usize,
 }
 
+pub(crate) fn sssp_edge_weights(
+    grid: &GridInfo,
+    mode: i32,
+    road_pen: &[u64; MAX_CELLS],
+    spot_bonus: &[u64; MAX_CELLS],
+) -> Vec<[u64; 6]> {
+    (0..grid.n).map(|u| {
+        std::array::from_fn(|dir| {
+            let v = grid.neigh[u][dir];
+            if v < 0 {
+                return 0;
+            }
+            sssp_edge_weight(grid, u, v as usize, mode, road_pen, spot_bonus)
+        })
+    }).collect()
+}
+
+#[inline(always)]
+fn sssp_edge_weight(
+    grid: &GridInfo,
+    u: usize,
+    v: usize,
+    mode: i32,
+    road_pen: &[u64; MAX_CELLS],
+    spot_bonus: &[u64; MAX_CELLS],
+) -> u64 {
+    let sc = grid.step_cost[u] as u64;
+    let fc = grid.fuel_cost[u] as u64;
+    let road = grid.is_road[v] as u64;
+    let penalty = road_pen[v];
+    let bonus = spot_bonus[v];
+    match mode {
+        0 => (sc * 10_000 + fc * 25 + road * 8 + penalty.min(3_200) / 4)
+            .saturating_sub(bonus).max(1),
+        1 => {
+            let eco_pen = if penalty >= 30_000 {
+                penalty * 2
+            } else {
+                penalty.min(3_200) / 4
+            };
+            (fc * 1_000_000 + sc * 10_000 + road * 8 + eco_pen)
+                .saturating_sub(bonus)
+                .max(1)
+        }
+        2 => {
+            let tk_pen = if penalty >= 90_000 {
+                45_000
+            } else if penalty >= 30_000 {
+                14_000
+            } else {
+                penalty.min(3_000)
+            };
+            (sc * 10_000 + road * 250 + tk_pen).max(1)
+        }
+        3 => (sc * 10_000 + fc * 3_500 + road * 12 + penalty).saturating_sub(bonus).max(1),
+        _ => (sc * 10_000 + fc * 11_500 + road * 600 + penalty * 2).saturating_sub(bonus).max(1),
+    }
+}
+
+pub(crate) struct SsspScratch {
+    distances: Vec<u64>,
+    heap: Vec<HeapItem>,
+}
+
+impl SsspScratch {
+    pub(crate) fn new(n: usize) -> Self {
+        Self {
+            distances: vec![u64::MAX; n],
+            heap: vec![HeapItem { dist: 0, node: 0 }; (n * 6).max(1)],
+        }
+    }
+
+    pub(crate) fn compute_weighted(
+        &mut self,
+        grid: &GridInfo,
+        src: usize,
+        weights: &[[u64; 6]],
+        steps: &mut [i32],
+        fuel: &mut [i32],
+        first_dir: &mut [i8],
+    ) {
+        self.compute(grid, src, |u, dir, _| weights[u][dir], steps, fuel, first_dir);
+    }
+
+    fn compute(
+        &mut self,
+        g: &GridInfo,
+        src: usize,
+        edge_weight: impl Fn(usize, usize, usize) -> u64,
+        out_steps: &mut [i32],
+        out_fuel: &mut [i32],
+        out_first_dir: &mut [i8],
+    ) {
+        out_steps[..g.n].fill(INF_DIST);
+        out_fuel[..g.n].fill(INF_DIST);
+        out_first_dir[..g.n].fill(-1);
+        if g.is_pond[src] != 0 {
+            return;
+        }
+        let dist_k = &mut self.distances;
+        dist_k.fill(u64::MAX);
+        dist_k[src] = 0;
+        out_steps[src] = 0;
+        out_fuel[src] = 0;
+
+        let heap = &mut self.heap;
+        heap[0] = HeapItem { dist: 0, node: src };
+        let mut hsz = 1;
+
+        while hsz > 0 {
+            let top = heap[0];
+            hsz -= 1;
+            if hsz > 0 {
+                let last = heap[hsz];
+                let mut idx = 0;
+                loop {
+                    let l = (idx << 1) + 1;
+                    if l >= hsz {
+                        break;
+                    }
+                    let r = l + 1;
+                    let sm = if r < hsz && heap[r].dist < heap[l].dist { r } else { l };
+                    if last.dist <= heap[sm].dist {
+                        break;
+                    }
+                    heap[idx] = heap[sm];
+                    idx = sm;
+                }
+                heap[idx] = last;
+            }
+
+            let u = top.node;
+            if top.dist > dist_k[u] {
+                continue;
+            }
+            let ns = out_steps[u] + i32::from(g.step_cost[u]);
+            let nf = out_fuel[u] + i32::from(g.fuel_cost[u]);
+            for (d, &v_i) in g.neigh[u].iter().enumerate() {
+                if v_i < 0 {
+                    continue;
+                }
+                let v = v_i as usize;
+                let nd = top.dist + edge_weight(u, d, v);
+                if nd < dist_k[v]
+                    || (nd == dist_k[v]
+                        && (ns < out_steps[v] || (ns == out_steps[v] && nf < out_fuel[v])))
+                {
+                    dist_k[v] = nd;
+                    out_steps[v] = ns;
+                    out_fuel[v] = nf;
+                    out_first_dir[v] = if u == src { d as i8 } else { out_first_dir[u] };
+                    let mut idx = hsz;
+                    hsz += 1;
+                    while idx > 0 {
+                        let p = (idx - 1) >> 1;
+                        if heap[p].dist <= nd {
+                            break;
+                        }
+                        heap[idx] = heap[p];
+                        idx = p;
+                    }
+                    heap[idx] = HeapItem { dist: nd, node: v };
+                }
+            }
+        }
+    }
+}
+
 pub fn compute_sssp_mode(
     g: &GridInfo,
     src: usize,
@@ -212,113 +380,169 @@ pub fn compute_sssp_mode(
     out_fuel: &mut [i32],
     out_first_dir: &mut [i8],
 ) {
-    let n = g.n;
-    let mut dist_k = [u64::MAX; MAX_CELLS];
-    for i in 0..n {
-        out_steps[i] = INF_DIST;
-        out_fuel[i] = INF_DIST;
-        out_first_dir[i] = -1;
+    SsspScratch::new(g.n).compute(
+        g, src, |u, _, v| sssp_edge_weight(g, u, v, mode_kind, road_pen, spot_bonus),
+        out_steps, out_fuel, out_first_dir,
+    );
+}
+
+pub fn build_base_chain_dist(
+    w: i32,
+    h: i32,
+    terrain: &[i32],
+    num_chains: usize,
+    num_spots: usize,
+    spot_cell: &[i32],
+    spot_chain: &[i32],
+) -> Vec<u8> {
+    let n = (w * h).max(0) as usize;
+    if n == 0 || n > MAX_CELLS || num_chains == 0 || terrain.len() < n {
+        return Vec::new();
     }
-    if g.is_pond[src] != 0 {
-        return;
-    }
-    dist_k[src] = 0;
-    out_steps[src] = 0;
-    out_fuel[src] = 0;
-
-    let mut heap = [HeapItem { dist: 0, node: 0 }; MAX_CELLS * 6];
-    heap[0] = HeapItem { dist: 0, node: src };
-    let mut hsz: usize = 1;
-
-    while hsz > 0 {
-        let top = heap[0];
-        hsz -= 1;
-        if hsz > 0 {
-            let last = heap[hsz];
-            let mut idx = 0usize;
-            loop {
-                let l = (idx << 1) + 1;
-                if l >= hsz {
-                    break;
-                }
-                let r = l + 1;
-                let sm = if r < hsz && heap[r].dist < heap[l].dist { r } else { l };
-                if last.dist <= heap[sm].dist {
-                    break;
-                }
-                heap[idx] = heap[sm];
-                idx = sm;
-            }
-            heap[idx] = last;
-        }
-
-        let u = top.node;
-        if top.dist > dist_k[u] {
-            continue;
-        }
-        let sc = g.step_cost[u] as u64;
-        let fc = g.fuel_cost[u] as u64;
-        let ns = out_steps[u] + sc as i32;
-        let nf = out_fuel[u] + fc as i32;
-
-        for d in 0..6 {
-            let v_i = g.neigh[u][d];
-            if v_i < 0 {
-                continue;
-            }
-            let v = v_i as usize;
-            let rd_v = g.is_road[v] as u64;
-            let pen_v = road_pen[v];
-            let sb_v = spot_bonus[v];
-
-            let ew = match mode_kind {
-                // 0: Pure Fast patrol (strict min-steps + tiny jam tie-breaker so tight days never lose reachability)
-                0 => (sc * 10_000 + fc * 25 + rd_v * 8 + pen_v.min(3_200) / 4)
-                    .saturating_sub(sb_v)
-                    .max(1),
-                // 1: Pure Min-Fuel patrol
-                1 => (fc * 1_000_000 + sc * 10_000 + rd_v * 8 + pen_v.min(3_200) / 4)
-                    .saturating_sub(sb_v)
-                    .max(1),
-                // 2: Tanker (0 fuel, prefers PLAIN 2s over CONGESTED ROAD 2s without sacrificing min-step reachability)
-                2 => (sc * 10_000 + rd_v * 250 + pen_v.min(3_000)).max(1),
-                // 3: Balanced / Jam-Avoiding patrol (uses SMOOTH ROAD, detours around about-to-jam roads)
-                3 => (sc * 10_000 + fc * 3_500 + rd_v * 12 + pen_v)
-                    .saturating_sub(sb_v)
-                    .max(1),
-                // 4: Off-road / Semi-Eco patrol (prefers PLAIN 2s/1f over SMOOTH ROAD 1s/2f)
-                _ => (sc * 10_000 + fc * 11_500 + rd_v * 600 + pen_v * 2)
-                    .saturating_sub(sb_v)
-                    .max(1),
+    let mut neigh = [[-1i32; 6]; MAX_CELLS];
+    let mut base_sc = [0u8; MAX_CELLS];
+    for y in 0..h {
+        let (dx, dy) = if (y & 1) != 0 {
+            (&ODD_DX, &ODD_DY)
+        } else {
+            (&EVEN_DX, &EVEN_DY)
+        };
+        for x in 0..w {
+            let id = (y * w + x) as usize;
+            let t = terrain[id];
+            base_sc[id] = match t {
+                0 => 2,
+                1 => 3,
+                3 => 2,
+                _ => 0,
             };
-            let nd = top.dist + ew;
-            if nd < dist_k[v]
-                || (nd == dist_k[v]
-                    && (ns < out_steps[v] || (ns == out_steps[v] && nf < out_fuel[v])))
-            {
-                dist_k[v] = nd;
-                out_steps[v] = ns;
-                out_fuel[v] = nf;
-                out_first_dir[v] = if u == src { d as i8 } else { out_first_dir[u] };
-                let mut idx = hsz;
-                hsz += 1;
-                while idx > 0 {
-                    let p = (idx - 1) >> 1;
-                    if heap[p].dist <= nd {
+            if t != 2 {
+                for d in 0..6 {
+                    let nx = x + dx[d];
+                    let ny = y + dy[d];
+                    if nx >= 0 && nx < w && ny >= 0 && ny < h {
+                        let nid = (ny * w + nx) as usize;
+                        if terrain[nid] != 2 {
+                            neigh[id][d] = nid as i32;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = vec![255u8; n * num_chains];
+    let mut heap = [HeapItem { dist: 0, node: 0 }; MAX_CELLS * 8];
+    let ns_lim = num_spots.min(spot_cell.len()).min(spot_chain.len());
+
+    for ch in 0..num_chains {
+        let mut hsz = 0usize;
+        for s in 0..ns_lim {
+            if spot_chain[s] == ch as i32 {
+                let sc = spot_cell[s];
+                if sc >= 0 && (sc as usize) < n && terrain[sc as usize] != 2 {
+                    let u = sc as usize;
+                    if out[u * num_chains + ch] > 0 {
+                        out[u * num_chains + ch] = 0;
+                        heap[hsz] = HeapItem { dist: 0, node: u };
+                        hsz += 1;
+                    }
+                }
+            }
+        }
+        while hsz > 0 {
+            let top = heap[0];
+            hsz -= 1;
+            if hsz > 0 {
+                let last = heap[hsz];
+                let mut idx = 0usize;
+                loop {
+                    let l = (idx << 1) + 1;
+                    if l >= hsz {
                         break;
                     }
-                    heap[idx] = heap[p];
-                    idx = p;
+                    let r = l + 1;
+                    let sm = if r < hsz && heap[r].dist < heap[l].dist { r } else { l };
+                    if last.dist <= heap[sm].dist {
+                        break;
+                    }
+                    heap[idx] = heap[sm];
+                    idx = sm;
                 }
-                heap[idx] = HeapItem { dist: nd, node: v };
+                heap[idx] = last;
+            }
+            let v = top.node;
+            let cur_d = out[v * num_chains + ch] as u64;
+            if top.dist > cur_d {
+                continue;
+            }
+            for d in 0..6 {
+                let u_i = neigh[v][d];
+                if u_i < 0 {
+                    continue;
+                }
+                let u = u_i as usize;
+                let step_u = base_sc[u] as u64;
+                if step_u == 0 {
+                    continue;
+                }
+                let nd = (cur_d + step_u).min(250);
+                let cell_idx = u * num_chains + ch;
+                if (nd as u8) < out[cell_idx] {
+                    out[cell_idx] = nd as u8;
+                    let mut idx = hsz;
+                    hsz += 1;
+                    while idx > 0 {
+                        let p = (idx - 1) >> 1;
+                        if heap[p].dist <= nd {
+                            break;
+                        }
+                        heap[idx] = heap[p];
+                        idx = p;
+                    }
+                    heap[idx] = HeapItem { dist: nd, node: u };
+                }
             }
         }
     }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weighted_paths_preserve_steps_fuel_and_first_directions() {
+        let mut terrain = [0; 80];
+        let mut traffic = [0; 80];
+        let mut penalties = [0; MAX_CELLS];
+        let mut bonuses = [0; MAX_CELLS];
+        for i in 0..terrain.len() {
+            terrain[i] = (i * 13 / 7 % 4) as i32;
+            traffic[i] = (i % 3) as i32;
+            penalties[i] = ((i * 197) % 26000) as u64;
+            bonuses[i] = ((i * 123) % 511) as u64;
+        }
+        let grid = GridInfo::new(10, 8, &terrain, &traffic);
+        let mut checksum = 0xcbf29ce484222325u64;
+        let mut steps = [0; 80];
+        let mut fuel = [0; 80];
+        let mut dirs = [0; 80];
+        let mut scratch = SsspScratch::new(grid.n);
+        for mode in 0..5 {
+            let weights = sssp_edge_weights(&grid, mode, &penalties, &bonuses);
+            for source in 0..80 {
+                scratch.compute_weighted(&grid, source, &weights, &mut steps, &mut fuel, &mut dirs);
+                for ((s, f), d) in steps.iter().zip(fuel).zip(dirs) {
+                    for value in [i64::from(*s), i64::from(f), i64::from(d)] {
+                        checksum = (checksum ^ value as u64).wrapping_mul(0x100000001b3);
+                    }
+                }
+            }
+        }
+        assert_eq!(checksum, 17_359_670_977_018_148_567);
+    }
 
     #[test]
     fn test_direction_between_cells_even_and_odd_rows() {
