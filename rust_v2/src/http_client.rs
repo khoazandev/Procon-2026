@@ -10,7 +10,6 @@ use crate::grid::{BitMask256, GridInfo, MAX_CELLS};
 use crate::json::{parse_json, to_json_string, JsonVal};
 use crate::polish::score_config_plan;
 use crate::repr::CrowdStateHistory;
-use crate::roles::allocate_fleet_roles;
 use crate::seeder::{seed_day_fast, TacticalStyle};
 use crate::sim::{simulate_day_trace, FlatPlan};
 use crate::solver::{solve_day_matheuristic, MatheuristicOptions};
@@ -72,6 +71,10 @@ pub struct LiveMatchReport {
     pub daily_chains_sum: i32,
     pub total_udons: i32,
     pub day_timings: Vec<LiveDayTiming>,
+    pub role_alloc_ms: f64,
+    pub role_select_ms: Option<f64>,
+    pub role_accepted: bool,
+    pub roles: Vec<i32>,
 }
 
 #[derive(Clone, Debug)]
@@ -1035,13 +1038,20 @@ pub(crate) fn submit_with_retry(
 fn submit_kinds_with_retry(
     api: &mut dyn MatchServerApi,
     kinds: &[i32],
-    budget: Duration,
+    hard_deadline: Instant,
     verbose: bool,
 ) -> Result<(), ApiError> {
-    let deadline = Instant::now() + budget;
-    let mut delay_ms = 200u64;
+    let mut delay_ms = 150u64;
+    let mut previous_error = None;
     loop {
-        match api.submit_kinds(kinds) {
+        if Instant::now().max(api.next_plan_request_at()) >= hard_deadline {
+            return Err(previous_error.unwrap_or(ApiError::SubmissionWindowClosed));
+        }
+        let attempt_dl = hard_deadline.min(Instant::now() + Duration::from_millis(1500));
+        api.set_plan_deadline(Some(attempt_dl));
+        let res = api.submit_kinds(kinds);
+        api.set_plan_deadline(None);
+        match res {
             Ok(()) => return Ok(()),
             Err(ApiError::PlanRejected(msg)) => {
                 if verbose {
@@ -1054,9 +1064,10 @@ fn submit_kinds_with_retry(
                     eprintln!("[live] submit_kinds transient error: {}", err);
                 }
                 let wait_dur = Duration::from_millis(delay_ms);
-                if Instant::now() + wait_dur >= deadline {
+                if Instant::now() + wait_dur >= hard_deadline {
                     return Err(err);
                 }
+                previous_error = Some(err);
                 thread::sleep(wait_dur);
                 delay_ms = (delay_ms * 2).min(2000);
             }
@@ -1113,9 +1124,16 @@ pub fn run_live_match_with_cluster(
     // 1. Poll match configuration
     let mut cfg_backoff_ms = 200u64;
     let mut cfg_err_streak = 0usize;
-    let cfg_json = loop {
+    let (cfg_json, cfg_received_at, cfg_received_unix) = loop {
         match api.get_config() {
-            Ok(Some(v)) => break v,
+            Ok(Some(v)) => {
+                let recv_at = Instant::now();
+                let recv_unix = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs_f64())
+                    .unwrap_or(0.0);
+                break (v, recv_at, recv_unix);
+            }
             Ok(None) => {
                 cfg_err_streak = 0;
                 cfg_backoff_ms = 200;
@@ -1138,15 +1156,80 @@ pub fn run_live_match_with_cluster(
 
     let cfg = parse_match_config(&cfg_json).map_err(ApiError::Parse)?;
     let mut crowd_hist = CrowdStateHistory::new();
-    let kinds = allocate_fleet_roles(&cfg, 350.0);
+    let role_window_sec = if api.mode() != MatchMode::Live {
+        5.0
+    } else if cfg.starts_at.is_finite()
+        && cfg.starts_at > cfg_received_unix
+        && cfg.starts_at - cfg_received_unix <= 3600.0
+    {
+        cfg.starts_at - cfg_received_unix
+    } else if cfg.starts_at.is_finite()
+        && cfg.starts_at > 0.0
+        && cfg_received_unix >= cfg.starts_at
+        && cfg_received_unix - cfg.starts_at < 5.0
+    {
+        (5.0 - (cfg_received_unix - cfg.starts_at)).max(0.0)
+    } else {
+        cfg.day_seconds.first().copied().unwrap_or(5.0).clamp(0.5, 5.0)
+    };
+    let role_window_deadline = cfg_received_at + Duration::from_secs_f64(role_window_sec);
+    let pacing_ms = api
+        .next_plan_request_at()
+        .saturating_duration_since(Instant::now())
+        .as_secs_f64()
+        * 1000.0;
+    let post_reserve_ms = (pacing_ms + 1_350.0).max(role_window_sec * 1000.0 * 0.32);
+    let rem_window_ms = role_window_deadline
+        .saturating_duration_since(Instant::now())
+        .as_secs_f64()
+        * 1000.0;
+    let max_online_alloc_ms = if role_window_sec >= 4.0 {
+        1_650.0
+    } else {
+        850.0
+    };
+    let alloc_budget_ms = (rem_window_ms - post_reserve_ms)
+        .max(0.0)
+        .min(max_online_alloc_ms);
+    let fast_roles = std::env::var_os("HEXUDON_ONLINE_FAST_ROLES")
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        || alloc_budget_ms < 40.0;
+    let alloc_deadline = if fast_roles && rem_window_ms >= 100.0 {
+        (Instant::now() + Duration::from_millis(25)).min(role_window_deadline)
+    } else {
+        Instant::now() + Duration::from_secs_f64(alloc_budget_ms / 1000.0)
+    };
+    let alloc_t0 = Instant::now();
+    let kinds = crate::roles::allocate_fleet_roles_online(
+        &cfg,
+        alloc_deadline,
+        threads.max(1),
+        fast_roles,
+    );
+    let role_alloc_ms = alloc_t0.elapsed().as_secs_f64() * 1000.0;
     if let Some(cmd) = commander {
         cmd.broadcast_match_init(match_epoch, &to_json_string(&cfg_json), &kinds);
     }
-    if let Err(e) = submit_kinds_with_retry(api, &kinds, Duration::from_secs(5), verbose) {
-        if verbose {
-            eprintln!("[live] submit_kinds skipped/failed: {}", e);
-        }
-    }
+    let submit_dl = role_window_deadline.max(Instant::now() + Duration::from_millis(250));
+    let (role_accepted, role_select_ms) =
+        match submit_kinds_with_retry(api, &kinds, submit_dl, verbose) {
+            Ok(()) => {
+                let sel_ms = cfg_received_at.elapsed().as_secs_f64() * 1000.0;
+                if verbose {
+                    eprintln!(
+                        "[live] roles {:?} accepted (alloc={:.1}ms, select={:.1}ms)",
+                        kinds, role_alloc_ms, sel_ms
+                    );
+                }
+                (true, Some(sel_ms))
+            }
+            Err(e) => {
+                if verbose {
+                    eprintln!("[live] submit_kinds skipped/failed: {}", e);
+                }
+                (false, None)
+            }
+        };
 
     let n_days = cfg.day_steps.len();
     let na = cfg.num_agents;
@@ -1655,6 +1738,10 @@ pub fn run_live_match_with_cluster(
         daily_chains_sum,
         total_udons,
         day_timings,
+        role_alloc_ms,
+        role_select_ms,
+        role_accepted,
+        roles: kinds,
     })
 }
 
@@ -2610,5 +2697,214 @@ mod tests {
         assert!(report.mismatches.is_empty());
         assert_eq!(report.unique_chains, 10);
         assert!(report.daily_chains_sum > 0);
+    }
+
+    #[test]
+    fn test_online_role_selection_tight_starts_at_window_retries_transient_agent_error() {
+        let mut base_cfg_val = parse_json(&make_loopback_12x12_config_json()).unwrap();
+        if let JsonVal::Obj(ref mut pairs) = base_cfg_val {
+            pairs.push((
+                "daySeconds".into(),
+                JsonVal::Arr(vec![JsonVal::Num(1.2)]),
+            ));
+            pairs.push(("daySteps".into(), JsonVal::Arr(vec![JsonVal::Num(60.0)])));
+            pairs.push(("fuelLimits".into(), JsonVal::Num(40.0)));
+        }
+        let cfg = parse_match_config(&base_cfg_val).unwrap();
+
+        struct TightRoleState {
+            base_cfg_val: JsonVal,
+            cfg: MatchConfig,
+            agent_posts: usize,
+            kinds: Vec<i32>,
+            day_done: bool,
+        }
+
+        let state = Arc::new(Mutex::new(TightRoleState {
+            base_cfg_val,
+            cfg: cfg.clone(),
+            agent_posts: 0,
+            kinds: vec![0; cfg.num_agents],
+            day_done: false,
+        }));
+
+        let st_bg = Arc::clone(&state);
+        let server = LoopbackServer::spawn(move |req, stream| {
+            let mut st = st_bg.lock().unwrap();
+            match (req.method.as_str(), req.target.as_str()) {
+                ("GET", "/setting") => {
+                    let now_u = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs_f64();
+                    let mut v = st.base_cfg_val.clone();
+                    if let JsonVal::Obj(ref mut pairs) = v {
+                        pairs.push(("startsAt".into(), JsonVal::Num(now_u + 1.8)));
+                    }
+                    write_mock_resp(stream, 200, "OK", &to_json_string(&v), false);
+                }
+                ("POST", "/agent") => {
+                    st.agent_posts += 1;
+                    if st.agent_posts == 1 {
+                        write_mock_resp(
+                            stream,
+                            503,
+                            "Service Unavailable",
+                            r#"{"error":"transient"}"#,
+                            false,
+                        );
+                    } else {
+                        let parsed = parse_json(&req.body).expect("valid kinds");
+                        let arr = parsed.as_arr().unwrap();
+                        st.kinds = arr.iter().map(|x| x.as_i32().unwrap()).collect();
+                        write_mock_resp(stream, 200, "OK", r#"{"ok":true}"#, false);
+                    }
+                }
+                ("GET", "/") => {
+                    let end = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs_f64()
+                        + 0.45;
+                    let day_num = if st.day_done { 1 } else { 0 };
+                    let agents: Vec<JsonVal> = (0..st.cfg.num_agents)
+                        .map(|a| {
+                            JsonVal::Obj(vec![
+                                ("pos".into(), JsonVal::Num(st.cfg.agent_starts[a] as f64)),
+                                ("fuel".into(), JsonVal::Num(st.cfg.fuel_limit as f64)),
+                                ("kind".into(), JsonVal::Num(st.kinds[a] as f64)),
+                            ])
+                        })
+                        .collect();
+                    let root = JsonVal::Obj(vec![
+                        ("day".into(), JsonVal::Num(day_num as f64)),
+                        ("endsAt".into(), JsonVal::Num(end)),
+                        ("agents".into(), JsonVal::Arr(agents)),
+                        ("traffics".into(), JsonVal::Arr(Vec::new())),
+                    ]);
+                    write_mock_resp(stream, 200, "OK", &to_json_string(&root), false);
+                }
+                ("POST", "/") => {
+                    st.day_done = true;
+                    write_mock_resp(stream, 200, "OK", r#"{"revision":1}"#, false);
+                }
+                _ => write_mock_resp(stream, 404, "Not Found", r#"{}"#, false),
+            }
+        });
+
+        let mut jp_client = JpServerClient::new(&server.base_url(), "tok", 10);
+        let rep = run_live_match(&mut jp_client, 0.15, 10, 0.10, 1, false)
+            .expect("JP live match under tight startsAt window must succeed");
+        let st = state.lock().unwrap();
+        assert_eq!(st.agent_posts, 2, "must retry once after transient 503 on /agent");
+        assert!(rep.role_accepted);
+        assert!(rep.role_alloc_ms >= 0.0);
+        assert!(rep.role_select_ms.is_some());
+        assert!(
+            rep.role_select_ms.unwrap() < 1800.0,
+            "role selection must complete within 1.8s startsAt window, got {:?}",
+            rep.role_select_ms
+        );
+        assert_eq!(rep.roles.len(), cfg.num_agents);
+        assert_eq!(rep.days_completed, 1);
+    }
+
+    #[test]
+    fn test_online_role_selection_low_remaining_time_falls_back_fast_and_preserves_post_budget() {
+        let mut base_cfg_val = parse_json(&make_loopback_12x12_config_json()).unwrap();
+        if let JsonVal::Obj(ref mut pairs) = base_cfg_val {
+            pairs.push((
+                "daySeconds".into(),
+                JsonVal::Arr(vec![JsonVal::Num(1.2)]),
+            ));
+            pairs.push(("daySteps".into(), JsonVal::Arr(vec![JsonVal::Num(60.0)])));
+            pairs.push(("fuelLimits".into(), JsonVal::Num(40.0)));
+        }
+        let cfg = parse_match_config(&base_cfg_val).unwrap();
+
+        struct LowTimeState {
+            base_cfg_val: JsonVal,
+            cfg: MatchConfig,
+            kinds: Vec<i32>,
+            day_done: bool,
+        }
+
+        let state = Arc::new(Mutex::new(LowTimeState {
+            base_cfg_val,
+            cfg: cfg.clone(),
+            kinds: vec![0; cfg.num_agents],
+            day_done: false,
+        }));
+
+        let st_bg = Arc::clone(&state);
+        let server = LoopbackServer::spawn(move |req, stream| {
+            let mut st = st_bg.lock().unwrap();
+            match (req.method.as_str(), req.target.as_str()) {
+                ("GET", "/setting") => {
+                    let now_u = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs_f64();
+                    let mut v = st.base_cfg_val.clone();
+                    if let JsonVal::Obj(ref mut pairs) = v {
+                        pairs.push(("startsAt".into(), JsonVal::Num(now_u + 0.55)));
+                    }
+                    write_mock_resp(stream, 200, "OK", &to_json_string(&v), false);
+                }
+                ("POST", "/agent") => {
+                    let parsed = parse_json(&req.body).expect("valid kinds");
+                    let arr = parsed.as_arr().unwrap();
+                    st.kinds = arr.iter().map(|x| x.as_i32().unwrap()).collect();
+                    write_mock_resp(stream, 200, "OK", r#"{"ok":true}"#, false);
+                }
+                ("GET", "/") => {
+                    let end = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_secs_f64()
+                        + 0.45;
+                    let day_num = if st.day_done { 1 } else { 0 };
+                    let agents: Vec<JsonVal> = (0..st.cfg.num_agents)
+                        .map(|a| {
+                            JsonVal::Obj(vec![
+                                ("pos".into(), JsonVal::Num(st.cfg.agent_starts[a] as f64)),
+                                ("fuel".into(), JsonVal::Num(st.cfg.fuel_limit as f64)),
+                                ("kind".into(), JsonVal::Num(st.kinds[a] as f64)),
+                            ])
+                        })
+                        .collect();
+                    let root = JsonVal::Obj(vec![
+                        ("day".into(), JsonVal::Num(day_num as f64)),
+                        ("endsAt".into(), JsonVal::Num(end)),
+                        ("agents".into(), JsonVal::Arr(agents)),
+                        ("traffics".into(), JsonVal::Arr(Vec::new())),
+                    ]);
+                    write_mock_resp(stream, 200, "OK", &to_json_string(&root), false);
+                }
+                ("POST", "/") => {
+                    st.day_done = true;
+                    write_mock_resp(stream, 200, "OK", r#"{"revision":1}"#, false);
+                }
+                _ => write_mock_resp(stream, 404, "Not Found", r#"{}"#, false),
+            }
+        });
+
+        let mut jp_client = JpServerClient::new(&server.base_url(), "tok", 10);
+        let rep = run_live_match(&mut jp_client, 0.15, 10, 0.10, 1, false)
+            .expect("JP live match under 0.55s low-time role window must succeed");
+        assert!(rep.role_accepted);
+        assert!(
+            rep.role_alloc_ms < 35.0,
+            "low-time heuristic fallback should stay under 35ms, got {:.2}ms",
+            rep.role_alloc_ms
+        );
+        assert!(
+            rep.role_select_ms.is_some_and(|ms| ms < 550.0),
+            "role selection must complete within 0.55s window, got {:?}",
+            rep.role_select_ms
+        );
+        assert_eq!(rep.roles.len(), cfg.num_agents);
+        assert!(rep.roles.iter().all(|&r| r == 0 || r == 1));
+        assert_eq!(rep.days_completed, 1);
     }
 }

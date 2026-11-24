@@ -311,7 +311,7 @@ pub(crate) fn run_multi_team_arena_with_detail(
     let na = eff_cfg.num_agents;
     let n_days = eff_cfg.day_steps.len();
 
-    let t0_roles = allocate_fleet_roles(&eff_cfg, 250.0);
+    let t0_roles = crate::roles::allocate_fleet_roles_offline(&eff_cfg);
     let rival_roles = if n_teams > 1 {
         allocate_fleet_roles(&eff_cfg, 0.0)
     } else {
@@ -640,7 +640,7 @@ fn run_vn_practice_map_with_retries(
 
     let na = eff_cfg.num_agents;
     let n_days = eff_cfg.day_steps.len();
-    let mut t0_roles = allocate_fleet_roles(&eff_cfg, 250.0);
+    let mut t0_roles = crate::roles::allocate_fleet_roles_offline(&eff_cfg);
 
     #[derive(Clone)]
     struct Checkpoint {
@@ -2431,7 +2431,7 @@ pub fn diagnose_map_ext(
                 let cp = find_checkpoint_in_doc(&in_doc, from_day)?;
                 cp.restore(&eff_cfg, &map_hash)?
             } else {
-                let r = allocate_fleet_roles(&eff_cfg, 250.0);
+                let r = crate::roles::allocate_fleet_roles_offline(&eff_cfg);
                 (
                     r,
                     TrafficTracker::new(eff_cfg.busy, eff_cfg.jammed),

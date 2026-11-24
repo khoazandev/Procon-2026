@@ -1,15 +1,19 @@
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
+use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
 use std::thread;
+use std::time::{Duration, Instant};
 
 use crate::grid::{compute_sssp_mode, BitMask256, GridInfo, INF_DIST, MAX_AGENTS, MAX_CELLS};
 use crate::polish::{
-    canonical_plan_score, scavenge_patrol_tails, stage2_free_fuel_boost,
+    canonical_plan_score, scavenge_patrol_tails, score_config_plan, stage2_free_fuel_boost,
     upgrade_tanker_sweep_and_chase,
 };
 use crate::seeder::{seed_day_fast, TacticalStyle};
 use crate::sim::{simulate_day_trace, TrafficTracker};
-use crate::solver::{pack_warm_tours, solve_day_core_det, SolverProblem};
+use crate::solver::{
+    pack_warm_tours, solve_day_core_det, solve_day_core_det_islands, SolverProblem,
+};
 use crate::wire::{make_emergency_wait_plan, MatchConfig};
 
 /// Expected match-wide tanker step cost in half-steps:
@@ -321,15 +325,943 @@ fn roles_vec_from_tankers(na: usize, tankers: &[usize]) -> Vec<i32> {
     roles
 }
 
+fn emergency_center_roles(cfg: &MatchConfig, target_r: usize) -> Vec<i32> {
+    let na = cfg.num_agents;
+    let mut roles = vec![0i32; na];
+    let r_pick = target_r.min(na.saturating_sub(1));
+    if r_pick == 0 {
+        return roles;
+    }
+    let w = cfg.width.max(1) as i64;
+    let cx = (cfg.width / 2) as i64;
+    let cy = (cfg.height / 2) as i64;
+    let mut order: Vec<(bool, i64, usize)> = (0..na)
+        .map(|a| {
+            let c = cfg.agent_starts.get(a).copied().unwrap_or(0).max(0);
+            let cu = c as usize;
+            let is_pond = cfg.terrain.get(cu).copied().unwrap_or(2) == 2;
+            let x = (c as i64) % w;
+            let y = (c as i64) / w;
+            let dx = x - cx;
+            let dy = y - cy;
+            (is_pond, dx * dx + dy * dy, a)
+        })
+        .collect();
+    order.sort_unstable();
+    for &(_, _, a) in order.iter().take(r_pick) {
+        roles[a] = 1;
+    }
+    roles
+}
+
 pub fn allocate_fleet_roles(cfg: &MatchConfig, rollout_budget_ms: f64) -> Vec<i32> {
-    allocate_fleet_roles_crowd(
+    let t_start = Instant::now();
+    let clamped_ms = rollout_budget_ms.max(0.0);
+    let deadline = t_start + Duration::from_secs_f64(clamped_ms / 1000.0);
+    let max_threads = if cfg!(test) {
+        1
+    } else {
+        thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+    };
+    allocate_fleet_roles_bounded(
         cfg,
-        rollout_budget_ms,
+        deadline,
+        clamped_ms,
+        max_threads,
         cfg.players >= 6 && rollout_budget_ms >= 40.0,
+        rollout_budget_ms < 40.0,
+        rollout_budget_ms > 0.0,
     )
 }
 
 pub fn allocate_fleet_roles_crowd(
+    cfg: &MatchConfig,
+    rollout_budget_ms: f64,
+    enable_mc_crowd: bool,
+) -> Vec<i32> {
+    let t_start = Instant::now();
+    let clamped_ms = rollout_budget_ms.max(0.0);
+    let deadline = t_start + Duration::from_secs_f64(clamped_ms / 1000.0);
+    let max_threads = if cfg!(test) {
+        1
+    } else {
+        thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+    };
+    allocate_fleet_roles_bounded(
+        cfg,
+        deadline,
+        clamped_ms,
+        max_threads,
+        enable_mc_crowd,
+        rollout_budget_ms < 40.0,
+        rollout_budget_ms > 0.0,
+    )
+}
+
+pub fn allocate_fleet_roles_online(
+    cfg: &MatchConfig,
+    deadline: Instant,
+    max_threads: usize,
+    fast_only: bool,
+) -> Vec<i32> {
+    let t_start = Instant::now();
+    let total_budget_ms = deadline.saturating_duration_since(t_start).as_secs_f64() * 1000.0;
+    allocate_fleet_roles_bounded(
+        cfg,
+        deadline,
+        total_budget_ms,
+        max_threads,
+        cfg.players >= 6 && !fast_only,
+        fast_only || total_budget_ms < 40.0,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn allocate_fleet_roles_bounded(
+    cfg: &MatchConfig,
+    deadline: Instant,
+    total_budget_ms: f64,
+    max_threads: usize,
+    enable_mc_crowd: bool,
+    fast_only: bool,
+    enforce_pre_heuristic_deadline: bool,
+) -> Vec<i32> {
+    let na = cfg.num_agents;
+    if na <= 1 || cfg.day_steps.is_empty() {
+        return vec![0; na];
+    }
+    let total_steps: i64 = cfg.day_steps.iter().map(|&x| x as i64).sum();
+    let fl = cfg.fuel_limit as i64;
+    if fl >= 2 * total_steps {
+        return vec![0; na];
+    }
+
+    let max_ds = cfg.day_steps.iter().copied().max().unwrap_or(0);
+    let max_r = if na == 2 {
+        1
+    } else {
+        let cap = if na >= 7 && cfg.fuel_limit <= max_ds + 4 {
+            3
+        } else {
+            2
+        };
+        cap.min(na / 2)
+    };
+
+    let allowed_r: Vec<usize> = if na >= 5 && total_steps * 5 > 9 * fl {
+        vec![1, 2]
+    } else if na >= 3 && total_steps > 2 * fl {
+        vec![1]
+    } else {
+        (0..=max_r).collect()
+    };
+    let default_target_r = if allowed_r.len() == 1 {
+        allowed_r[0]
+    } else {
+        (if na <= 6 { 1 } else { 2 }).min(max_r)
+    };
+
+    if enforce_pre_heuristic_deadline && Instant::now() >= deadline {
+        return emergency_center_roles(cfg, default_target_r);
+    }
+
+    let need_max_r = allowed_r
+        .iter()
+        .copied()
+        .max()
+        .unwrap_or(max_r)
+        .max(max_r);
+    let (cand_sets, extra_cands) = compute_k_median_tanker_sets(cfg, need_max_r);
+
+    let mut eval_cands: Vec<(usize, Vec<usize>)> = Vec::new();
+    for &r in &allowed_r {
+        if let Some((_, tks)) = cand_sets.iter().find(|(kr, _)| *kr == r) {
+            eval_cands.push((r, tks.clone()));
+        }
+        if total_budget_ms >= 150.0 {
+            for (kr, ec) in &extra_cands {
+                if *kr == r && !eval_cands.iter().any(|(er, x)| *er == r && x == ec) {
+                    eval_cands.push((r, ec.clone()));
+                }
+            }
+        }
+    }
+    if eval_cands.is_empty() {
+        eval_cands = cand_sets.clone();
+    }
+    if eval_cands.is_empty() {
+        return emergency_center_roles(cfg, default_target_r);
+    }
+
+    let target_r = if eval_cands.len() == 1 {
+        eval_cands[0].0
+    } else {
+        default_target_r
+    };
+    let (heur_r, heur_tks) = cand_sets
+        .iter()
+        .find(|(kr, _)| *kr == target_r)
+        .cloned()
+        .unwrap_or_else(|| eval_cands[0].clone());
+    let heuristic_roles = roles_vec_from_tankers(na, &heur_tks);
+
+    if enable_mc_crowd
+        && cfg.players >= 6
+        && !fast_only
+        && fl * 2 >= total_steps
+        && !eval_cands.iter().any(|(kr, _)| *kr == 0)
+    {
+        eval_cands.push((0, Vec::new()));
+    }
+
+    if fast_only || eval_cands.len() < 2 {
+        return heuristic_roles;
+    }
+
+    if let Some(pos) = eval_cands
+        .iter()
+        .position(|(kr, tks)| *kr == heur_r && tks == &heur_tks)
+    {
+        if pos > 0 {
+            let item = eval_cands.remove(pos);
+            eval_cands.insert(0, item);
+        }
+    } else {
+        eval_cands.insert(0, (heur_r, heur_tks));
+    }
+
+    let hard_stop = deadline
+        .checked_sub(Duration::from_millis(5))
+        .unwrap_or(deadline);
+    if Instant::now() >= hard_stop {
+        return heuristic_roles;
+    }
+
+    let eff_threads = max_threads.max(1);
+    let day0_steps = cfg.day_steps[0].max(1);
+    let mc_opt = if enable_mc_crowd
+        && cfg.players >= 6
+        && hard_stop.saturating_duration_since(Instant::now()) >= Duration::from_millis(90)
+    {
+        let smooth_rs = vec![0i32; cfg.num_cells];
+        let smooth_grid = Box::new(GridInfo::new(
+            cfg.width,
+            cfg.height,
+            &cfg.terrain,
+            &smooth_rs,
+        ));
+        let m_rivals = (cfg.players.max(1).saturating_sub(1)) as f32;
+        Some(crate::gpu_mc::run_crowd_monte_carlo(
+            cfg,
+            &smooth_grid,
+            &[],
+            m_rivals,
+            day0_steps,
+            2026,
+            true,
+            4.0,
+        ))
+    } else {
+        None
+    };
+    let blend_large_crowd = mc_opt.is_some() && cfg.players >= 6;
+    let mc_ref = mc_opt.as_ref();
+
+    let n_days = cfg.day_steps.len();
+    let eff_players = cfg.players.max(1);
+    let (rollout_div, stays_scale) = if eff_players > 1 && !blend_large_crowd {
+        (1, eff_players)
+    } else {
+        (eff_players, 1)
+    };
+
+    type RoleRankKey = (i32, i32, i32, i32, i32, i32);
+    let num_cands = eval_cands.len();
+    let mut stage1_results: Vec<Option<(RoleRankKey, Vec<i32>)>> = vec![None; num_cands];
+    let s1_guard = if cfg.num_cells > 450 {
+        Duration::from_millis(4)
+    } else {
+        Duration::ZERO
+    };
+    let s1_stop = hard_stop.checked_sub(s1_guard).unwrap_or(hard_stop);
+
+    let eval_stage1_cand = |idx_c: usize| -> Option<(RoleRankKey, Vec<i32>)> {
+        if Instant::now() >= s1_stop {
+            return None;
+        }
+        let (r_cnt, ref tk_list) = eval_cands[idx_c];
+        let roles = roles_vec_from_tankers(na, tk_list);
+        let mut agent_cells = cfg.agent_starts.clone();
+        let mut agent_fuels = vec![cfg.fuel_limit; na];
+        let mut match_chains = BitMask256::default();
+        let mut daily_chains_sum = 0i32;
+        let mut total_udons = 0i32;
+        let mut tracker = TrafficTracker::new(cfg.busy, cfg.jammed);
+        let mut prev_stays_raw: Option<Vec<i32>> = None;
+
+        for d in 1..=n_days {
+            if Instant::now() >= s1_stop {
+                return None;
+            }
+            let ds = cfg.day_steps[d - 1];
+            let road_state =
+                tracker.compute_road_state(d, cfg.num_cells, &cfg.is_road, rollout_div);
+            let grid = Box::new(GridInfo::new(
+                cfg.width,
+                cfg.height,
+                &cfg.terrain,
+                &road_state,
+            ));
+
+            let seed_out = seed_day_fast(
+                cfg,
+                &road_state,
+                &cfg.spot_stock,
+                &match_chains,
+                &roles,
+                &agent_cells,
+                &agent_fuels,
+                d as i32,
+                TacticalStyle::Blitz,
+            );
+            if Instant::now() >= s1_stop {
+                return None;
+            }
+            let mut best_tr = simulate_day_trace(
+                &grid,
+                ds,
+                cfg.fuel_limit,
+                cfg.num_spots,
+                na,
+                &cfg.cell_spot,
+                &cfg.spot_chain,
+                &cfg.spot_stock,
+                &roles,
+                &agent_cells,
+                &agent_fuels,
+                None,
+                &seed_out.plan,
+                true,
+            );
+            let best_sc = if best_tr.valid {
+                score_config_plan(
+                    cfg,
+                    prev_stays_raw.as_deref(),
+                    &match_chains,
+                    &roles,
+                    d as i32,
+                    &best_tr,
+                )
+            } else {
+                i64::MIN / 2
+            };
+
+            if Instant::now() >= s1_stop {
+                return None;
+            }
+            let seed_bal = seed_day_fast(
+                cfg,
+                &road_state,
+                &cfg.spot_stock,
+                &match_chains,
+                &roles,
+                &agent_cells,
+                &agent_fuels,
+                d as i32,
+                TacticalStyle::Balanced,
+            );
+            if Instant::now() >= s1_stop {
+                return None;
+            }
+            let tr_bal = simulate_day_trace(
+                &grid,
+                ds,
+                cfg.fuel_limit,
+                cfg.num_spots,
+                na,
+                &cfg.cell_spot,
+                &cfg.spot_chain,
+                &cfg.spot_stock,
+                &roles,
+                &agent_cells,
+                &agent_fuels,
+                None,
+                &seed_bal.plan,
+                true,
+            );
+            if tr_bal.valid {
+                let sc_bal = score_config_plan(
+                    cfg,
+                    prev_stays_raw.as_deref(),
+                    &match_chains,
+                    &roles,
+                    d as i32,
+                    &tr_bal,
+                );
+                if !best_tr.valid || sc_bal > best_sc {
+                    best_tr = tr_bal;
+                }
+            }
+
+            if !best_tr.valid {
+                let wait_p = make_emergency_wait_plan(na, ds);
+                best_tr = simulate_day_trace(
+                    &grid,
+                    ds,
+                    cfg.fuel_limit,
+                    cfg.num_spots,
+                    na,
+                    &cfg.cell_spot,
+                    &cfg.spot_chain,
+                    &cfg.spot_stock,
+                    &roles,
+                    &agent_cells,
+                    &agent_fuels,
+                    None,
+                    &wait_p,
+                    true,
+                );
+            }
+
+            let mut cur_stays = vec![0i32; cfg.num_cells];
+            if blend_large_crowd {
+                let mc = mc_ref.unwrap();
+                let ds_scale = (ds.max(0) as f32) / (day0_steps as f32);
+                for c in 0..cfg.num_cells.min(best_tr.stays.len()) {
+                    if cfg.is_road[c] != 0 {
+                        let jam_damp = if road_state[c] == 2 { 0.65f32 } else { 1.0f32 };
+                        let rival_s =
+                            (mc.p50_stays[c].max(0.0) * ds_scale * jam_damp).round() as i32;
+                        cur_stays[c] = best_tr.stays[c].saturating_add(rival_s);
+                    }
+                }
+                tracker.record_stays(d, &cur_stays, &cfg.is_road);
+            } else {
+                tracker.record_stays(d, &best_tr.stays, &cfg.is_road);
+                for c in 0..cfg.num_cells.min(best_tr.stays.len()) {
+                    if cfg.is_road[c] != 0 && best_tr.stays[c] > 0 {
+                        cur_stays[c] = best_tr.stays[c].saturating_mul(stays_scale);
+                    }
+                }
+            }
+            prev_stays_raw = Some(cur_stays);
+
+            agent_cells.copy_from_slice(&best_tr.end_cells[..na]);
+            agent_fuels.copy_from_slice(&best_tr.end_fuels[..na]);
+            match_chains.bitor_assign(&best_tr.daily_chain_mask);
+            daily_chains_sum += best_tr.daily_chains;
+            total_udons += best_tr.udons;
+        }
+
+        if Instant::now() >= hard_stop {
+            return None;
+        }
+        let uniq_c = match_chains.popcount();
+        let key = (
+            daily_chains_sum + uniq_c * 2,
+            uniq_c,
+            daily_chains_sum,
+            total_udons,
+            -(r_cnt as i32),
+            -(idx_c as i32),
+        );
+        Some((key, roles))
+    };
+
+    if eff_threads == 1 {
+        for (idx_c, slot) in stage1_results.iter_mut().enumerate() {
+            if Instant::now() >= hard_stop {
+                break;
+            }
+            *slot = eval_stage1_cand(idx_c);
+        }
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let worker_cnt = eff_threads.min(num_cands);
+        let partial: Vec<std::sync::Mutex<Option<(RoleRankKey, Vec<i32>)>>> =
+            (0..num_cands).map(|_| std::sync::Mutex::new(None)).collect();
+        let partial_ref = &partial;
+        let next_ref = &next_idx;
+        let eval_ref = &eval_stage1_cand;
+        thread::scope(|scope| {
+            for _ in 0..worker_cnt {
+                scope.spawn(move || loop {
+                    if Instant::now() >= hard_stop {
+                        break;
+                    }
+                    let idx_c = next_ref.fetch_add(1, AtomicOrd::Relaxed);
+                    if idx_c >= num_cands {
+                        break;
+                    }
+                    let res = eval_ref(idx_c);
+                    if let Ok(mut g) = partial_ref[idx_c].lock() {
+                        *g = res;
+                    }
+                });
+            }
+        });
+        for (idx_c, m) in partial.into_iter().enumerate() {
+            stage1_results[idx_c] = m.into_inner().unwrap_or(None);
+        }
+    }
+
+    let mut best_roles = heuristic_roles.clone();
+    let mut stage1_ranked: Vec<usize> = Vec::new();
+    if stage1_results[0].is_some() {
+        let mut completed: Vec<(usize, RoleRankKey)> = stage1_results
+            .iter()
+            .enumerate()
+            .filter_map(|(i, opt)| opt.as_ref().map(|(k, _)| (i, *k)))
+            .collect();
+        completed.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        if let Some(&(top_idx, _)) = completed.first() {
+            if let Some((_, ref r_vec)) = stage1_results[top_idx] {
+                best_roles = r_vec.clone();
+            }
+        }
+        stage1_ranked = completed.into_iter().map(|(i, _)| i).collect();
+    }
+
+    // Stage 2: Deadline-Bounded Core SA + Tanker Polish Rollout on Top Finalists
+    let rem_ms = hard_stop.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
+    let min_per_finalist = if cfg.num_cells <= 100 {
+        12.0
+    } else if cfg.num_cells <= 450 {
+        40.0
+    } else if eff_threads == 1 {
+        420.0
+    } else {
+        85.0
+    };
+
+    if rem_ms >= 2.0 * min_per_finalist {
+        let max_fin = ((rem_ms / min_per_finalist).floor() as usize).clamp(2, num_cands.min(4));
+        let mut finalists: Vec<usize> = Vec::with_capacity(max_fin);
+        finalists.push(0);
+        // Always include the top Stage-1 challenger with the heuristic tanker count `heur_r`
+        // (e.g. hemisphere-balanced `PTPPPTP` on `final_m1` or alternative 1-tanker on `r1_m5`)
+        // before different-`r` candidates can crowd out `finalists`.
+        if let Some(&same_r_idx) = stage1_ranked
+            .iter()
+            .find(|&&idx_c| idx_c != 0 && eval_cands[idx_c].0 == heur_r)
+        {
+            if finalists.len() < max_fin {
+                finalists.push(same_r_idx);
+            }
+        }
+        for &idx_c in &stage1_ranked {
+            if finalists.len() >= max_fin {
+                break;
+            }
+            if !finalists.contains(&idx_c) {
+                finalists.push(idx_c);
+            }
+        }
+        for idx_c in 0..num_cands {
+            if finalists.len() >= max_fin {
+                break;
+            }
+            if !finalists.contains(&idx_c) {
+                finalists.push(idx_c);
+            }
+        }
+
+        let threads_per_cand = if eff_threads == 1 {
+            1
+        } else {
+            (eff_threads / 2).clamp(1, 4)
+        };
+        let islands_s2: usize = 4;
+        let iters_s2: u64 = if cfg!(test) {
+            160
+        } else if cfg.num_cells <= 450 {
+            1_100
+        } else if eff_threads == 1 {
+            360
+        } else {
+            850
+        };
+        let compact_s2_apsp = cfg.num_cells > 450;
+
+        let eval_stage2_finalist =
+            |orig_idx: usize, fin_stop: Instant| -> Option<(RoleRankKey, Vec<i32>)> {
+                if Instant::now() >= fin_stop {
+                    return None;
+                }
+                let (r_cnt, ref tk_list) = eval_cands[orig_idx];
+                let roles = roles_vec_from_tankers(na, tk_list);
+                let mut agent_cells = cfg.agent_starts.clone();
+                let mut agent_fuels = vec![cfg.fuel_limit; na];
+                let mut match_chains = BitMask256::default();
+                let mut daily_chains_sum = 0i32;
+                let mut total_udons = 0i32;
+                let mut tracker = TrafficTracker::new(cfg.busy, cfg.jammed);
+                let mut prev_stays_raw: Option<Vec<i32>> = None;
+
+                for d in 1..=n_days {
+                    if Instant::now() >= fin_stop {
+                        return None;
+                    }
+                    let ds = cfg.day_steps[d - 1];
+                    let road_state = tracker.compute_road_state(
+                        d,
+                        cfg.num_cells,
+                        &cfg.is_road,
+                        rollout_div,
+                    );
+
+                    let seed_out = seed_day_fast(
+                        cfg,
+                        &road_state,
+                        &cfg.spot_stock,
+                        &match_chains,
+                        &roles,
+                        &agent_cells,
+                        &agent_fuels,
+                        d as i32,
+                        TacticalStyle::Blitz,
+                    );
+                    if Instant::now() >= fin_stop {
+                        return None;
+                    }
+                    let seed_bal = seed_day_fast(
+                        cfg,
+                        &road_state,
+                        &cfg.spot_stock,
+                        &match_chains,
+                        &roles,
+                        &agent_cells,
+                        &agent_fuels,
+                        d as i32,
+                        TacticalStyle::Balanced,
+                    );
+                    if Instant::now() >= fin_stop {
+                        return None;
+                    }
+                    let (warm_offs, warm_spots) = pack_warm_tours(na, &seed_out.spot_tours);
+                    let (warm2_offs, warm2_spots) = pack_warm_tours(na, &seed_bal.spot_tours);
+
+                    let mut prob = SolverProblem::from_config(
+                        cfg,
+                        &road_state,
+                        prev_stays_raw.as_deref(),
+                        &cfg.spot_stock,
+                        &match_chains,
+                        &roles,
+                        &agent_cells,
+                        &agent_fuels,
+                        d as i32,
+                        0,
+                    );
+                    if !prob.precompute_apsp_until(threads_per_cand, Some(fin_stop), compact_s2_apsp) {
+                        return None;
+                    }
+                    let now_d = Instant::now();
+                    if now_d >= fin_stop {
+                        return None;
+                    }
+                    let rem_to_fin_ms =
+                        fin_stop.saturating_duration_since(now_d).as_secs_f64() * 1000.0;
+                    let rem_days = (n_days - d + 1).max(1) as f64;
+                    let day_rem_ms = rem_to_fin_ms / rem_days;
+                    let cap_ms = Some((day_rem_ms * 0.82).max(2.0).min(rem_to_fin_ms));
+                    let day_seed = 313u64 + (r_cnt as u64) * 97 + (d as u64);
+
+                    let raw_plan = solve_day_core_det_islands(
+                        &prob,
+                        Some((&warm_offs, &warm_spots)),
+                        Some((&warm2_offs, &warm2_spots)),
+                        iters_s2,
+                        cap_ms,
+                        day_seed,
+                        islands_s2,
+                        threads_per_cand,
+                    );
+
+                    let mut best_tr = simulate_day_trace(
+                        &prob.grid,
+                        ds,
+                        cfg.fuel_limit,
+                        cfg.num_spots,
+                        na,
+                        &cfg.cell_spot,
+                        &cfg.spot_chain,
+                        &cfg.spot_stock,
+                        &roles,
+                        &agent_cells,
+                        &agent_fuels,
+                        None,
+                        &raw_plan,
+                        true,
+                    );
+                    let mut best_plan_day = raw_plan;
+                    let mut best_sc = if best_tr.valid {
+                        canonical_plan_score(&prob, &best_tr)
+                    } else {
+                        i64::MIN / 2
+                    };
+
+                    for sp in [&seed_out.plan, &seed_bal.plan] {
+                        let tr_s = simulate_day_trace(
+                            &prob.grid,
+                            ds,
+                            cfg.fuel_limit,
+                            cfg.num_spots,
+                            na,
+                            &cfg.cell_spot,
+                            &cfg.spot_chain,
+                            &cfg.spot_stock,
+                            &roles,
+                            &agent_cells,
+                            &agent_fuels,
+                            None,
+                            sp,
+                            true,
+                        );
+                        if tr_s.valid {
+                            let sc = canonical_plan_score(&prob, &tr_s);
+                            if !best_tr.valid || sc > best_sc {
+                                best_sc = sc;
+                                best_tr = tr_s;
+                                best_plan_day = sp.clone();
+                            }
+                        }
+                    }
+
+                    if best_tr.valid && prob.num_tankers > 0 && Instant::now() < fin_stop {
+                        for sw_p in upgrade_tanker_sweep_and_chase(&prob, &best_plan_day) {
+                            if Instant::now() >= fin_stop {
+                                break;
+                            }
+                            let tr_sw = simulate_day_trace(
+                                &prob.grid,
+                                ds,
+                                cfg.fuel_limit,
+                                cfg.num_spots,
+                                na,
+                                &cfg.cell_spot,
+                                &cfg.spot_chain,
+                                &cfg.spot_stock,
+                                &roles,
+                                &agent_cells,
+                                &agent_fuels,
+                                None,
+                                &sw_p,
+                                true,
+                            );
+                            if tr_sw.valid {
+                                let sc = canonical_plan_score(&prob, &tr_sw);
+                                if sc > best_sc {
+                                    best_sc = sc;
+                                    best_tr = tr_sw;
+                                    best_plan_day = sw_p;
+                                }
+                            }
+                        }
+                    }
+                    if best_tr.valid && Instant::now() < fin_stop {
+                        if let Some(scav_p) = scavenge_patrol_tails(&prob, &best_plan_day) {
+                            if Instant::now() < fin_stop {
+                                let tr_sc = simulate_day_trace(
+                                    &prob.grid,
+                                    ds,
+                                    cfg.fuel_limit,
+                                    cfg.num_spots,
+                                    na,
+                                    &cfg.cell_spot,
+                                    &cfg.spot_chain,
+                                    &cfg.spot_stock,
+                                    &roles,
+                                    &agent_cells,
+                                    &agent_fuels,
+                                    None,
+                                    &scav_p,
+                                    true,
+                                );
+                                if tr_sc.valid {
+                                    let sc = canonical_plan_score(&prob, &tr_sc);
+                                    if sc > best_sc {
+                                        best_sc = sc;
+                                        best_tr = tr_sc;
+                                        best_plan_day = scav_p;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if best_tr.valid && cfg.num_cells <= 450 && !cfg!(test) {
+                        let rem_boost_ms =
+                            fin_stop.saturating_duration_since(Instant::now()).as_secs_f64()
+                                * 1000.0;
+                        if rem_boost_ms >= 8.0 {
+                            let boost_ms = (rem_boost_ms * 0.12).clamp(1.5, 3.0);
+                            if let Some(fb_p) = stage2_free_fuel_boost(
+                                &prob,
+                                &best_plan_day,
+                                boost_ms,
+                                day_seed ^ 0xA5A5,
+                            ) {
+                                if Instant::now() < fin_stop {
+                                    let tr_fb = simulate_day_trace(
+                                        &prob.grid,
+                                        ds,
+                                        cfg.fuel_limit,
+                                        cfg.num_spots,
+                                        na,
+                                        &cfg.cell_spot,
+                                        &cfg.spot_chain,
+                                        &cfg.spot_stock,
+                                        &roles,
+                                        &agent_cells,
+                                        &agent_fuels,
+                                        None,
+                                        &fb_p,
+                                        true,
+                                    );
+                                    if tr_fb.valid && canonical_plan_score(&prob, &tr_fb) > best_sc {
+                                        best_tr = tr_fb;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !best_tr.valid {
+                        let wait_p = make_emergency_wait_plan(na, ds);
+                        best_tr = simulate_day_trace(
+                            &prob.grid,
+                            ds,
+                            cfg.fuel_limit,
+                            cfg.num_spots,
+                            na,
+                            &cfg.cell_spot,
+                            &cfg.spot_chain,
+                            &cfg.spot_stock,
+                            &roles,
+                            &agent_cells,
+                            &agent_fuels,
+                            None,
+                            &wait_p,
+                            true,
+                        );
+                    }
+
+                    let mut cur_stays = vec![0i32; cfg.num_cells];
+                    if blend_large_crowd {
+                        let mc = mc_ref.unwrap();
+                        let ds_scale = (ds.max(0) as f32) / (day0_steps as f32);
+                        for c in 0..cfg.num_cells.min(best_tr.stays.len()) {
+                            if cfg.is_road[c] != 0 {
+                                let jam_damp = if road_state[c] == 2 { 0.65f32 } else { 1.0f32 };
+                                let rival_s = (mc.p50_stays[c].max(0.0) * ds_scale * jam_damp)
+                                    .round()
+                                    as i32;
+                                cur_stays[c] = best_tr.stays[c].saturating_add(rival_s);
+                            }
+                        }
+                        tracker.record_stays(d, &cur_stays, &cfg.is_road);
+                    } else {
+                        tracker.record_stays(d, &best_tr.stays, &cfg.is_road);
+                        for c in 0..cfg.num_cells.min(best_tr.stays.len()) {
+                            if cfg.is_road[c] != 0 && best_tr.stays[c] > 0 {
+                                cur_stays[c] = best_tr.stays[c].saturating_mul(stays_scale);
+                            }
+                        }
+                    }
+                    prev_stays_raw = Some(cur_stays);
+
+                    agent_cells.copy_from_slice(&best_tr.end_cells[..na]);
+                    agent_fuels.copy_from_slice(&best_tr.end_fuels[..na]);
+                    match_chains.bitor_assign(&best_tr.daily_chain_mask);
+                    daily_chains_sum += best_tr.daily_chains;
+                    total_udons += best_tr.udons;
+                }
+
+                if Instant::now() >= hard_stop {
+                    return None;
+                }
+                let uniq_c = match_chains.popcount();
+                let key = (
+                    daily_chains_sum + uniq_c * 2,
+                    uniq_c,
+                    daily_chains_sum,
+                    total_udons,
+                    -(r_cnt as i32),
+                    -(orig_idx as i32),
+                );
+                Some((key, roles))
+            };
+
+        let mut s2_results: Vec<Option<(RoleRankKey, Vec<i32>)>> = vec![None; finalists.len()];
+        if eff_threads == 1 {
+            for (fin_pos, &orig_idx) in finalists.iter().enumerate() {
+                let now = Instant::now();
+                if now >= hard_stop {
+                    break;
+                }
+                let rem_fin = (finalists.len() - fin_pos).max(1) as f64;
+                let slice_s = hard_stop.saturating_duration_since(now).as_secs_f64() / rem_fin;
+                let fin_stop = (now + Duration::from_secs_f64(slice_s)).min(hard_stop);
+                s2_results[fin_pos] = eval_stage2_finalist(orig_idx, fin_stop);
+            }
+        } else {
+            let batch_sz = (eff_threads / threads_per_cand.max(1)).max(1);
+            let num_waves = finalists.len().div_ceil(batch_sz).max(1);
+            for (w_idx, (f_chunk, out_chunk)) in finalists
+                .chunks(batch_sz)
+                .zip(s2_results.chunks_mut(batch_sz))
+                .enumerate()
+            {
+                let now = Instant::now();
+                if now >= hard_stop {
+                    break;
+                }
+                let rem_waves = (num_waves - w_idx).max(1) as f64;
+                let slice_s = hard_stop.saturating_duration_since(now).as_secs_f64() / rem_waves;
+                let fin_stop = (now + Duration::from_secs_f64(slice_s)).min(hard_stop);
+                let eval_ref = &eval_stage2_finalist;
+                thread::scope(|scope| {
+                    for (&orig_idx, out_slot) in f_chunk.iter().zip(out_chunk.iter_mut()) {
+                        scope.spawn(move || {
+                            *out_slot = eval_ref(orig_idx, fin_stop);
+                        });
+                    }
+                });
+            }
+        }
+
+        if s2_results.first().and_then(|x| x.as_ref()).is_some()
+            && s2_results.iter().skip(1).any(|x| x.is_some())
+        {
+            let mut best_s2_key: Option<RoleRankKey> = None;
+            let mut best_s2_roles: Option<Vec<i32>> = None;
+            for (k, r_vec) in s2_results.into_iter().flatten() {
+                if best_s2_key.map_or(true, |bk| k > bk) {
+                    best_s2_key = Some(k);
+                    best_s2_roles = Some(r_vec);
+                }
+            }
+            if let Some(chosen) = best_s2_roles {
+                return chosen;
+            }
+        }
+    }
+
+    best_roles
+}
+
+pub fn allocate_fleet_roles_offline(cfg: &MatchConfig) -> Vec<i32> {
+    allocate_fleet_roles_offline_inner(cfg, 250.0, cfg.players >= 6)
+}
+
+fn allocate_fleet_roles_offline_inner(
     cfg: &MatchConfig,
     rollout_budget_ms: f64,
     enable_mc_crowd: bool,
@@ -907,5 +1839,107 @@ mod tests {
         let roles_crowd = allocate_fleet_roles_crowd(&q02_cfg, 80.0, true);
         assert_eq!(roles_crowd.len(), q02_cfg.num_agents);
         assert!(roles_crowd.iter().all(|&r| r == 0 || r == 1));
+    }
+
+    #[test]
+    fn test_allocate_fleet_roles_respects_wall_deadline_on_final_m1() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let raw = std::fs::read_to_string(root.join("official/jp/maps/final_m1.json")).unwrap();
+        let cfg = crate::wire::parse_match_config(&crate::json::parse_json(&raw).unwrap()).unwrap();
+        assert_eq!(cfg.num_agents, 7);
+
+        let t0 = Instant::now();
+        let r0 = allocate_fleet_roles(&cfg, 0.0);
+        let ms0 = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(r0.len(), 7);
+        assert!(r0.iter().all(|&r| r == 0 || r == 1));
+        assert!(r0.iter().sum::<i32>() >= 1);
+
+        let t80 = Instant::now();
+        let r80 = allocate_fleet_roles(&cfg, 80.0);
+        let ms80 = t80.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(r80.len(), 7);
+        assert!(r80.iter().all(|&r| r == 0 || r == 1));
+        let cap80 = if cfg!(debug_assertions) { 150.0 } else { 80.0 };
+        assert!(
+            ms80 < cap80,
+            "allocate_fleet_roles(80ms) exceeded wall deadline ({:.1}ms): {:.2}ms",
+            cap80,
+            ms80
+        );
+
+        let t350 = Instant::now();
+        let r350 = allocate_fleet_roles(&cfg, 350.0);
+        let ms350 = t350.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(r350.len(), 7);
+        assert!(r350.iter().all(|&r| r == 0 || r == 1));
+        let cap350 = if cfg!(debug_assertions) { 420.0 } else { 350.0 };
+        assert!(
+            ms350 < cap350,
+            "allocate_fleet_roles(350ms) exceeded wall deadline ({:.1}ms): {:.2}ms",
+            cap350,
+            ms350
+        );
+
+        if !cfg!(debug_assertions) {
+            let t80_mt = Instant::now();
+            let r80_mt =
+                allocate_fleet_roles_online(&cfg, Instant::now() + Duration::from_millis(80), 8, false);
+            let ms80_mt = t80_mt.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(r80_mt.len(), 7);
+            assert!(ms80_mt < 80.0, "online 8-thread 80ms took {:.2}ms", ms80_mt);
+
+            let t350_mt = Instant::now();
+            let r350_mt = allocate_fleet_roles_online(
+                &cfg,
+                Instant::now() + Duration::from_millis(350),
+                8,
+                false,
+            );
+            let ms350_mt = t350_mt.elapsed().as_secs_f64() * 1000.0;
+            assert_eq!(r350_mt.len(), 7);
+            assert!(ms350_mt < 350.0, "online 8-thread 350ms took {:.2}ms", ms350_mt);
+            println!(
+                "[final_m1 release timings] 0ms={:.3}ms (roles={:?}), 80ms_1t={:.3}ms (roles={:?}), 350ms_1t={:.3}ms (roles={:?}), 80ms_8t={:.3}ms (roles={:?}), 350ms_8t={:.3}ms (roles={:?})",
+                ms0, r0, ms80, r80, ms350, r350, ms80_mt, r80_mt, ms350_mt, r350_mt
+            );
+        } else {
+            println!(
+                "[final_m1 debug timings] 0ms={:.3}ms (roles={:?}), 80ms={:.3}ms (roles={:?}), 350ms={:.3}ms (roles={:?})",
+                ms0, r0, ms80, r80, ms350, r350
+            );
+        }
+    }
+
+    #[test]
+    fn test_allocate_fleet_roles_online_expired_deadline_and_single_thread() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let raw = std::fs::read_to_string(root.join("official/jp/maps/final_m1.json")).unwrap();
+        let cfg = crate::wire::parse_match_config(&crate::json::parse_json(&raw).unwrap()).unwrap();
+
+        let t_exp = Instant::now();
+        let r_exp = allocate_fleet_roles_online(&cfg, Instant::now(), 1, false);
+        let ms_exp = t_exp.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(r_exp.len(), cfg.num_agents);
+        assert!(r_exp.iter().all(|&r| r == 0 || r == 1));
+        assert!(r_exp.iter().sum::<i32>() >= 1);
+        assert!(
+            ms_exp < 15.0,
+            "expired-deadline online role fallback took {:.2}ms (>= 15.0ms)",
+            ms_exp
+        );
+
+        let t_120 = Instant::now();
+        let r_120 =
+            allocate_fleet_roles_online(&cfg, Instant::now() + Duration::from_millis(120), 1, false);
+        let ms_120 = t_120.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(r_120.len(), cfg.num_agents);
+        assert!(r_120.iter().all(|&r| r == 0 || r == 1));
+        assert!(r_120.iter().sum::<i32>() >= 1);
+        assert!(
+            ms_120 < 160.0,
+            "120ms single-thread online role alloc took {:.2}ms (>= 160.0ms)",
+            ms_120
+        );
     }
 }

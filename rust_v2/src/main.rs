@@ -782,6 +782,13 @@ fn vn_session(a: &AuthArgs) -> Result<VnSession, String> {
 }
 
 fn print_live_report(tag: &str, rep: &hexudon_v2::http_client::LiveMatchReport) {
+    let role_line = JsonVal::Obj(vec![
+        ("alloc_ms".into(), JsonVal::Num(rep.role_alloc_ms)),
+        ("select_ms".into(), rep.role_select_ms.map_or(JsonVal::Null, JsonVal::Num)),
+        ("accepted".into(), JsonVal::Bool(rep.role_accepted)),
+        ("roles".into(), JsonVal::Arr(rep.roles.iter().map(|&r| JsonVal::Num(r as f64)).collect())),
+    ]);
+    println!("HEXUDON_ROLE {}", to_json_string(&role_line));
     for t in &rep.day_timings {
         let timing = JsonVal::Obj(vec![
             ("day".into(), JsonVal::Num(t.day as f64)),
@@ -1112,6 +1119,7 @@ const PAIRED_BASELINE_STRIP_ENVS: &[&str] = &[
     "HEXUDON_VN_COMBO",
     "HEXUDON_DISABLE_CROWD_ROLLOUT",
     "HEXUDON_DISABLE_VN_COMBO",
+    "HEXUDON_ONLINE_FAST_ROLES",
 ];
 
 fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
@@ -1335,6 +1343,29 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
                     }
                     dailies.push(srv_daily);
                     udons.push(srv_udons);
+                    let role_timing = stdout_s
+                        .lines()
+                        .find_map(|l| parse_json(l.strip_prefix("HEXUDON_ROLE ")?).ok());
+                    let role_alloc_ms = role_timing
+                        .as_ref()
+                        .and_then(|r| r.get("alloc_ms"))
+                        .cloned()
+                        .unwrap_or(JsonVal::Null);
+                    let role_select_ms = role_timing
+                        .as_ref()
+                        .and_then(|r| r.get("select_ms"))
+                        .cloned()
+                        .unwrap_or(JsonVal::Null);
+                    let role_accepted = role_timing
+                        .as_ref()
+                        .and_then(|r| r.get("accepted"))
+                        .cloned()
+                        .unwrap_or(JsonVal::Null);
+                    let roles_val = role_timing
+                        .as_ref()
+                        .and_then(|r| r.get("roles"))
+                        .cloned()
+                        .unwrap_or(JsonVal::Null);
                     let timings: Vec<_> = stdout_s.lines().filter_map(|line| {
                         parse_json(line.strip_prefix("HEXUDON_DAY ")?).ok()
                     }).collect();
@@ -1367,6 +1398,10 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
                         ("udons".to_string(), JsonVal::Num(u as f64)),
                         ("server_udons".to_string(), JsonVal::Num(srv_udons as f64)),
                         ("mismatches".to_string(), JsonVal::Num(tot_mm as f64)),
+                        ("role_alloc_ms".into(), role_alloc_ms),
+                        ("role_select_ms".into(), role_select_ms),
+                        ("role_accepted".into(), role_accepted),
+                        ("roles".into(), roles_val),
                         ("optimize_p95_ms".into(), percentile(95)),
                         ("uncertain_submissions".into(), JsonVal::Num(uncertain as f64)),
                         ("optimize_p99_ms".into(), percentile(99)),

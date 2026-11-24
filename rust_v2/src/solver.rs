@@ -335,7 +335,7 @@ impl SolverProblem {
         self.precompute_apsp_until(n_threads, None, false);
     }
 
-    fn precompute_apsp_until(&mut self, n_threads: usize, deadline: Option<Instant>, compact: bool) -> bool {
+    pub(crate) fn precompute_apsp_until(&mut self, n_threads: usize, deadline: Option<Instant>, compact: bool) -> bool {
         let expired = || deadline.is_some_and(|d| Instant::now() >= d);
         if expired() {
             return false;
@@ -7398,12 +7398,44 @@ pub(crate) fn solve_day_core_det(
     seed: u64,
     threads: usize,
 ) -> FlatPlan {
-    solve_day_core_det_with_shadow(
-        prob, warm1, warm2, max_iters_per_island, cap_ms, seed, threads,
+    let nt = threads.max(1);
+    solve_day_core_det_islands(
+        prob,
+        warm1,
+        warm2,
+        max_iters_per_island,
+        cap_ms,
+        seed,
+        nt,
+        nt,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve_day_core_det_islands(
+    prob: &SolverProblem,
+    warm1: Option<(&[i32], &[i32])>,
+    warm2: Option<(&[i32], &[i32])>,
+    max_iters_per_island: u64,
+    cap_ms: Option<f64>,
+    seed: u64,
+    num_islands: usize,
+    threads: usize,
+) -> FlatPlan {
+    solve_day_core_det_with_shadow_islands(
+        prob,
+        warm1,
+        warm2,
+        max_iters_per_island,
+        cap_ms,
+        seed,
+        num_islands,
+        threads,
         experiment_enabled("HEXUDON_SHADOW_REJECT"),
     )
 }
 
+#[cfg(test)]
 fn solve_day_core_det_with_shadow(
     prob: &SolverProblem,
     warm1: Option<(&[i32], &[i32])>,
@@ -7415,11 +7447,39 @@ fn solve_day_core_det_with_shadow(
     observe_optimistic: bool,
 ) -> FlatPlan {
     let nt = threads.max(1);
+    solve_day_core_det_with_shadow_islands(
+        prob,
+        warm1,
+        warm2,
+        max_iters_per_island,
+        cap_ms,
+        seed,
+        nt,
+        nt,
+        observe_optimistic,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn solve_day_core_det_with_shadow_islands(
+    prob: &SolverProblem,
+    warm1: Option<(&[i32], &[i32])>,
+    warm2: Option<(&[i32], &[i32])>,
+    max_iters_per_island: u64,
+    cap_ms: Option<f64>,
+    seed: u64,
+    num_islands: usize,
+    threads: usize,
+    observe_optimistic: bool,
+) -> FlatPlan {
+    let ni = num_islands.max(1);
+    let worker_threads = threads.clamp(1, ni);
     let warm1_off_opt = warm1.map(|(o, _)| o);
     let warm1_spots_opt = warm1.map(|(_, s)| s);
     let warm2_off_opt = warm2.map(|(o, _)| o);
     let warm2_spots_opt = warm2.map(|(_, s)| s);
-    let deadline_opt = cap_ms.map(|ms| Instant::now() + Duration::from_micros((ms.max(1.0) * 1000.0) as u64));
+    let deadline_opt =
+        cap_ms.map(|ms| Instant::now() + Duration::from_micros((ms.max(1.0) * 1000.0) as u64));
 
     let mut base_ws = Box::new(DecodeWorkspace::new());
     base_ws.observe_optimistic = observe_optimistic;
@@ -7427,147 +7487,203 @@ fn solve_day_core_det_with_shadow(
     let mut best_plan = FlatPlan::default();
     let mut best_m = DecodedMetrics::default();
     decode_and_score(prob, &empty_st, &mut base_ws, &mut best_plan, &mut best_m);
+    if deadline_opt.is_some_and(|dl| Instant::now() >= dl) {
+        return best_plan;
+    }
     let mut best_key = if best_m.valid {
         (best_m.objective, i64::MAX)
     } else {
         (i64::MIN / 2, i64::MAX)
     };
 
-    let mut slot_outs: Vec<(i64, Option<FlatPlan>)> = (0..nt).map(|_| (i64::MIN / 2, None)).collect();
-    thread::scope(|scope| {
-        for (tid, out_slot) in slot_outs.iter_mut().enumerate() {
-            let prob_ref = prob;
-            scope.spawn(move || {
-                let mut rng =
-                    SplitMix64::new(seed ^ ((tid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
-                let mut ws = Box::new(DecodeWorkspace::new());
-                ws.observe_optimistic = observe_optimistic;
-                let mut cur_st = Box::new(CandidateState::default());
-                init_island_candidate(
-                    prob_ref,
-                    tid,
-                    warm1_off_opt,
-                    warm1_spots_opt,
-                    warm2_off_opt,
-                    warm2_spots_opt,
-                    &mut rng,
-                    &mut cur_st,
-                );
-                let mut cur_plan = Box::new(FlatPlan::default());
-                let mut cand_plan = Box::new(FlatPlan::default());
-                let mut best_isl_plan = Box::new(FlatPlan::default());
-                let mut cur_m = DecodedMetrics::default();
-                let mut cand_m = DecodedMetrics::default();
-                decode_and_score(prob_ref, &cur_st, &mut ws, &mut cur_plan, &mut cur_m);
-                let mut best_isl_obj = if cur_m.valid {
-                    best_isl_plan.offsets = cur_plan.offsets;
-                    best_isl_plan.total_len = cur_plan.total_len;
-                    let tl = cur_plan.total_len;
-                    best_isl_plan.kinds[..tl].copy_from_slice(&cur_plan.kinds[..tl]);
-                    best_isl_plan.vals[..tl].copy_from_slice(&cur_plan.vals[..tl]);
-                    canonicalize_state(&mut cur_st, &cur_m, prob_ref);
-                    cur_m.objective
-                } else {
-                    i64::MIN / 2
-                };
+    let eval_island = |tid: usize,
+                       isl_deadline: Option<Instant>,
+                       ws: &mut DecodeWorkspace|
+     -> (i64, Option<FlatPlan>) {
+        if isl_deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return (i64::MIN / 2, None);
+        }
+        let mut rng =
+            SplitMix64::new(seed ^ ((tid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+        let mut cur_st = Box::new(CandidateState::default());
+        init_island_candidate(
+            prob,
+            tid,
+            warm1_off_opt,
+            warm1_spots_opt,
+            warm2_off_opt,
+            warm2_spots_opt,
+            &mut rng,
+            &mut cur_st,
+        );
+        if isl_deadline.is_some_and(|dl| Instant::now() >= dl) {
+            return (i64::MIN / 2, None);
+        }
+        let mut cur_plan = Box::new(FlatPlan::default());
+        let mut cand_plan = Box::new(FlatPlan::default());
+        let mut best_isl_plan = Box::new(FlatPlan::default());
+        let mut cur_m = DecodedMetrics::default();
+        let mut cand_m = DecodedMetrics::default();
+        decode_and_score(prob, &cur_st, ws, &mut cur_plan, &mut cur_m);
+        let mut best_isl_obj = if cur_m.valid {
+            best_isl_plan.offsets = cur_plan.offsets;
+            best_isl_plan.total_len = cur_plan.total_len;
+            let tl = cur_plan.total_len;
+            best_isl_plan.kinds[..tl].copy_from_slice(&cur_plan.kinds[..tl]);
+            best_isl_plan.vals[..tl].copy_from_slice(&cur_plan.vals[..tl]);
+            canonicalize_state(&mut cur_st, &cur_m, prob);
+            cur_m.objective
+        } else {
+            i64::MIN / 2
+        };
 
-                let t_start = match tid % 4 {
-                    0 => 4_500_000.0,
-                    1 => 600_000.0,
-                    2 => 160_000.0,
-                    _ => 35_000.0,
-                };
-                let t_end = 600.0f64;
-                let ratio = t_end / t_start;
-                let mut weights = [
-                    2.4,
-                    1.0,
-                    1.6,
-                    if prob_ref.num_patrols >= 2 { 1.6 } else { 0.0 },
-                    if prob_ref.num_patrols >= 2 { 1.6 } else { 0.0 },
-                    2.8,
-                    if prob_ref.num_patrols >= 2 { 1.1 } else { 0.0 },
-                    if prob_ref.num_tankers > 0 { 1.8 } else { 0.0 },
-                    2.4,
-                    if prob_ref.has_multi_spot_chains { 2.2 } else { 0.0 },
-                ];
-                let mut cand_st = Box::new(CandidateState::default());
-                let mut temp = t_start;
-                let mut shadow = ShadowRejectStats::default();
-                let denom = max_iters_per_island.max(1) as f64;
+        let t_start = match tid % 4 {
+            0 => 4_500_000.0,
+            1 => 600_000.0,
+            2 => 160_000.0,
+            _ => 35_000.0,
+        };
+        let t_end = 600.0f64;
+        let ratio = t_end / t_start;
+        let mut weights = [
+            2.4,
+            1.0,
+            1.6,
+            if prob.num_patrols >= 2 { 1.6 } else { 0.0 },
+            if prob.num_patrols >= 2 { 1.6 } else { 0.0 },
+            2.8,
+            if prob.num_patrols >= 2 { 1.1 } else { 0.0 },
+            if prob.num_tankers > 0 { 1.8 } else { 0.0 },
+            2.4,
+            if prob.has_multi_spot_chains { 2.2 } else { 0.0 },
+        ];
+        let mut cand_st = Box::new(CandidateState::default());
+        let mut temp = t_start;
+        let mut shadow = ShadowRejectStats::default();
+        let denom = max_iters_per_island.max(1) as f64;
 
-                for iter in 0..max_iters_per_island {
-                    if (iter & 7) == 0 && deadline_opt.is_some_and(|dl| Instant::now() >= dl) {
-                        break;
-                    }
-                    if (iter & 63) == 0 {
-                        let frac = (iter as f64 / denom).min(1.0);
-                        temp = t_start * ratio.powf(frac);
-                    }
-                    let wsum: f64 = weights.iter().sum();
-                    let mut pick = rng.rand_f64() * wsum;
-                    let mut op = 8usize;
-                    for (k, &w) in weights.iter().enumerate() {
-                        if w <= 0.0 {
-                            continue;
-                        }
-                        pick -= w;
-                        if pick <= 0.0 {
-                            op = k;
-                            break;
-                        }
-                    }
-                    if !mutate_candidate(prob_ref, &cur_st, &mut cand_st, op, &mut rng) {
-                        continue;
-                    }
-                    decode_and_score(prob_ref, &cand_st, &mut ws, &mut cand_plan, &mut cand_m);
-                    if !cand_m.valid {
-                        continue;
-                    }
-                    if ws.archive_tail_visits && cand_m.objective > best_isl_obj
-                        && deadline_opt.is_none_or(|dl| Instant::now() < dl)
-                    {
-                        if let Some((next_st, next_plan, next_m)) = rewrite_elite_tail(
-                            prob_ref, &cand_st, &cand_plan, &cand_m, &mut ws,
-                        ) {
-                            *cand_st = next_st;
-                            *cand_plan = next_plan;
-                            cand_m = next_m;
-                        }
-                    }
-                    let record = cand_m.objective > best_isl_obj;
-                    if record {
-                        best_isl_obj = cand_m.objective;
-                        best_isl_plan.offsets = cand_plan.offsets;
-                        best_isl_plan.total_len = cand_plan.total_len;
-                        let tl = cand_plan.total_len;
-                        best_isl_plan.kinds[..tl].copy_from_slice(&cand_plan.kinds[..tl]);
-                        best_isl_plan.vals[..tl].copy_from_slice(&cand_plan.vals[..tl]);
-                    }
-                    let delta = cand_m.objective - cur_m.objective;
-                    let accept = delta >= 0
-                        || (temp > 1.0 && rng.rand_f64() < ((delta as f64) / temp).exp());
-                    shadow.observe(&cand_m, cur_m.objective, temp, accept, record);
-                    if accept {
-                        if cand_m.objective > cur_m.objective {
-                            weights[op] = (weights[op] * 0.98 + 0.15).min(10.0);
-                        } else {
-                            weights[op] = (weights[op] * 0.995 + 0.005).max(0.2);
-                        }
-                        canonicalize_state(&mut cand_st, &cand_m, prob_ref);
-                        std::mem::swap(&mut cur_st, &mut cand_st);
-                        cur_m = cand_m;
-                    } else {
-                        weights[op] = (weights[op] * 0.997).max(0.2);
-                    }
+        for iter in 0..max_iters_per_island {
+            if (iter & 3) == 0 && isl_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                break;
+            }
+            if (iter & 63) == 0 {
+                let frac = (iter as f64 / denom).min(1.0);
+                temp = t_start * ratio.powf(frac);
+            }
+            let wsum: f64 = weights.iter().sum();
+            let mut pick = rng.rand_f64() * wsum;
+            let mut op = 8usize;
+            for (k, &w) in weights.iter().enumerate() {
+                if w <= 0.0 {
+                    continue;
                 }
-                shadow.log("deterministic", tid);
-                if best_isl_obj > i64::MIN / 4 {
-                    *out_slot = (best_isl_obj, Some(*best_isl_plan));
+                pick -= w;
+                if pick <= 0.0 {
+                    op = k;
+                    break;
+                }
+            }
+            if !mutate_candidate(prob, &cur_st, &mut cand_st, op, &mut rng) {
+                continue;
+            }
+            decode_and_score(prob, &cand_st, ws, &mut cand_plan, &mut cand_m);
+            if !cand_m.valid {
+                continue;
+            }
+            if ws.archive_tail_visits
+                && cand_m.objective > best_isl_obj
+                && isl_deadline.is_none_or(|dl| Instant::now() < dl)
+            {
+                if let Some((next_st, next_plan, next_m)) =
+                    rewrite_elite_tail(prob, &cand_st, &cand_plan, &cand_m, ws)
+                {
+                    *cand_st = next_st;
+                    *cand_plan = next_plan;
+                    cand_m = next_m;
+                }
+            }
+            let record = cand_m.objective > best_isl_obj;
+            if record {
+                best_isl_obj = cand_m.objective;
+                best_isl_plan.offsets = cand_plan.offsets;
+                best_isl_plan.total_len = cand_plan.total_len;
+                let tl = cand_plan.total_len;
+                best_isl_plan.kinds[..tl].copy_from_slice(&cand_plan.kinds[..tl]);
+                best_isl_plan.vals[..tl].copy_from_slice(&cand_plan.vals[..tl]);
+            }
+            let delta = cand_m.objective - cur_m.objective;
+            let accept =
+                delta >= 0 || (temp > 1.0 && rng.rand_f64() < ((delta as f64) / temp).exp());
+            shadow.observe(&cand_m, cur_m.objective, temp, accept, record);
+            if accept {
+                if cand_m.objective > cur_m.objective {
+                    weights[op] = (weights[op] * 0.98 + 0.15).min(10.0);
+                } else {
+                    weights[op] = (weights[op] * 0.995 + 0.005).max(0.2);
+                }
+                canonicalize_state(&mut cand_st, &cand_m, prob);
+                std::mem::swap(&mut cur_st, &mut cand_st);
+                cur_m = cand_m;
+            } else {
+                weights[op] = (weights[op] * 0.997).max(0.2);
+            }
+        }
+        shadow.log("deterministic", tid);
+        if best_isl_obj > i64::MIN / 4 {
+            (best_isl_obj, Some(*best_isl_plan))
+        } else {
+            (i64::MIN / 2, None)
+        }
+    };
+
+    let mut slot_outs: Vec<(i64, Option<FlatPlan>)> = (0..ni).map(|_| (i64::MIN / 2, None)).collect();
+    if worker_threads == 1 {
+        for (tid, out_slot) in slot_outs.iter_mut().enumerate() {
+            let isl_dl = deadline_opt.map(|dl| {
+                let now = Instant::now();
+                if now >= dl {
+                    dl
+                } else {
+                    let rem_isl = (ni - tid).max(1) as f64;
+                    let slice = dl.saturating_duration_since(now).as_secs_f64() / rem_isl;
+                    (now + Duration::from_secs_f64(slice)).min(dl)
+                }
+            });
+            if isl_dl.is_some_and(|dl| Instant::now() >= dl) {
+                break;
+            }
+            *out_slot = eval_island(tid, isl_dl, &mut base_ws);
+        }
+    } else {
+        let num_waves = ni.div_ceil(worker_threads).max(1);
+        for (w_idx, out_chunk) in slot_outs.chunks_mut(worker_threads).enumerate() {
+            let wave_dl = deadline_opt.map(|dl| {
+                let now = Instant::now();
+                if now >= dl {
+                    dl
+                } else {
+                    let rem_w = (num_waves - w_idx).max(1) as f64;
+                    let slice = dl.saturating_duration_since(now).as_secs_f64() / rem_w;
+                    (now + Duration::from_secs_f64(slice)).min(dl)
+                }
+            });
+            if wave_dl.is_some_and(|dl| Instant::now() >= dl) {
+                break;
+            }
+            let base_tid = w_idx * worker_threads;
+            let eval_ref = &eval_island;
+            thread::scope(|scope| {
+                for (off, out_slot) in out_chunk.iter_mut().enumerate() {
+                    let tid = base_tid + off;
+                    scope.spawn(move || {
+                        let mut ws = Box::new(DecodeWorkspace::new());
+                        ws.observe_optimistic = observe_optimistic;
+                        *out_slot = eval_ref(tid, wave_dl, &mut ws);
+                    });
                 }
             });
         }
-    });
+    }
 
     for (tid, (obj, plan_opt)) in slot_outs.into_iter().enumerate() {
         if let Some(pl) = plan_opt {
@@ -12871,5 +12987,36 @@ mod tests {
             prod,
         );
         assert_eq!(spen, 0, "polish stage flank pen must also be 0 for NE (30,3) + SE (31,27) under production default");
+    }
+
+    #[test]
+    fn test_solve_day_core_det_islands_single_thread_matches_four_thread_islands() {
+        let prob = road_corridor(7, Some(3), 8, 12);
+        let warm = ([0, 1, 1], [0]);
+        let p_1t_4isl = solve_day_core_det_islands(
+            &prob,
+            Some((&warm.0, &warm.1)),
+            None,
+            64,
+            None,
+            2026,
+            4,
+            1,
+        );
+        let p_4t_4isl = solve_day_core_det_islands(
+            &prob,
+            Some((&warm.0, &warm.1)),
+            None,
+            64,
+            None,
+            2026,
+            4,
+            4,
+        );
+        assert_eq!(p_1t_4isl.offsets, p_4t_4isl.offsets);
+        assert_eq!(p_1t_4isl.total_len, p_4t_4isl.total_len);
+        let tl = p_1t_4isl.total_len;
+        assert_eq!(p_1t_4isl.kinds[..tl], p_4t_4isl.kinds[..tl]);
+        assert_eq!(p_1t_4isl.vals[..tl], p_4t_4isl.vals[..tl]);
     }
 }
