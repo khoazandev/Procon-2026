@@ -1667,14 +1667,61 @@ fn merge_top_combo(top_k: &mut Vec<TopCombo>, combo: TopCombo, cap: usize) {
     }
 }
 
+type VisitLayers = [BitMask256; MAX_AGENTS - 1];
+
+#[derive(Clone, Copy, Default)]
+struct StockLimits {
+    by_capacity: VisitLayers,
+    max_binding_capacity: usize,
+}
+
+impl StockLimits {
+    fn new(stocks: &[i32], patrols: usize) -> Self {
+        let mut limits = Self::default();
+        for (spot, &stock) in stocks.iter().enumerate() {
+            if stock > 0 && (stock as usize) < patrols {
+                let capacity = stock as usize;
+                limits.by_capacity[capacity - 1].set(spot as i32);
+                limits.max_binding_capacity = limits.max_binding_capacity.max(capacity);
+            }
+        }
+        limits
+    }
+
+    #[inline]
+    fn duplicates(&self, visits: &VisitLayers, spots: &BitMask256, prior_patrols: usize) -> i32 {
+        let mut count = 0;
+        for capacity in 0..self.max_binding_capacity.min(prior_patrols) {
+            for (word, &seen) in visits[capacity].w.iter().enumerate() {
+                count += (seen & self.by_capacity[capacity].w[word] & spots.w[word]).count_ones() as i32;
+            }
+        }
+        count
+    }
+
+    #[inline]
+    fn record(&self, visits: &mut VisitLayers, spots: &BitMask256, prior_patrols: usize) {
+        let active = self.max_binding_capacity.min(prior_patrols + 1);
+        if active == 0 {
+            return;
+        }
+        // Layer k records spots visited by at least k + 1 patrols.
+        for k in (1..active).rev() {
+            for word in 0..4 {
+                visits[k].w[word] |= visits[k - 1].w[word] & spots.w[word];
+            }
+        }
+        visits[0].bitor_assign(spots);
+    }
+}
+
 struct StitchDfsCtx<'a> {
     prob: &'a SolverProblem,
     cands: &'a [Vec<PatrolColumn>],
     suffix_chain_union: &'a [BitMask256],
     suffix_max_sum_chains: &'a [i32],
     suffix_max_udons: &'a [i32],
-    single_stock_mask: BitMask256,
-    two_stock_mask: BitMask256,
+    stock_limits: StockLimits,
     oracle_tbl: &'a [i64; MAX_CELLS],
     shared_bound: &'a AtomicI64,
     deadline: Instant,
@@ -1718,8 +1765,7 @@ impl<'a> StitchDfsCtx<'a> {
         p: usize,
         sel: &mut [u16; MAX_AGENTS],
         curr_chains: BitMask256,
-        spots_1: BitMask256,
-        spots_2: BitMask256,
+        visits: &VisitLayers,
         curr_udons: i32,
         curr_tie: i64,
         reqs: &mut [RefuelReqSpec; MAX_AGENTS],
@@ -1772,19 +1818,20 @@ impl<'a> StitchDfsCtx<'a> {
         let shard = &self.cands[p];
         let mut curr_or_match = curr_chains;
         curr_or_match.bitor_assign(&self.prob.match_chain_mask);
-        let mut ord = [(0i64, 0u16); STITCH_POOL_CAP];
+        let mut ord = [((0, 0, 0), 0u16); STITCH_POOL_CAP];
         let mut ord_len = 0usize;
         for (ci, col) in shard.iter().enumerate().take(STITCH_POOL_CAP) {
-            let mn = col.chain_mask.popcount_andnot(&curr_or_match) as i64;
-            let md = col.chain_mask.popcount_andnot(&curr_chains) as i64;
-            let key = mn * 1_000_000 + md * 10_000 + (col.udon_count as i64) * 16 - (ci as i64);
-            ord[ord_len] = (key, ci as u16);
+            let mn = col.chain_mask.popcount_andnot(&curr_or_match);
+            let md = col.chain_mask.popcount_andnot(&curr_chains);
+            let marginal_udons = i32::from(col.udon_count)
+                - self.stock_limits.duplicates(visits, &col.spot_mask, p);
+            ord[ord_len] = ((mn, md, marginal_udons), ci as u16);
             ord_len += 1;
         }
-        ord[..ord_len].sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        ord[..ord_len].sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let lim = ord_len.min(self.branch_cap);
 
-        for &(_, ci_u16) in &ord[..lim] {
+        for &((_, _, marginal_udons), ci_u16) in &ord[..lim] {
             let ci = ci_u16 as usize;
             let col = &shard[ci];
             if self.timed_out {
@@ -1807,22 +1854,15 @@ impl<'a> StitchDfsCtx<'a> {
 
             let (next_chains, _) = bitor_and_popcount_256(&curr_chains, &col.chain_mask);
 
-            // Multi-stock exact udon accounting up to stock 2 + >=3 pass-through
-            let mut over_1 = BitMask256::default();
-            let mut over_2 = BitMask256::default();
-            let mut next_spots_1 = spots_1;
-            let mut next_spots_2 = spots_2;
-            for w in 0..4 {
-                let m = col.spot_mask.w[w];
-                let hit_1 = spots_1.w[w] & m;
-                let hit_2 = spots_2.w[w] & m;
-                over_1.w[w] = hit_1 & self.single_stock_mask.w[w];
-                over_2.w[w] = hit_2 & self.two_stock_mask.w[w];
-                next_spots_2.w[w] |= hit_1;
-                next_spots_1.w[w] |= m;
-            }
-            let dup_udons = over_1.popcount() + over_2.popcount();
-            let next_udons = curr_udons + (col.udon_count as i32) - dup_udons;
+            let next_udons = curr_udons + marginal_udons;
+            let mut next_visits;
+            let next_visits = if self.stock_limits.max_binding_capacity > 0 && p + 1 < self.prob.num_patrols {
+                next_visits = *visits;
+                self.stock_limits.record(&mut next_visits, &col.spot_mask, p);
+                &next_visits
+            } else {
+                visits
+            };
 
             let ec = col.end_cell as usize;
             let ob = if ec < MAX_CELLS { self.oracle_tbl[ec] } else { 0 };
@@ -1833,8 +1873,7 @@ impl<'a> StitchDfsCtx<'a> {
                 p + 1,
                 sel,
                 next_chains,
-                next_spots_1,
-                next_spots_2,
+                next_visits,
                 next_udons,
                 next_tie,
                 reqs,
@@ -2025,15 +2064,7 @@ impl ExactSetPackingStitcher {
             suffix_max_udons[p] = suffix_max_udons[p + 1] + max_u;
         }
 
-        let mut single_stock_mask = BitMask256::default();
-        let mut two_stock_mask = BitMask256::default();
-        for s in 0..prob.num_spots {
-            if prob.spot_stock[s] == 1 {
-                single_stock_mask.set(s as i32);
-            } else if prob.spot_stock[s] == 2 {
-                two_stock_mask.set(s as i32);
-            }
-        }
+        let stock_limits = StockLimits::new(&prob.spot_stock[..prob.num_spots], np);
 
         let shared_bound = AtomicI64::new(-1);
         let mut global_top_k: Vec<TopCombo> = Vec::with_capacity(16);
@@ -2043,8 +2074,7 @@ impl ExactSetPackingStitcher {
         {
             let mut g_sel = [0u16; MAX_AGENTS];
             let mut g_chains = BitMask256::default();
-            let mut g_spots_1 = BitMask256::default();
-            let mut g_spots_2 = BitMask256::default();
+            let mut g_visits = VisitLayers::default();
             let mut g_udons = 0i32;
             let mut g_tie = 0i64;
             let mut ok = true;
@@ -2057,13 +2087,8 @@ impl ExactSetPackingStitcher {
                     }
                     let (uc, dc) = bitor_and_popcount_256(&g_chains, &col.chain_mask);
                     let nc = uc.popcount_andnot(&prob.match_chain_mask);
-                    let mut dup = 0i32;
-                    for w in 0..4 {
-                        let m = col.spot_mask.w[w];
-                        dup += ((g_spots_1.w[w] & m) & single_stock_mask.w[w]).count_ones() as i32;
-                        dup += ((g_spots_2.w[w] & m) & two_stock_mask.w[w]).count_ones() as i32;
-                    }
-                    let marg_u = (col.udon_count as i32) - dup;
+                    let dup = stock_limits.duplicates(&g_visits, &col.spot_mask, p);
+                    let marg_u = i32::from(col.udon_count) - dup;
                     let ec = (col.end_cell as usize).min(MAX_CELLS - 1);
                     let tie = (col.continuation_val - col.road_risk_cost) + oracle_tbl[ec];
                     let key = (nc, dc, marg_u, tie);
@@ -2076,16 +2101,9 @@ impl ExactSetPackingStitcher {
                     let col = &cands[p][ci];
                     g_sel[p] = ci as u16;
                     g_chains.bitor_assign(&col.chain_mask);
-                    let mut dup = 0i32;
-                    for w in 0..4 {
-                        let m = col.spot_mask.w[w];
-                        let hit_1 = g_spots_1.w[w] & m;
-                        dup += (hit_1 & single_stock_mask.w[w]).count_ones() as i32;
-                        dup += ((g_spots_2.w[w] & m) & two_stock_mask.w[w]).count_ones() as i32;
-                        g_spots_2.w[w] |= hit_1;
-                        g_spots_1.w[w] |= m;
-                    }
-                    g_udons += (col.udon_count as i32) - dup;
+                    let dup = stock_limits.duplicates(&g_visits, &col.spot_mask, p);
+                    stock_limits.record(&mut g_visits, &col.spot_mask, p);
+                    g_udons += i32::from(col.udon_count) - dup;
                     let ec = (col.end_cell as usize).min(MAX_CELLS - 1);
                     g_tie += (col.continuation_val - col.road_risk_cost) + oracle_tbl[ec];
                 } else {
@@ -2127,8 +2145,7 @@ impl ExactSetPackingStitcher {
                 suffix_chain_union: &suffix_chain_union,
                 suffix_max_sum_chains: &suffix_max_sum_chains,
                 suffix_max_udons: &suffix_max_udons,
-                single_stock_mask,
-                two_stock_mask,
+                stock_limits,
                 oracle_tbl: &oracle_tbl,
                 shared_bound: &shared_bound,
                 deadline,
@@ -2150,8 +2167,7 @@ impl ExactSetPackingStitcher {
                     0,
                     &mut sel_buf,
                     BitMask256::default(),
-                    BitMask256::default(),
-                    BitMask256::default(),
+                    &VisitLayers::default(),
                     0,
                     0,
                     &mut req_buf,
@@ -2170,7 +2186,7 @@ impl ExactSetPackingStitcher {
                 }
                 let lim0 = cands[0].len().min(cap);
                 let lim1 = cands[1].len().min(cap);
-                let mut pairs: Vec<(i64, u16, u16)> = Vec::with_capacity(lim0 * lim1);
+                let mut pairs = Vec::with_capacity(lim0 * lim1);
                 for c0 in 0..lim0 {
                     let col0 = &cands[0][c0];
                     if col0.need_refuel_count > 0 {
@@ -2179,14 +2195,15 @@ impl ExactSetPackingStitcher {
                             continue;
                         }
                     }
+                    let mut first_visits = VisitLayers::default();
+                    stock_limits.record(&mut first_visits, &col0.spot_mask, 0);
                     for c1 in 0..lim1 {
                         let col1 = &cands[1][c1];
                         let (u01, d01) = bitor_and_popcount_256(&col0.chain_mask, &col1.chain_mask);
                         let n01 = u01.popcount_andnot(&prob.match_chain_mask);
-                        let key = (n01 as i64) * 1_000_000
-                            + (d01 as i64) * 10_000
-                            + ((col0.udon_count + col1.udon_count) as i64) * 16
-                            - ((c0 + c1) as i64);
+                        let pair_udons = i32::from(col0.udon_count) + i32::from(col1.udon_count)
+                            - stock_limits.duplicates(&first_visits, &col1.spot_mask, 1);
+                        let key = (n01, d01, pair_udons, std::cmp::Reverse(c0 + c1));
                         pairs.push((key, c0 as u16, c1 as u16));
                     }
                 }
@@ -2215,8 +2232,7 @@ impl ExactSetPackingStitcher {
                                 suffix_chain_union: su_ref,
                                 suffix_max_sum_chains: ss_ref,
                                 suffix_max_udons: smu_ref,
-                                single_stock_mask,
-                                two_stock_mask,
+                                stock_limits,
                                 oracle_tbl: ot_ref,
                                 shared_bound: sb_ref,
                                 deadline,
@@ -2254,18 +2270,11 @@ impl ExactSetPackingStitcher {
                                 }
                                 let (ch01, _) =
                                     bitor_and_popcount_256(&col0.chain_mask, &col1.chain_mask);
-                                let mut sp1 = col0.spot_mask;
-                                let mut sp2 = BitMask256::default();
-                                let mut dup = 0i32;
-                                for w in 0..4 {
-                                    let m = col1.spot_mask.w[w];
-                                    let hit1 = sp1.w[w] & m;
-                                    dup += (hit1 & single_stock_mask.w[w]).count_ones() as i32;
-                                    sp2.w[w] = hit1;
-                                    sp1.w[w] |= m;
-                                }
-                                let ud01 =
-                                    (col0.udon_count as i32) + (col1.udon_count as i32) - dup;
+                                let mut visits = VisitLayers::default();
+                                stock_limits.record(&mut visits, &col0.spot_mask, 0);
+                                let dup = stock_limits.duplicates(&visits, &col1.spot_mask, 1);
+                                stock_limits.record(&mut visits, &col1.spot_mask, 1);
+                                let ud01 = i32::from(col0.udon_count) + i32::from(col1.udon_count) - dup;
                                 let ec0 = (col0.end_cell as usize).min(MAX_CELLS - 1);
                                 let ec1 = (col1.end_cell as usize).min(MAX_CELLS - 1);
                                 let tie01 = (col0.continuation_val - col0.road_risk_cost)
@@ -2274,7 +2283,7 @@ impl ExactSetPackingStitcher {
                                     + ot_ref[ec1];
                                 sel_buf[0] = c0_u16;
                                 sel_buf[1] = c1_u16;
-                                ctx.dfs(2, &mut sel_buf, ch01, sp1, sp2, ud01, tie01, &mut req_buf, r_cnt);
+                                ctx.dfs(2, &mut sel_buf, ch01, &visits, ud01, tie01, &mut req_buf, r_cnt);
                             }
                             *wo.lock().unwrap() = (ctx.combos_evaluated, ctx.top_k);
                         });
@@ -2531,6 +2540,63 @@ impl ExactSetPackingStitcher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regression_stitcher_prefers_stock_available_after_three_visits() {
+        let cfg = crate::wire::parse_match_config(&crate::json::parse_json(r#"{
+            "map":{"width":7,"height":1,"cells":[[0,0,0,0,0,0,0]]},
+            "agents":[0,1,2,3],"daySteps":[10],"fuelLimits":20,
+            "players":1,"busyThreshold":2,"jammedThreshold":4,
+            "spots":[{"brand":0,"pos":4,"stocks":3},{"brand":0,"pos":5,"stocks":3},{"brand":0,"pos":6,"stocks":1}]
+        }"#).unwrap()).unwrap();
+        let mask = BitMask256::default();
+        let prob = SolverProblem::from_config(
+            &cfg, &[0; 7], None, &cfg.spot_stock, &mask, &[0; 4],
+            &cfg.agent_starts, &[20; 4], 1, 0,
+        );
+        let mut chain = mask;
+        chain.set(0);
+        let mut visited = mask;
+        visited.set(0);
+        visited.set(1);
+        let mut cands: Vec<_> = (0..4)
+            .map(|slot| {
+                let mut col = make_emergency_wait_column(slot);
+                col.spot_mask = visited;
+                col.chain_mask = chain;
+                col.udon_count = 2;
+                vec![col]
+            })
+            .collect();
+        let mut alternate = make_emergency_wait_column(3);
+        alternate.spot_mask.set(2);
+        alternate.chain_mask = chain;
+        alternate.udon_count = 1;
+        let exhausted = cands[3][0].clone();
+        cands[3].resize(24, exhausted);
+        cands[3].push(alternate);
+
+        let mut ctx = StitchDfsCtx {
+            prob: &prob,
+            cands: &cands,
+            suffix_chain_union: &[chain, chain, chain, chain, mask],
+            suffix_max_sum_chains: &[4, 3, 2, 1, 0],
+            suffix_max_udons: &[8, 6, 4, 2, 0],
+            stock_limits: StockLimits::new(&cfg.spot_stock, 4),
+            oracle_tbl: &[0; MAX_CELLS],
+            shared_bound: &AtomicI64::new(-1),
+            deadline: Instant::now() + Duration::from_secs(1),
+            branch_cap: 1,
+            combos_evaluated: 0,
+            timed_out: false,
+            best_new_chains: 0,
+            best_daily_chains: 0,
+            top_k: Vec::new(),
+        };
+        ctx.dfs(0, &mut [0; MAX_AGENTS], mask, &VisitLayers::default(), 0, 0,
+            &mut [RefuelReqSpec::default(); MAX_AGENTS], 0);
+        assert_eq!(ctx.top_k[0].udons, 7);
+    }
 
     #[test]
     fn test_exact_set_packing_stitcher_recombines_two_suboptimal_plans_into_4_chains() {

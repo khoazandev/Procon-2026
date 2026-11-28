@@ -315,6 +315,12 @@ fn compute_k_median_tanker_sets(
     (results, extra_cands)
 }
 
+type RoleRankKey = (i32, i32, i32, i32, i32);
+
+fn role_rank_key(unique: i32, daily: i32, udons: i32, tankers: usize, idx: usize) -> RoleRankKey {
+    (unique, daily, udons, -(tankers as i32), -(idx as i32))
+}
+
 fn roles_vec_from_tankers(na: usize, tankers: &[usize]) -> Vec<i32> {
     let mut roles = vec![0i32; na];
     for &t in tankers {
@@ -582,7 +588,6 @@ fn allocate_fleet_roles_bounded(
         (eff_players, 1)
     };
 
-    type RoleRankKey = (i32, i32, i32, i32, i32, i32);
     let num_cands = eval_cands.len();
     let mut stage1_results: Vec<Option<(RoleRankKey, Vec<i32>)>> = vec![None; num_cands];
     let s1_guard = if cfg.num_cells > 450 {
@@ -764,14 +769,7 @@ fn allocate_fleet_roles_bounded(
             return None;
         }
         let uniq_c = match_chains.popcount();
-        let key = (
-            daily_chains_sum + uniq_c * 2,
-            uniq_c,
-            daily_chains_sum,
-            total_udons,
-            -(r_cnt as i32),
-            -(idx_c as i32),
-        );
+        let key = role_rank_key(uniq_c, daily_chains_sum, total_udons, r_cnt, idx_c);
         Some((key, roles))
     };
 
@@ -1188,14 +1186,7 @@ fn allocate_fleet_roles_bounded(
                     return None;
                 }
                 let uniq_c = match_chains.popcount();
-                let key = (
-                    daily_chains_sum + uniq_c * 2,
-                    uniq_c,
-                    daily_chains_sum,
-                    total_udons,
-                    -(r_cnt as i32),
-                    -(orig_idx as i32),
-                );
+                let key = role_rank_key(uniq_c, daily_chains_sum, total_udons, r_cnt, orig_idx);
                 Some((key, roles))
             };
 
@@ -1383,7 +1374,7 @@ fn allocate_fleet_roles_offline_inner(
             (eff_players, 1)
         };
 
-        let mut cand_results: Vec<Option<((i32, i32, i32, i32, i32, i32), Vec<i32>)>> =
+        let mut cand_results: Vec<Option<(RoleRankKey, Vec<i32>)>> =
             vec![None; num_cands];
         let mc_ref = mc_opt.as_ref();
 
@@ -1650,21 +1641,14 @@ fn allocate_fleet_roles_offline_inner(
                         }
 
                         let uniq_c = match_chains.popcount();
-                        let key = (
-                            daily_chains_sum + uniq_c * 2,
-                            uniq_c,
-                            daily_chains_sum,
-                            total_udons,
-                            -(*r_cnt as i32),
-                            -(idx_c as i32),
-                        );
+                        let key = role_rank_key(uniq_c, daily_chains_sum, total_udons, *r_cnt, idx_c);
                         *out_slot = Some((key, roles));
                     });
                 }
             });
         }
 
-        let mut best_key: Option<(i32, i32, i32, i32, i32, i32)> = None;
+        let mut best_key: Option<RoleRankKey> = None;
         let mut best_roles: Option<Vec<i32>> = None;
         for item in cand_results.into_iter().flatten() {
             if best_key.map_or(true, |bk| item.0 > bk) {
@@ -1692,6 +1676,13 @@ fn allocate_fleet_roles_offline_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn regression_role_rollout_ranks_by_contest_score() {
+        assert!(role_rank_key(32, 300, 300, 2, 1) > role_rank_key(31, 305, 400, 1, 0));
+        assert!(role_rank_key(32, 301, 301, 2, 1) > role_rank_key(32, 300, 400, 1, 0));
+        assert!(role_rank_key(32, 300, 301, 2, 1) > role_rank_key(32, 300, 300, 1, 0));
+    }
 
     #[test]
     fn test_allocate_fleet_roles_abundant_fuel_single_agent_and_rollout() {

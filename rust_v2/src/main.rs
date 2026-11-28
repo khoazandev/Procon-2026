@@ -807,7 +807,7 @@ fn print_live_report(tag: &str, rep: &hexudon_v2::http_client::LiveMatchReport) 
         rep.daily_chains_sum,
         rep.total_udons,
         rep.mismatches.len(),
-        !rep.day_timings.iter().any(|t| t.uncertain_submission),
+        rep.score_verified,
     );
 }
 
@@ -942,9 +942,9 @@ fn load_practice_top1(root: &Path) -> HashMap<String, (i64, i64, i64)> {
 fn server_score(client: &mut VnServerClient) -> Option<(i64, i64, i64)> {
     let res = client.get_result().ok()??;
     let detail = res.get("detail")?.as_obj()?;
-    let (_, d) = detail.first()?;
-    let num = |k: &str| d.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
-    Some((num("distinct_types"), num("cumulative_daily_types"), num("total_servings")))
+    let [(_, d)] = detail else { return None };
+    let num = |k: &str| d.get(k).and_then(JsonVal::as_i64);
+    Some((num("distinct_types")?, num("cumulative_daily_types")?, num("total_servings")?))
 }
 
 fn run_practice_all(a: PracticeAllArgs) -> Result<(), String> {
@@ -980,8 +980,10 @@ fn run_practice_all(a: PracticeAllArgs) -> Result<(), String> {
         ) {
             Ok(rep) => {
                 print_live_report("VN", &rep);
-                let ours = (rep.unique_chains as i64, rep.daily_chains_sum as i64, rep.total_udons as i64);
-                (g.name.clone(), Some(ours), server_score(&mut client), top1.get(&g.game_id).copied())
+                let ours = rep.score_verified.then_some((
+                    i64::from(rep.unique_chains), i64::from(rep.daily_chains_sum), i64::from(rep.total_udons),
+                ));
+                (g.name.clone(), ours, server_score(&mut client), top1.get(&g.game_id).copied())
             }
             Err(e) => {
                 eprintln!("[practice-all] {} failed: {}", g.name, e);

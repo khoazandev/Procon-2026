@@ -74,6 +74,7 @@ pub struct LiveMatchReport {
     pub role_alloc_ms: f64,
     pub role_select_ms: Option<f64>,
     pub role_accepted: bool,
+    pub score_verified: bool,
     pub roles: Vec<i32>,
 }
 
@@ -757,23 +758,14 @@ impl MatchServerApi for JpServerClient {
         self.http.intended_day = Some(day);
         let reply = self.http.request_json("POST", "/", Some(&body));
         self.http.intended_day = None;
-        match reply? {
-            Some(val) => {
-                let rev_ok = val.as_obj().is_some()
-                    && val
-                        .get("revision")
-                        .and_then(|r| r.as_i64())
-                        .unwrap_or(-1)
-                        >= 0;
-                if !rev_ok {
-                    return Err(ApiError::PlanRejected(to_json_string(&val)));
-                }
-                Ok(val)
-            }
-            None => Err(ApiError::PlanRejected(
-                "empty response from JP POST /".to_string(),
-            )),
+        let val = reply?.ok_or_else(|| ApiError::Parse("empty JP plan acknowledgment".into()))?;
+        let revision = val.get("revision").and_then(JsonVal::as_f64)
+            .filter(|n| n.fract() == 0.0 && *n >= i32::MIN as f64 && *n <= i32::MAX as f64)
+            .ok_or_else(|| ApiError::Parse(format!("invalid JP plan acknowledgment: {}", to_json_string(&val))))?;
+        if revision < 0.0 {
+            return Err(ApiError::PlanRejected(to_json_string(&val)));
         }
+        Ok(val)
     }
 
     fn get_result(&mut self) -> Result<Option<JsonVal>, ApiError> {
@@ -1118,7 +1110,7 @@ pub fn run_live_match_with_cluster(
     commander: Option<&crate::cluster::ClusterCommander>,
 ) -> Result<LiveMatchReport, ApiError> {
     static NEXT_MATCH_EPOCH: AtomicU32 = AtomicU32::new(1);
-    let match_epoch = NEXT_MATCH_EPOCH.fetch_add(1, AtomicOrd::Relaxed).max(1);
+    let mut match_epoch = NEXT_MATCH_EPOCH.fetch_add(1, AtomicOrd::Relaxed).max(1);
     let poll_dur = Duration::from_millis(poll_ms.max(1));
 
     // 1. Poll match configuration
@@ -1200,16 +1192,13 @@ pub fn run_live_match_with_cluster(
         Instant::now() + Duration::from_secs_f64(alloc_budget_ms / 1000.0)
     };
     let alloc_t0 = Instant::now();
-    let kinds = crate::roles::allocate_fleet_roles_online(
+    let mut kinds = crate::roles::allocate_fleet_roles_online(
         &cfg,
         alloc_deadline,
         threads.max(1),
         fast_roles,
     );
     let role_alloc_ms = alloc_t0.elapsed().as_secs_f64() * 1000.0;
-    if let Some(cmd) = commander {
-        cmd.broadcast_match_init(match_epoch, &to_json_string(&cfg_json), &kinds);
-    }
     let submit_dl = role_window_deadline.max(Instant::now() + Duration::from_millis(250));
     let (role_accepted, role_select_ms) =
         match submit_kinds_with_retry(api, &kinds, submit_dl, verbose) {
@@ -1233,6 +1222,14 @@ pub fn run_live_match_with_cluster(
 
     let n_days = cfg.day_steps.len();
     let na = cfg.num_agents;
+    let raw_cluster_config = commander.map(|_| to_json_string(&cfg_json));
+    let mut worker_roles = None;
+    if let (Some(cmd), Some(raw)) = (commander.filter(|_| role_accepted), &raw_cluster_config) {
+        cmd.broadcast_match_init(match_epoch, raw, &kinds);
+        worker_roles = Some(kinds.clone());
+    }
+    let mut confirmed_roles = vec![role_accepted; na];
+    let mut score_verified = true;
     let mut submissions_per_day = vec![0usize; n_days];
     let mut day_timings = Vec::with_capacity(n_days);
     let mut mismatches: Vec<(usize, Vec<(i32, i32)>, Vec<(i32, i32)>)> = Vec::new();
@@ -1289,43 +1286,77 @@ pub fn run_live_match_with_cluster(
         let day = info.day;
         let day_usize = day as usize;
         let current_day_1idx = day + 1;
-
-        // Compare server (pos, fuel) against expected end-of-previous-day state
-        let mut agent_cells = cfg.agent_starts.clone();
-        let mut agent_fuels = vec![cfg.fuel_limit; na];
+        score_verified &= day == done_day + 1;
+        let mut changed_roles = false;
         for (a, obs) in info.agents.iter().take(na).enumerate() {
-            agent_cells[a] = obs.pos;
-            agent_fuels[a] = obs.fuel;
+            if let Some(kind @ (0 | 1)) = obs.kind {
+                changed_roles |= kinds[a] != kind;
+                kinds[a] = kind;
+                confirmed_roles[a] = true;
+            }
         }
-        let got_pos_fuel: Vec<(i32, i32)> = (0..na)
-            .map(|a| (agent_cells[a], agent_fuels[a]))
-            .collect();
-        if let Some(ref exp) = expected_pos_fuel {
-            if exp != &got_pos_fuel {
-                if verbose {
-                    eprintln!(
-                        "[live] SIM MISMATCH at start of day {}: expected {:?}, server {:?}",
-                        day, exp, got_pos_fuel
-                    );
+        let roles_known = confirmed_roles.iter().all(|&confirmed| confirmed);
+        if changed_roles {
+            score_verified &= done_day < 0;
+            if verbose {
+                eprintln!("[live] day {}: using server roles {:?}", current_day_1idx, kinds);
+            }
+        }
+        if roles_known && worker_roles.as_ref() != Some(&kinds) {
+            if let (Some(cmd), Some(raw)) = (commander, &raw_cluster_config) {
+                if worker_roles.is_some() {
+                    match_epoch = NEXT_MATCH_EPOCH.fetch_add(1, AtomicOrd::Relaxed).max(1);
                 }
-                mismatches.push((day_usize, exp.clone(), got_pos_fuel));
+                cmd.broadcast_match_init(match_epoch, raw, &kinds);
+                worker_roles = Some(kinds.clone());
             }
         }
 
         let road_state = info.build_road_state(cfg.num_cells);
+        let grid = Box::new(GridInfo::new(cfg.width, cfg.height, &cfg.terrain, &road_state));
+        let state_known = info.agents.len() == na && info.agents.iter().enumerate().all(|(a, obs)| {
+            let cell = obs.pos as usize;
+            cell < grid.n && grid.is_pond[cell] == 0
+                && (kinds[a] == 1 || (0..=cfg.fuel_limit).contains(&obs.fuel))
+        });
+        let traffic_known = (day == 0 || !cfg.is_road.contains(&1)
+            || day_val.get("traffics").and_then(JsonVal::as_arr).is_some())
+            && info.traffics.iter().all(|&(cell, status)| {
+                cfg.is_road.get(cell as usize) == Some(&1) && (0..=2).contains(&status)
+            });
+        let model_ready = roles_known && state_known && traffic_known;
+
+        // Compare only snapshots with a complete set of observed positions and fuel levels.
+        let mut agent_cells = cfg.agent_starts.clone();
+        let mut agent_fuels = vec![cfg.fuel_limit; na];
+        if state_known {
+            for (a, obs) in info.agents.iter().enumerate() {
+                agent_cells[a] = obs.pos;
+                agent_fuels[a] = obs.fuel;
+            }
+            if let Some(ref exp) = expected_pos_fuel {
+                let actual: Vec<_> = info.agents.iter().map(|obs| (obs.pos, obs.fuel)).collect();
+                if exp != &actual {
+                    if verbose {
+                        eprintln!(
+                            "[live] SIM MISMATCH at start of day {}: expected {:?}, server {:?}",
+                            day, exp, actual
+                        );
+                    }
+                    mismatches.push((day_usize, exp.clone(), actual));
+                }
+            }
+        }
+
         let prev_stays_opt = if has_prev_stays {
             Some(&prev_road_stays[..cfg.num_cells])
         } else {
             None
         };
         let parsed_others = parse_others(&info.others, cfg.num_cells);
-        crowd_hist.update(&cfg, day, &road_state, &parsed_others, prev_stays_opt);
-        let grid = Box::new(GridInfo::new(
-            cfg.width,
-            cfg.height,
-            &cfg.terrain,
-            &road_state,
-        ));
+        if model_ready {
+            crowd_hist.update(&cfg, day, &road_state, &parsed_others, prev_stays_opt);
+        }
 
         let now_unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -1369,35 +1400,45 @@ pub fn run_live_match_with_cluster(
         let emergency_plan = make_emergency_wait_plan(na, ds);
 
         // Phase 1 (< 5ms): Blitz seed + strict validation
-        let seed_out = seed_day_fast(
-            &cfg,
-            &road_state,
-            &cfg.spot_stock,
-            &match_collected_chains,
-            &kinds,
-            &agent_cells,
-            &agent_fuels,
-            current_day_1idx,
-            TacticalStyle::Blitz,
-        );
-        let mut p1_plan = seed_out.plan;
-        let mut p1_trace = simulate_day_trace(
-            &grid,
-            ds,
-            cfg.fuel_limit,
-            cfg.num_spots,
-            na,
-            &cfg.cell_spot,
-            &cfg.spot_chain,
-            &cfg.spot_stock,
-            &kinds,
-            &agent_cells,
-            &agent_fuels,
-            None,
-            &p1_plan,
-            true,
-        );
-        if !p1_trace.valid {
+        let mut p1_plan = if model_ready {
+            seed_day_fast(
+                &cfg,
+                &road_state,
+                &cfg.spot_stock,
+                &match_collected_chains,
+                &kinds,
+                &agent_cells,
+                &agent_fuels,
+                current_day_1idx,
+                TacticalStyle::Blitz,
+            ).plan
+        } else {
+            if verbose {
+                eprintln!("[live] day {}: using WAIT with incomplete server state", current_day_1idx);
+            }
+            emergency_plan.clone()
+        };
+        let mut p1_trace = if model_ready {
+            simulate_day_trace(
+                &grid,
+                ds,
+                cfg.fuel_limit,
+                cfg.num_spots,
+                na,
+                &cfg.cell_spot,
+                &cfg.spot_chain,
+                &cfg.spot_stock,
+                &kinds,
+                &agent_cells,
+                &agent_fuels,
+                None,
+                &p1_plan,
+                true,
+            )
+        } else {
+            crate::sim::SimTraceResult::default()
+        };
+        if model_ready && !p1_trace.valid {
             p1_plan = emergency_plan.clone();
             p1_trace = simulate_day_trace(
                 &grid,
@@ -1483,7 +1524,7 @@ pub fn run_live_match_with_cluster(
         let optimize = || {
             let start = Instant::now();
             let rem_ms = soft_deadline.saturating_duration_since(start).as_secs_f64() * 1_000.0;
-            if rem_ms < 40.0 {
+            if !model_ready || rem_ms < 40.0 {
                 return (None, 0.0);
             }
             let day_seed = 2026u64.wrapping_add((day as u64).wrapping_mul(97));
@@ -1629,16 +1670,17 @@ pub fn run_live_match_with_cluster(
             uncertain_submission,
         });
 
-        if uncertain_submission {
-            // The next day's server observations provide position and fuel, but
-            // they cannot prove which plan supplied this day's score and stays.
+        score_verified &= last_ack.is_some();
+        if uncertain_submission || !model_ready {
+            // Position and fuel alone cannot recover the score from this day.
+            score_verified = false;
             expected_pos_fuel = None;
             has_prev_stays = false;
             prev_spot_tours = None;
             done_day = day;
             days_completed += 1;
             if verbose {
-                eprintln!("[live] day {}: unconfirmed final submission; skipping unverified score and traffic history", current_day_1idx);
+                eprintln!("[live] day {}: skipping unverified score and traffic history", current_day_1idx);
             }
             continue;
         }
@@ -1661,6 +1703,7 @@ pub fn run_live_match_with_cluster(
             true,
         );
         if !exec_trace.valid {
+            score_verified = false;
             exec_trace = simulate_day_trace(
                 &grid,
                 ds,
@@ -1733,6 +1776,7 @@ pub fn run_live_match_with_cluster(
     Ok(LiveMatchReport {
         days_completed,
         submissions_per_day,
+        score_verified: score_verified && mismatches.is_empty(),
         mismatches,
         unique_chains: match_collected_chains.popcount(),
         daily_chains_sum,
@@ -1805,6 +1849,68 @@ mod tests {
         let result = run_live_match(&mut practice, 0.30, 1, 0.02, 1, false);
         assert!(matches!(result, Err(ApiError::Transport(s)) if s.contains("no self-paced submission was confirmed")));
         assert_eq!(practice.requests, 2);
+    }
+
+    #[test]
+    fn regression_live_uses_server_roles_after_rejected_registration() {
+        struct MatchWithLockedRoles { complete: bool }
+        impl MatchServerApi for MatchWithLockedRoles {
+            fn mode(&self) -> MatchMode { MatchMode::Practice }
+
+            fn get_config(&mut self) -> Result<Option<JsonVal>, ApiError> {
+                Ok(Some(parse_json(r#"{
+                    "map":{"width":5,"height":1,"cells":[[0,0,0,0,0]]},
+                    "agents":[0,2,4],"daySteps":[2],"daySeconds":[4],
+                    "fuelLimits":8,"players":1,
+                    "busyThreshold":2,"jammedThreshold":4,
+                    "spots":[{"brand":0,"pos":1,"stocks":2}]
+                }"#).unwrap()))
+            }
+
+            fn submit_kinds(&mut self, kinds: &[i32]) -> Result<(), ApiError> {
+                assert_eq!(kinds, &[0, 0, 0]);
+                if self.complete {
+                    Err(ApiError::PlanRejected("roles already locked".into()))
+                } else {
+                    Ok(())
+                }
+            }
+
+            fn get_day(&mut self) -> Result<Option<JsonVal>, ApiError> {
+                let raw = if self.complete {
+                    r#"{"day":0,"agents":[{"pos":0,"fuel":8,"kind":1},
+                        {"pos":2,"fuel":8,"kind":0},{"pos":4,"fuel":8,"kind":0}],
+                        "others":[],"traffics":[]}"#
+                } else {
+                    r#"{"day":0,"agents":[{"pos":0,"fuel":8,"kind":0}],
+                        "others":[],"traffics":[]}"#
+                };
+                Ok(Some(parse_json(raw).unwrap()))
+            }
+
+            fn submit_plan(&mut self, _: i32, actions: &[Vec<i32>]) -> Result<JsonVal, ApiError> {
+                if !self.complete {
+                    assert_eq!(actions, &[vec![-2], vec![-2], vec![-2]]);
+                }
+                Ok(JsonVal::Num(1.0))
+            }
+
+            fn get_result(&mut self) -> Result<Option<JsonVal>, ApiError> { Ok(None) }
+        }
+
+        let report = run_live_match(
+            &mut MatchWithLockedRoles { complete: true }, 0.1, 1, 0.01, 1, false,
+        ).unwrap();
+        assert!(!report.role_accepted);
+        assert_eq!(report.roles, [1, 0, 0]);
+        assert_eq!(report.total_udons, 1);
+        assert!(report.score_verified);
+
+        let partial = run_live_match(
+            &mut MatchWithLockedRoles { complete: false }, 0.1, 1, 0.01, 1, false,
+        ).unwrap();
+        assert_eq!(partial.submissions_per_day, [1]);
+        assert!(!partial.score_verified);
     }
 
     #[test]
@@ -2036,6 +2142,31 @@ mod tests {
             if let Some(h) = self.handle.take() {
                 let _ = h.join();
             }
+        }
+    }
+
+    #[test]
+    fn regression_jp_distinguishes_invalid_acks_from_plan_rejection() {
+        for (body, expected) in [
+            (r#"{"revision":0}"#, "accepted"),
+            (r#"{"revision":-1}"#, "rejected"),
+            (r#"{"revision":-0.5}"#, "unknown"),
+            ("{}", "unknown"),
+            ("", "unknown"),
+        ] {
+            let server = LoopbackServer::spawn(move |req, stream| {
+                assert_eq!(req.method, "POST");
+                write_mock_resp(stream, 200, "OK", body, false);
+            });
+            let mut client = JpServerClient::new(&server.base_url(), "test-token", 5);
+            let reply = client.submit_plan(0, &[vec![-2]]);
+            let actual = match reply {
+                Ok(_) => "accepted",
+                Err(ApiError::PlanRejected(_)) => "rejected",
+                Err(ApiError::Parse(_)) => "unknown",
+                Err(err) => panic!("unexpected ACK error: {err}"),
+            };
+            assert_eq!(actual, expected, "response body: {body:?}");
         }
     }
 

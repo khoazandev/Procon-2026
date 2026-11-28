@@ -400,7 +400,11 @@ pub fn parse_day_info(v: &JsonVal) -> Result<DayInfo, String> {
     for av in ag_arr {
         let pos = req_i32(av, "pos")?;
         let fuel = req_i32(av, "fuel")?;
-        let kind = av.get("kind").and_then(|k| k.as_i32());
+        let kind = match av.get("kind").and_then(JsonVal::as_f64) {
+            Some(0.0) => Some(0),
+            Some(1.0) => Some(1),
+            _ => None,
+        };
         agents.push(AgentDayObs { pos, fuel, kind });
     }
 
