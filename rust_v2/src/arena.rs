@@ -1,13 +1,14 @@
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
 use std::fs::{self, OpenOptions};
-use std::io::{Write as IoWrite, stdout};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Write as IoWrite, stdout};
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use crate::grid::{BitMask256, GridInfo, INF_DIST};
+use crate::grid::{compute_sssp_mode, BitMask256, GridInfo, INF_DIST, MAX_CELLS};
 use crate::json::{parse_json, to_json_string, JsonVal};
 use crate::polish::score_config_plan;
-use crate::roles::allocate_fleet_roles;
+use crate::roles::{allocate_fleet_roles, inspect_fleet_roles, RoleCandidateEval};
 use crate::seeder::{seed_day_fast, TacticalStyle};
 use crate::sim::{simulate_day_trace, FlatPlan, SimTraceResult, TrafficTracker};
 use crate::solver::{solve_day_matheuristic, MatheuristicOptions};
@@ -38,6 +39,7 @@ pub struct MapBenchRow {
 pub(crate) struct DayTraceSnap {
     pub start_cells: Vec<i32>,
     pub start_fuels: Vec<i32>,
+    pub end_fuels: Vec<i32>,
     pub collected_mask: BitMask256,
     pub daily_chains: i32,
     pub udons: i32,
@@ -302,26 +304,50 @@ pub(crate) fn run_multi_team_arena_with_detail(
     ref_top1: Option<(i32, i32)>,
     verbose_days: bool,
 ) -> (MapBenchRow, ArenaMatchDetail) {
-    let t_start = Instant::now();
-    let eff_threads = resolve_threads(threads);
     let n_teams = num_teams.max(1);
     let mut eff_cfg = cfg.clone();
     eff_cfg.players = n_teams;
-
-    let na = eff_cfg.num_agents;
-    let n_days = eff_cfg.day_steps.len();
-
     let t0_roles = allocate_fleet_roles(&eff_cfg, 250.0);
     let rival_roles = if n_teams > 1 {
         allocate_fleet_roles(&eff_cfg, 0.0)
     } else {
         Vec::new()
     };
+    run_arena_with_fixed_roles(
+        suite,
+        map_name,
+        &eff_cfg,
+        &t0_roles,
+        &rival_roles,
+        budget_sec,
+        threads,
+        ref_top1,
+        verbose_days,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_arena_with_fixed_roles(
+    suite: &str,
+    map_name: &str,
+    eff_cfg: &MatchConfig,
+    t0_roles: &[i32],
+    rival_roles: &[i32],
+    budget_sec: f64,
+    threads: usize,
+    ref_top1: Option<(i32, i32)>,
+    verbose_days: bool,
+) -> (MapBenchRow, ArenaMatchDetail) {
+    let t_start = Instant::now();
+    let eff_threads = resolve_threads(threads);
+    let n_teams = eff_cfg.players.max(1);
+    let na = eff_cfg.num_agents;
+    let n_days = eff_cfg.day_steps.len();
 
     let mut tracker = TrafficTracker::new(eff_cfg.busy, eff_cfg.jammed);
-    let mut t0_state = TeamRuntimeState::new(&eff_cfg);
+    let mut t0_state = TeamRuntimeState::new(eff_cfg);
     let mut rivals: Vec<TeamRuntimeState> = (1..n_teams)
-        .map(|_| TeamRuntimeState::new(&eff_cfg))
+        .map(|_| TeamRuntimeState::new(eff_cfg))
         .collect();
 
     let mut prev_road_stays = vec![0i32; eff_cfg.num_cells];
@@ -375,7 +401,7 @@ pub(crate) fn run_multi_team_arena_with_detail(
             let cfg_ref = &eff_cfg;
             let rs_ref = road_state.as_slice();
             let grid_ref: &GridInfo = &grid;
-            let r_roles_ref = rival_roles.as_slice();
+            let r_roles_ref = rival_roles;
 
             std::thread::scope(|scope| {
                 for (ci, (st_chunk, tr_chunk)) in rivals
@@ -495,6 +521,7 @@ pub(crate) fn run_multi_team_arena_with_detail(
         detail.day_snaps.push(DayTraceSnap {
             start_cells: t0_state.agent_cells.clone(),
             start_fuels: t0_state.agent_fuels.clone(),
+            end_fuels: t0_trace.end_fuels[..na].to_vec(),
             collected_mask: t0_trace.daily_chain_mask,
             daily_chains: t0_trace.daily_chains,
             udons: t0_trace.udons,
@@ -557,7 +584,7 @@ pub(crate) fn run_multi_team_arena_with_detail(
         ref_top1_udons: ref_top1.map(|x| x.1),
         invalid_days,
         elapsed_sec,
-        roles: t0_roles,
+        roles: t0_roles.to_vec(),
     };
 
     (row, detail)
@@ -2498,6 +2525,7 @@ pub fn diagnose_map_ext(
             detail.day_snaps.push(DayTraceSnap {
                 start_cells: team.agent_cells.clone(),
                 start_fuels: team.agent_fuels.clone(),
+                end_fuels: t0_trace.end_fuels[..na].to_vec(),
                 collected_mask: t0_trace.daily_chain_mask,
                 daily_chains: t0_trace.daily_chains,
                 udons: t0_trace.udons,
@@ -2810,6 +2838,704 @@ pub fn diagnose_map_ext(
     fs::write(out_path, pretty.as_bytes())
         .map_err(|e| format!("write {}: {}", out_path.display(), e))?;
     println!("Saved diagnostics -> {}", out_path.display());
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub struct RoleSweepOptions {
+    pub maps_dir: PathBuf,
+    pub map_filter: Option<String>,
+    pub teams: i32,
+    pub budget_sec: f64,
+    pub max_r: usize,
+    pub threads: usize,
+    pub limit: usize,
+    pub out_jsonl: PathBuf,
+    pub resume: bool,
+}
+
+fn enum_tanker_combos_rec(
+    na: usize,
+    r: usize,
+    start: usize,
+    cur: &mut Vec<usize>,
+    out: &mut Vec<Vec<usize>>,
+) {
+    if cur.len() == r {
+        out.push(cur.clone());
+        return;
+    }
+    for i in start..na {
+        cur.push(i);
+        enum_tanker_combos_rec(na, r, i + 1, cur, out);
+        cur.pop();
+    }
+}
+
+fn enumerate_tanker_configs(na: usize, max_r: usize) -> Vec<Vec<usize>> {
+    let cap_r = max_r.min(na.saturating_sub(1));
+    let mut out = Vec::new();
+    let mut cur = Vec::new();
+    for r in 0..=cap_r {
+        enum_tanker_combos_rec(na, r, 0, &mut cur, &mut out);
+    }
+    out
+}
+
+fn terrain_label(internal_t: i32) -> &'static str {
+    match internal_t {
+        0 => "PLAIN",
+        1 => "MOUNTAIN",
+        2 => "POND",
+        3 => "ROAD",
+        _ => "UNKNOWN",
+    }
+}
+
+fn format_eta(sec: f64) -> String {
+    if !sec.is_finite() || sec < 0.0 {
+        return "?".to_string();
+    }
+    let s = sec.round() as u64;
+    if s >= 3600 {
+        format!("{}h{:02}m", s / 3600, (s % 3600) / 60)
+    } else if s >= 60 {
+        format!("{}m{:02}s", s / 60, s % 60)
+    } else {
+        format!("{}s", s)
+    }
+}
+
+fn collect_role_sweep_maps(opts: &RoleSweepOptions) -> Result<Vec<(String, PathBuf)>, String> {
+    if let Some(ref mf) = opts.map_filter {
+        let cand = PathBuf::from(mf);
+        if cand.is_file() {
+            let stem = cand
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("custom_map")
+                .to_string();
+            return Ok(vec![(stem, cand)]);
+        }
+    }
+    if !opts.maps_dir.is_dir() {
+        return Err(format!(
+            "maps directory does not exist: {}",
+            opts.maps_dir.display()
+        ));
+    }
+    let mut entries: Vec<(String, PathBuf)> = Vec::new();
+    let rd = fs::read_dir(&opts.maps_dir)
+        .map_err(|e| format!("read_dir {}: {}", opts.maps_dir.display(), e))?;
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_file() {
+            continue;
+        }
+        let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let fl = fname.to_ascii_lowercase();
+        if !fl.ends_with(".json") || fl == "manifest.json" || fl == "example_config.json" {
+            continue;
+        }
+        let stem = p
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(fname)
+            .to_string();
+        if matches_map_filter(&stem, opts.map_filter.as_deref()) {
+            entries.push((stem, p));
+        }
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    if opts.limit > 0 && entries.len() > opts.limit {
+        entries.truncate(opts.limit);
+    }
+    if entries.is_empty() {
+        return Err(format!(
+            "no matching .json map files found in {}",
+            opts.maps_dir.display()
+        ));
+    }
+    Ok(entries)
+}
+
+#[derive(Clone, Debug)]
+struct SweepRecSummary {
+    map_name: String,
+    r: usize,
+    tanker_ids: Vec<usize>,
+    is_roles_pick: bool,
+    in_eval_cands: bool,
+    rollout_key: Option<(i32, i32, i32, i32, i32, i32)>,
+    unique_chains: i32,
+    num_chains: i32,
+    daily_sum: i32,
+    ceiling: i32,
+    udons: i32,
+    invalid_days: i32,
+    elapsed_sec: f64,
+    u_steps: usize,
+    u_fuel: usize,
+    u_tank: usize,
+    r_missed: usize,
+    tanker_spot_dist_sum: i64,
+    max_tanker_patrol_dist: i32,
+}
+
+impl SweepRecSummary {
+    fn rank_key(&self) -> (i32, i32, i32, i32, i32) {
+        (
+            if self.invalid_days == 0 { 1 } else { 0 },
+            self.unique_chains,
+            self.daily_sum,
+            self.udons,
+            -(self.r as i32),
+        )
+    }
+
+    fn from_json(v: &JsonVal) -> Option<Self> {
+        let map_name = v.get("map")?.as_str()?.to_string();
+        let tanker_ids: Vec<usize> = v
+            .get("tanker_ids")?
+            .as_arr()?
+            .iter()
+            .filter_map(|x| x.as_i32().map(|n| n.max(0) as usize))
+            .collect();
+        let rollout_key = v.get("rollout_key").and_then(|rk| {
+            let a = rk.as_arr()?;
+            if a.len() == 6 {
+                Some((
+                    a[0].as_i32()?,
+                    a[1].as_i32()?,
+                    a[2].as_i32()?,
+                    a[3].as_i32()?,
+                    a[4].as_i32()?,
+                    a[5].as_i32()?,
+                ))
+            } else {
+                None
+            }
+        });
+        Some(Self {
+            map_name,
+            r: v.get("r")?.as_i32()?.max(0) as usize,
+            tanker_ids,
+            is_roles_pick: v.get("is_roles_pick").and_then(|x| x.as_bool()).unwrap_or(false),
+            in_eval_cands: v.get("in_eval_cands").and_then(|x| x.as_bool()).unwrap_or(false),
+            rollout_key,
+            unique_chains: v.get("unique_chains")?.as_i32()?,
+            num_chains: v.get("num_chains").and_then(|x| x.as_i32()).unwrap_or(0),
+            daily_sum: v.get("daily_sum")?.as_i32()?,
+            ceiling: v.get("ceiling").and_then(|x| x.as_i32()).unwrap_or(0),
+            udons: v.get("udons")?.as_i32()?,
+            invalid_days: v.get("invalid_days").and_then(|x| x.as_i32()).unwrap_or(0),
+            elapsed_sec: v.get("elapsed_sec").and_then(|x| x.as_f64()).unwrap_or(0.0),
+            u_steps: v.get("missed_unreachable_steps").and_then(|x| x.as_i32()).unwrap_or(0) as usize,
+            u_fuel: v.get("missed_unreachable_fuel").and_then(|x| x.as_i32()).unwrap_or(0) as usize,
+            u_tank: v.get("missed_tanker_rescuable").and_then(|x| x.as_i32()).unwrap_or(0) as usize,
+            r_missed: v.get("missed_reachable_missed").and_then(|x| x.as_i32()).unwrap_or(0) as usize,
+            tanker_spot_dist_sum: v
+                .get("tanker_spot_dist_sum")
+                .and_then(|x| x.as_i32())
+                .unwrap_or(-1) as i64,
+            max_tanker_patrol_dist: v
+                .get("max_tanker_patrol_dist")
+                .and_then(|x| x.as_i32())
+                .unwrap_or(0),
+        })
+    }
+}
+
+fn write_role_sweep_summary_csv(csv_path: &Path, map_order: &[String], by_map: &HashMap<String, Vec<SweepRecSummary>>) {
+    let mut csv = String::from(
+        "map,configs_done,roles_pick_tk,pick_uniq,pick_daily,pick_udons,oracle_best_tk,best_uniq,best_daily,best_udons,gap_uniq,gap_daily,gap_udons,best_in_eval_cands,pick_rank_in_sweep,best_miss_steps,best_miss_fuel,best_miss_reach\n",
+    );
+    for m in map_order {
+        let Some(recs) = by_map.get(m) else {
+            continue;
+        };
+        if recs.is_empty() {
+            continue;
+        }
+        let mut sorted = recs.clone();
+        sorted.sort_by(|a, b| b.rank_key().cmp(&a.rank_key()));
+        let best = &sorted[0];
+        let pick_opt = recs.iter().find(|r| r.is_roles_pick);
+        let pick_rank = pick_opt
+            .and_then(|p| sorted.iter().position(|x| x.tanker_ids == p.tanker_ids).map(|i| i + 1))
+            .unwrap_or(0);
+        let fmt_tk = |ids: &[usize]| -> String {
+            ids.iter()
+                .map(|x| x.to_string())
+                .collect::<Vec<_>>()
+                .join("+")
+        };
+        let (p_tk, p_u, p_d, p_ud) = match pick_opt {
+            Some(p) => (fmt_tk(&p.tanker_ids), p.unique_chains, p.daily_sum, p.udons),
+            None => ("?".to_string(), 0, 0, 0),
+        };
+        let _ = writeln!(
+            csv,
+            "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+            m,
+            recs.len(),
+            p_tk,
+            p_u,
+            p_d,
+            p_ud,
+            fmt_tk(&best.tanker_ids),
+            best.unique_chains,
+            best.daily_sum,
+            best.udons,
+            best.unique_chains - p_u,
+            best.daily_sum - p_d,
+            best.udons - p_ud,
+            best.in_eval_cands,
+            pick_rank,
+            best.u_steps,
+            best.u_fuel,
+            best.r_missed,
+        );
+    }
+    let _ = fs::write(csv_path, csv.as_bytes());
+}
+
+pub fn run_role_sweep(opts: &RoleSweepOptions) -> Result<(), String> {
+    let maps = collect_role_sweep_maps(opts)?;
+    if let Some(parent) = opts.out_jsonl.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("create_dir_all {}: {}", parent.display(), e))?;
+        }
+    }
+    let csv_path = opts.out_jsonl.with_extension("summary.csv");
+
+    let mut done_keys: HashSet<(String, Vec<usize>)> = HashSet::new();
+    let mut by_map: HashMap<String, Vec<SweepRecSummary>> = HashMap::new();
+    if opts.resume && opts.out_jsonl.exists() {
+        let f = fs::File::open(&opts.out_jsonl)
+            .map_err(|e| format!("open {} for resume: {}", opts.out_jsonl.display(), e))?;
+        for line in BufReader::new(f).lines().map_while(Result::ok) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(jv) = parse_json(trimmed) {
+                if let Some(rec) = SweepRecSummary::from_json(&jv) {
+                    done_keys.insert((rec.map_name.clone(), rec.tanker_ids.clone()));
+                    by_map.entry(rec.map_name.clone()).or_default().push(rec);
+                }
+            }
+        }
+        println!(
+            "[role-sweep] resume loaded {} completed configs from {}",
+            done_keys.len(),
+            opts.out_jsonl.display()
+        );
+    }
+
+    let mut out_file = OpenOptions::new()
+        .create(true)
+        .append(opts.resume)
+        .write(true)
+        .truncate(!opts.resume)
+        .open(&opts.out_jsonl)
+        .map_err(|e| format!("open {} for write: {}", opts.out_jsonl.display(), e))?;
+
+    let map_names_order: Vec<String> = maps.iter().map(|(n, _)| n.clone()).collect();
+    let total_maps = maps.len();
+    let run_t0 = Instant::now();
+    let mut configs_run_now = 0usize;
+    let mut elapsed_run_sec = 0.0f64;
+
+    println!(
+        "=== ROLE-SWEEP START: {} maps | teams={} | budget={:.2}s/day | max_r={} | out={} ===",
+        total_maps,
+        if opts.teams == 0 {
+            "map_default".to_string()
+        } else {
+            opts.teams.to_string()
+        },
+        opts.budget_sec,
+        opts.max_r,
+        opts.out_jsonl.display()
+    );
+    let _ = stdout().flush();
+
+    // Estimate total configs lazily by reading agent counts once per map
+    let mut parsed_maps: Vec<(String, MatchConfig, Vec<Vec<usize>>)> = Vec::with_capacity(total_maps);
+    let mut total_configs_all = 0usize;
+    for (m_name, m_path) in &maps {
+        let raw = fs::read_to_string(m_path)
+            .map_err(|e| format!("read {}: {}", m_path.display(), e))?;
+        let jv = parse_json(&raw)
+            .map_err(|e| format!("parse {}: {}", m_path.display(), e))?;
+        let mut cfg = parse_match_config(&jv)
+            .map_err(|e| format!("config {}: {}", m_path.display(), e))?;
+        if opts.teams > 0 {
+            cfg.players = opts.teams;
+        }
+        let combos = enumerate_tanker_configs(cfg.num_agents, opts.max_r);
+        total_configs_all += combos.len();
+        parsed_maps.push((m_name.clone(), cfg, combos));
+    }
+    let mut remaining_configs_all: usize = parsed_maps
+        .iter()
+        .map(|(mn, _, combos)| {
+            combos
+                .iter()
+                .filter(|tk| !done_keys.contains(&(mn.clone(), (*tk).clone())))
+                .count()
+        })
+        .sum();
+
+    println!(
+        "[role-sweep] total_configs={} | pending_configs={}",
+        total_configs_all, remaining_configs_all
+    );
+    let _ = stdout().flush();
+
+    for (mi, (map_name, eff_cfg, combos)) in parsed_maps.iter().enumerate() {
+        let na = eff_cfg.num_agents;
+        let n_teams = eff_cfg.players.max(1);
+        let (roles_pick, cand_evals): (Vec<i32>, Vec<RoleCandidateEval>) =
+            inspect_fleet_roles(eff_cfg, 250.0);
+        let rival_roles = if n_teams > 1 {
+            allocate_fleet_roles(eff_cfg, 0.0)
+        } else {
+            Vec::new()
+        };
+
+        // Precompute smooth-road distances from each agent start for tanker geometry metrics
+        let smooth_rs = vec![0i32; eff_cfg.num_cells];
+        let smooth_grid = Box::new(GridInfo::new(
+            eff_cfg.width,
+            eff_cfg.height,
+            &eff_cfg.terrain,
+            &smooth_rs,
+        ));
+        let zero_pen: Box<[u64; MAX_CELLS]> = vec![0u64; MAX_CELLS]
+            .into_boxed_slice()
+            .try_into()
+            .unwrap();
+        let mut agent_to_cell_steps: Vec<Vec<i32>> = Vec::with_capacity(na);
+        let mut out_steps = vec![INF_DIST; eff_cfg.num_cells];
+        let mut out_fuel = vec![INF_DIST; eff_cfg.num_cells];
+        let mut out_dir = vec![-1i8; eff_cfg.num_cells];
+        for a in 0..na {
+            let src = eff_cfg.agent_starts[a].max(0) as usize;
+            if src < eff_cfg.num_cells {
+                compute_sssp_mode(
+                    &smooth_grid,
+                    src,
+                    2,
+                    &zero_pen,
+                    &zero_pen,
+                    &mut out_steps,
+                    &mut out_fuel,
+                    &mut out_dir,
+                );
+                agent_to_cell_steps.push(out_steps.clone());
+            } else {
+                agent_to_cell_steps.push(vec![INF_DIST; eff_cfg.num_cells]);
+            }
+        }
+
+        let n_combos = combos.len();
+        let mut pending_in_map = combos
+            .iter()
+            .filter(|tk| !done_keys.contains(&(map_name.clone(), (*tk).clone())))
+            .count();
+
+        for (ci, tk_ids) in combos.iter().enumerate() {
+            if done_keys.contains(&(map_name.clone(), tk_ids.clone())) {
+                continue;
+            }
+            let mut t0_roles = vec![0i32; na];
+            for &t in tk_ids {
+                if t < na {
+                    t0_roles[t] = 1;
+                }
+            }
+            let is_roles_pick = t0_roles == roles_pick;
+            let eval_match = cand_evals.iter().find(|ce| ce.roles == t0_roles);
+            let in_eval_cands = eval_match.is_some();
+            let rollout_key = eval_match.and_then(|ce| ce.rollout_key);
+
+            let (row, detail) = run_arena_with_fixed_roles(
+                "role_sweep",
+                map_name,
+                eff_cfg,
+                &t0_roles,
+                &rival_roles,
+                opts.budget_sec,
+                opts.threads,
+                None,
+                false,
+            );
+
+            // Per-day diagnostics
+            let mut day_min_pf = Vec::with_capacity(detail.day_snaps.len());
+            let mut day_jams = Vec::with_capacity(detail.day_snaps.len());
+            let mut u_steps = 0usize;
+            let mut u_fuel = 0usize;
+            let mut u_tank = 0usize;
+            let mut r_missed = 0usize;
+
+            for (d_idx, snap) in detail.day_snaps.iter().enumerate() {
+                let ds = eff_cfg.day_steps[d_idx];
+                let rs = &detail.day_road_states[d_idx];
+                let jams = rs.iter().filter(|&&s| s == 2).count() as i32;
+                day_jams.push(jams);
+
+                let mut min_pf = eff_cfg.fuel_limit;
+                for a in 0..na {
+                    if t0_roles[a] == 0 {
+                        min_pf = min_pf.min(snap.end_fuels[a]);
+                    }
+                }
+                day_min_pf.push(min_pf);
+
+                let g = GridInfo::new(eff_cfg.width, eff_cfg.height, &eff_cfg.terrain, rs);
+                let diags = classify_day_missed_chains(
+                    eff_cfg,
+                    &g,
+                    ds,
+                    &t0_roles,
+                    &snap.start_cells,
+                    &snap.start_fuels,
+                    &snap.collected_mask,
+                );
+                u_steps += diags.iter().filter(|x| x.class == LossClass::UnreachableSteps).count();
+                u_fuel += diags.iter().filter(|x| x.class == LossClass::UnreachableFuel).count();
+                u_tank += diags.iter().filter(|x| x.tanker_rescuable).count();
+                r_missed += diags.iter().filter(|x| x.class == LossClass::ReachableMissed).count();
+            }
+
+            // Tanker geometry features
+            let tanker_terrains: Vec<&str> = tk_ids
+                .iter()
+                .map(|&t| {
+                    let c = eff_cfg.agent_starts[t].max(0) as usize;
+                    if c < eff_cfg.terrain.len() {
+                        terrain_label(eff_cfg.terrain[c])
+                    } else {
+                        "UNKNOWN"
+                    }
+                })
+                .collect();
+            let tanker_spot_dist_sum: i64 = if tk_ids.is_empty() {
+                -1
+            } else {
+                let mut sum = 0i64;
+                for s in 0..eff_cfg.num_spots {
+                    let sc = eff_cfg.spot_cell[s].max(0) as usize;
+                    let md = tk_ids
+                        .iter()
+                        .map(|&t| agent_to_cell_steps[t].get(sc).copied().unwrap_or(INF_DIST))
+                        .min()
+                        .unwrap_or(INF_DIST);
+                    sum += if md >= INF_DIST { 10_000 } else { md as i64 };
+                }
+                sum
+            };
+            let max_tanker_patrol_dist: i32 = if tk_ids.is_empty() {
+                0
+            } else {
+                let mut mx = 0i32;
+                for p in 0..na {
+                    if t0_roles[p] != 0 {
+                        continue;
+                    }
+                    let pc = eff_cfg.agent_starts[p].max(0) as usize;
+                    let md = tk_ids
+                        .iter()
+                        .map(|&t| agent_to_cell_steps[t].get(pc).copied().unwrap_or(INF_DIST))
+                        .min()
+                        .unwrap_or(INF_DIST);
+                    if md > mx {
+                        mx = md;
+                    }
+                }
+                mx
+            };
+
+            let json_rec = JsonVal::Obj(vec![
+                ("map".into(), JsonVal::Str(map_name.clone())),
+                ("teams".into(), JsonVal::Num(n_teams as f64)),
+                ("budget_sec".into(), JsonVal::Num(round3(opts.budget_sec))),
+                ("agents".into(), JsonVal::Num(na as f64)),
+                ("r".into(), JsonVal::Num(tk_ids.len() as f64)),
+                (
+                    "tanker_ids".into(),
+                    JsonVal::Arr(tk_ids.iter().map(|&x| JsonVal::Num(x as f64)).collect()),
+                ),
+                (
+                    "roles".into(),
+                    JsonVal::Arr(t0_roles.iter().map(|&x| JsonVal::Num(x as f64)).collect()),
+                ),
+                ("is_roles_pick".into(), JsonVal::Bool(is_roles_pick)),
+                ("in_eval_cands".into(), JsonVal::Bool(in_eval_cands)),
+                (
+                    "rollout_key".into(),
+                    rollout_key.map_or(JsonVal::Null, |k| {
+                        JsonVal::Arr(vec![
+                            JsonVal::Num(k.0 as f64),
+                            JsonVal::Num(k.1 as f64),
+                            JsonVal::Num(k.2 as f64),
+                            JsonVal::Num(k.3 as f64),
+                            JsonVal::Num(k.4 as f64),
+                            JsonVal::Num(k.5 as f64),
+                        ])
+                    }),
+                ),
+                ("unique_chains".into(), JsonVal::Num(row.unique_chains as f64)),
+                ("num_chains".into(), JsonVal::Num(row.num_chains as f64)),
+                ("daily_sum".into(), JsonVal::Num(row.daily_sum as f64)),
+                ("ceiling".into(), JsonVal::Num(row.ceiling as f64)),
+                ("udons".into(), JsonVal::Num(row.udons as f64)),
+                ("invalid_days".into(), JsonVal::Num(row.invalid_days as f64)),
+                ("elapsed_sec".into(), JsonVal::Num(round3(row.elapsed_sec))),
+                (
+                    "tanker_terrains".into(),
+                    JsonVal::Arr(
+                        tanker_terrains
+                            .iter()
+                            .map(|s| JsonVal::Str((*s).to_string()))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "tanker_spot_dist_sum".into(),
+                    JsonVal::Num(tanker_spot_dist_sum as f64),
+                ),
+                (
+                    "max_tanker_patrol_dist".into(),
+                    JsonVal::Num(max_tanker_patrol_dist as f64),
+                ),
+                (
+                    "day_min_patrol_fuel".into(),
+                    JsonVal::Arr(day_min_pf.iter().map(|&x| JsonVal::Num(x as f64)).collect()),
+                ),
+                (
+                    "day_jams".into(),
+                    JsonVal::Arr(day_jams.iter().map(|&x| JsonVal::Num(x as f64)).collect()),
+                ),
+                ("missed_unreachable_steps".into(), JsonVal::Num(u_steps as f64)),
+                ("missed_unreachable_fuel".into(), JsonVal::Num(u_fuel as f64)),
+                ("missed_tanker_rescuable".into(), JsonVal::Num(u_tank as f64)),
+                ("missed_reachable_missed".into(), JsonVal::Num(r_missed as f64)),
+            ]);
+
+            writeln!(out_file, "{}", to_json_string(&json_rec))
+                .map_err(|e| format!("write {}: {}", opts.out_jsonl.display(), e))?;
+            out_file
+                .flush()
+                .map_err(|e| format!("flush {}: {}", opts.out_jsonl.display(), e))?;
+
+            let summary_rec = SweepRecSummary {
+                map_name: map_name.clone(),
+                r: tk_ids.len(),
+                tanker_ids: tk_ids.clone(),
+                is_roles_pick,
+                in_eval_cands,
+                rollout_key,
+                unique_chains: row.unique_chains,
+                num_chains: row.num_chains,
+                daily_sum: row.daily_sum,
+                ceiling: row.ceiling,
+                udons: row.udons,
+                invalid_days: row.invalid_days,
+                elapsed_sec: row.elapsed_sec,
+                u_steps,
+                u_fuel,
+                u_tank,
+                r_missed,
+                tanker_spot_dist_sum,
+                max_tanker_patrol_dist,
+            };
+            by_map.entry(map_name.clone()).or_default().push(summary_rec);
+            done_keys.insert((map_name.clone(), tk_ids.clone()));
+
+            configs_run_now += 1;
+            elapsed_run_sec += row.elapsed_sec;
+            remaining_configs_all = remaining_configs_all.saturating_sub(1);
+            pending_in_map = pending_in_map.saturating_sub(1);
+
+            let avg_cfg_sec = elapsed_run_sec / (configs_run_now as f64);
+            let map_eta = format_eta(avg_cfg_sec * (pending_in_map as f64));
+            let total_eta = format_eta(avg_cfg_sec * (remaining_configs_all as f64));
+
+            println!(
+                "[{}/{} {}] [{}/{} r={} tk={:?} pick={} eval={}] uniq={}/{} daily={}/{} ud={} inv={} minF={:?} jam={:?} miss(S/F/R)={}/{}/{} ({:.1}s) | eta map={} all={}",
+                mi + 1,
+                total_maps,
+                map_name,
+                ci + 1,
+                n_combos,
+                tk_ids.len(),
+                tk_ids,
+                if is_roles_pick { "*" } else { "-" },
+                if in_eval_cands { "Y" } else { "N" },
+                row.unique_chains,
+                row.num_chains,
+                row.daily_sum,
+                row.ceiling,
+                row.udons,
+                row.invalid_days,
+                day_min_pf,
+                day_jams,
+                u_steps,
+                u_fuel,
+                r_missed,
+                row.elapsed_sec,
+                map_eta,
+                total_eta
+            );
+            let _ = stdout().flush();
+        }
+
+        if let Some(recs) = by_map.get(map_name) {
+            if !recs.is_empty() {
+                let mut sorted = recs.clone();
+                sorted.sort_by(|a, b| b.rank_key().cmp(&a.rank_key()));
+                let best = &sorted[0];
+                let pick_opt = recs.iter().find(|r| r.is_roles_pick);
+                let (p_tk, p_u, p_d, p_ud) = match pick_opt {
+                    Some(p) => (p.tanker_ids.clone(), p.unique_chains, p.daily_sum, p.udons),
+                    None => (Vec::new(), 0, 0, 0),
+                };
+                println!(
+                    "  ==> [MAP DONE {}] roles_pick={:?} (uniq={}, daily={}, ud={}) | oracle_best={:?} (uniq={}, daily={}, ud={}) | gap_uniq={} gap_daily={:+} | best_in_eval={}",
+                    map_name,
+                    p_tk,
+                    p_u,
+                    p_d,
+                    p_ud,
+                    best.tanker_ids,
+                    best.unique_chains,
+                    best.daily_sum,
+                    best.udons,
+                    best.unique_chains - p_u,
+                    best.daily_sum - p_d,
+                    best.in_eval_cands
+                );
+                let _ = stdout().flush();
+            }
+        }
+        write_role_sweep_summary_csv(&csv_path, &map_names_order, &by_map);
+    }
+
+    println!(
+        "=== ROLE-SWEEP COMPLETE ({} maps, {} configs run in {}) -> {} & {} ===",
+        total_maps,
+        configs_run_now,
+        format_eta(run_t0.elapsed().as_secs_f64()),
+        opts.out_jsonl.display(),
+        csv_path.display()
+    );
     Ok(())
 }
 

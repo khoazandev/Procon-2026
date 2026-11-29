@@ -3,8 +3,8 @@ use std::path::{Path, PathBuf};
 
 use hexudon_v2::arena::{
     bench_jp_official, bench_vn_mock_contest, bench_vn_practice, bench_vn_practice_with_retries,
-    diagnose_map_ext, resolve_threads,
-    write_bench_results_with_budget, MapBenchRow,
+    diagnose_map_ext, resolve_threads, run_role_sweep, write_bench_results_with_budget,
+    MapBenchRow, RoleSweepOptions,
 };
 use hexudon_v2::http_client::{
     run_live_match_with_cluster, vn_game_status, vn_list_games, vn_pick_game, vn_practice_reset,
@@ -113,6 +113,19 @@ pub struct BenchSuiteArgs {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct RoleSweepArgs {
+    pub maps_dir: PathBuf,
+    pub map: Option<String>,
+    pub teams: i32,
+    pub budget_sec: f64,
+    pub max_r: usize,
+    pub threads: usize,
+    pub limit: usize,
+    pub out: PathBuf,
+    pub resume: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum CliCommand {
     Help,
     Version,
@@ -122,6 +135,7 @@ pub enum CliCommand {
     Serve(ServeArgs),
     SelfPlay(SelfPlayArgs),
     Diagnose(DiagnoseArgs),
+    RoleSweep(RoleSweepArgs),
     Worker(WorkerArgs),
     BenchMock(BenchSuiteArgs),
     BenchVn(BenchSuiteArgs),
@@ -588,6 +602,55 @@ fn parse_diagnose_args(tokens: &[String]) -> Result<CliCommand, String> {
     Ok(CliCommand::Diagnose(a))
 }
 
+fn parse_role_sweep_args(tokens: &[String]) -> Result<CliCommand, String> {
+    let mut a = RoleSweepArgs {
+        maps_dir: PathBuf::from("generated_maps"),
+        map: None,
+        teams: 10,
+        budget_sec: 1.5,
+        max_r: 2,
+        threads: 0,
+        limit: 0,
+        out: PathBuf::from(".bench/role_sweep.jsonl"),
+        resume: false,
+    };
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match tokens[i].as_str() {
+            "-h" | "--help" => return Ok(CliCommand::Help),
+            "--maps-dir" => a.maps_dir = PathBuf::from(next_val(tokens, &mut i, "--maps-dir")?),
+            "--map" => a.map = Some(next_val(tokens, &mut i, "--map")?.to_string()),
+            "--teams" => {
+                let raw = next_val(tokens, &mut i, "--teams")?;
+                let v = raw
+                    .parse::<i32>()
+                    .map_err(|_| format!("invalid integer '{}' for --teams", raw))?;
+                if v < 0 {
+                    return Err("flag --teams must be >= 0 (0 = map default)".to_string());
+                }
+                a.teams = v;
+            }
+            "--budget" => {
+                a.budget_sec = parse_f64_flag(next_val(tokens, &mut i, "--budget")?, "--budget")?
+            }
+            "--max-r" => {
+                a.max_r = parse_usize_flag(next_val(tokens, &mut i, "--max-r")?, "--max-r")?
+            }
+            "--threads" => {
+                a.threads = parse_usize_flag(next_val(tokens, &mut i, "--threads")?, "--threads")?
+            }
+            "--limit" => {
+                a.limit = parse_usize_flag(next_val(tokens, &mut i, "--limit")?, "--limit")?
+            }
+            "--out" => a.out = PathBuf::from(next_val(tokens, &mut i, "--out")?),
+            "--resume" => a.resume = true,
+            other => return Err(format!("unknown option '{}' for 'role-sweep'", other)),
+        }
+        i += 1;
+    }
+    Ok(CliCommand::RoleSweep(a))
+}
+
 pub fn parse_cli_args<I, S>(args: I) -> Result<CliCommand, String>
 where
     I: IntoIterator<Item = S>,
@@ -610,6 +673,7 @@ where
         "serve" => parse_serve_args(rest),
         "selfplay" => parse_selfplay_args(rest),
         "diagnose" => parse_diagnose_args(rest),
+        "role-sweep" => parse_role_sweep_args(rest),
         "worker" => parse_worker_args(rest),
         "bench-mock" => match parse_bench_args(rest, ".bench/mock_contest.json", None, false, false)? {
             Some(b) => Ok(CliCommand::BenchMock(b)),
@@ -649,6 +713,7 @@ SUBCOMMANDS:
   serve        Local match server (VN + JP API) with in-process bots, for offline testing
   selfplay     Multi-process self-play arena (N child 'play' clients vs local deadline server)
   diagnose     Classify every lost chain-day (UNREACHABLE_STEPS / UNREACHABLE_FUEL / REACHABLE_MISSED)
+  role-sweep   Exhaustive tanker combination sweep across maps (JSONL + CSV summary + --resume)
   worker       Run PC 2 Core i5 LAN Cluster Worker & Day d+1 Oracle (zero HTTP calls)
   bench-mock   Run 20-team parallel shared-traffic arena on VN Mock Contest maps (8 maps)
   bench-vn     Run solo VN Practice benchmark against captured VN leaderboard (5 maps: Q1..Q5)
@@ -681,6 +746,11 @@ SELFPLAY OPTIONS:
 
 DIAGNOSE OPTIONS:
   hexudon diagnose [--map final_m1] [--budget 2.0] [--teams 10] [--threads 0] [--out .bench/diagnose_<map>.json]
+
+ROLE-SWEEP OPTIONS:
+  hexudon role-sweep [--maps-dir generated_maps] [--map <SUBSTR_OR_FILE>] [--teams 10]
+                     [--budget 1.5] [--max-r 2] [--threads 0] [--limit 0]
+                     [--out .bench/role_sweep.jsonl] [--resume]
 
 WORKER OPTIONS:
   hexudon worker --connect <IP:PORT> [--threads 0]
@@ -1543,6 +1613,26 @@ fn run_cli() -> Result<(), String> {
                 a.to_day,
                 state_in_path.as_deref(),
             )
+        }
+        CliCommand::RoleSweep(a) => {
+            let root = detect_repo_root();
+            let maps_dir = if a.maps_dir.is_absolute() {
+                a.maps_dir
+            } else {
+                root.join(&a.maps_dir)
+            };
+            let out_jsonl = resolve_out_path(&root, &a.out);
+            run_role_sweep(&RoleSweepOptions {
+                maps_dir,
+                map_filter: a.map,
+                teams: a.teams,
+                budget_sec: a.budget_sec,
+                max_r: a.max_r,
+                threads: a.threads,
+                limit: a.limit,
+                out_jsonl,
+                resume: a.resume,
+            })
         }
         CliCommand::Worker(w) => {
             hexudon_v2::cluster::run_worker_blocking(&w.connect, resolve_threads(w.threads))

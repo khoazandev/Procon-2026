@@ -321,8 +321,25 @@ fn roles_vec_from_tankers(na: usize, tankers: &[usize]) -> Vec<i32> {
     roles
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoleCandidateEval {
+    pub roles: Vec<i32>,
+    pub rollout_key: Option<(i32, i32, i32, i32, i32, i32)>,
+}
+
 pub fn allocate_fleet_roles(cfg: &MatchConfig, rollout_budget_ms: f64) -> Vec<i32> {
     allocate_fleet_roles_crowd(
+        cfg,
+        rollout_budget_ms,
+        cfg.players >= 6 && rollout_budget_ms >= 40.0,
+    )
+}
+
+pub fn inspect_fleet_roles(
+    cfg: &MatchConfig,
+    rollout_budget_ms: f64,
+) -> (Vec<i32>, Vec<RoleCandidateEval>) {
+    allocate_fleet_roles_inner(
         cfg,
         rollout_budget_ms,
         cfg.players >= 6 && rollout_budget_ms >= 40.0,
@@ -334,14 +351,36 @@ pub fn allocate_fleet_roles_crowd(
     rollout_budget_ms: f64,
     enable_mc_crowd: bool,
 ) -> Vec<i32> {
+    allocate_fleet_roles_inner(cfg, rollout_budget_ms, enable_mc_crowd).0
+}
+
+fn allocate_fleet_roles_inner(
+    cfg: &MatchConfig,
+    rollout_budget_ms: f64,
+    enable_mc_crowd: bool,
+) -> (Vec<i32>, Vec<RoleCandidateEval>) {
     let na = cfg.num_agents;
     if na <= 1 || cfg.day_steps.is_empty() {
-        return vec![0; na];
+        let r = vec![0; na];
+        return (
+            r.clone(),
+            vec![RoleCandidateEval {
+                roles: r,
+                rollout_key: None,
+            }],
+        );
     }
     let total_steps: i64 = cfg.day_steps.iter().map(|&x| x as i64).sum();
     let fl = cfg.fuel_limit as i64;
     if fl >= 2 * total_steps {
-        return vec![0; na];
+        let r = vec![0; na];
+        return (
+            r.clone(),
+            vec![RoleCandidateEval {
+                roles: r,
+                rollout_key: None,
+            }],
+        );
     }
 
     let max_ds = cfg.day_steps.iter().copied().max().unwrap_or(0);
@@ -734,27 +773,39 @@ pub fn allocate_fleet_roles_crowd(
 
         let mut best_key: Option<(i32, i32, i32, i32, i32, i32)> = None;
         let mut best_roles: Option<Vec<i32>> = None;
-        for item in cand_results.into_iter().flatten() {
-            if best_key.map_or(true, |bk| item.0 > bk) {
-                best_key = Some(item.0);
-                best_roles = Some(item.1);
+        let mut evals: Vec<RoleCandidateEval> = Vec::with_capacity(cand_results.len());
+        for (key, r_vec) in cand_results.into_iter().flatten() {
+            if best_key.map_or(true, |bk| key > bk) {
+                best_key = Some(key);
+                best_roles = Some(r_vec.clone());
             }
+            evals.push(RoleCandidateEval {
+                roles: r_vec,
+                rollout_key: Some(key),
+            });
         }
 
         if let Some(chosen) = best_roles {
-            return chosen;
+            return (chosen, evals);
         }
     }
 
+    let evals: Vec<RoleCandidateEval> = eval_cands
+        .iter()
+        .map(|(_, tks)| RoleCandidateEval {
+            roles: roles_vec_from_tankers(na, tks),
+            rollout_key: None,
+        })
+        .collect();
     let target_r = if eval_cands.len() == 1 {
         eval_cands[0].0
     } else {
         (if na <= 6 { 1 } else { 2 }).min(max_r)
     };
     if let Some((_, tks)) = cand_sets.iter().find(|(kr, _)| *kr == target_r) {
-        return roles_vec_from_tankers(na, tks);
+        return (roles_vec_from_tankers(na, tks), evals);
     }
-    roles_vec_from_tankers(na, &eval_cands[0].1)
+    (roles_vec_from_tankers(na, &eval_cands[0].1), evals)
 }
 
 #[cfg(test)]

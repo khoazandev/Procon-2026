@@ -95,3 +95,51 @@ powershell -ExecutionPolicy Bypass -File rust_v2\build.ps1 -Test
 .\rust_v2\bin\hexudon.exe selfplay   --map Q01 --clients 20 --budget 0.5 --threads 1 --day-seconds 6
 .\rust_v2\bin\hexudon.exe diagnose   --map final_m1 --budget 2.0 --teams 10
 ```
+
+---
+
+## 5. Sinh map `32x32` & Chạy vét cạn Tanker qua đêm (`role-sweep`)
+
+Dùng để tìm điểm yếu của bộ chọn Tanker ([`roles.rs`](rust_v2/src/roles.rs)) bằng cách chạy **tất cả tổ hợp Tanker (`0..=2`)** trên các map `32x32` và đối chiếu với lựa chọn tự động của `roles.rs`.
+
+### Bước 1: Build binary Rust (chạy 1 lần sau khi sửa code)
+```powershell
+# Cách 1 (nếu máy có sẵn clang++ / LLVM-MinGW):
+powershell -ExecutionPolicy Bypass -File rust_v2\build.ps1
+
+# Cách 2 (dùng trực tiếp toolchain GNU mặc định của Rust trên Windows):
+cargo +stable-x86_64-pc-windows-gnu build --release --manifest-path rust_v2\Cargo.toml
+Copy-Item rust_v2\target\release\hexudon.exe rust_v2\bin\hexudon.exe -Force
+```
+
+### Bước 2: Sinh thêm map `32x32` (đã có sẵn 80 map trong `generated_maps/`)
+```powershell
+python tools\gen_maps.py --count 80 --out-dir generated_maps
+```
+
+### Bước 3: Chạy test nhanh 1 map trước khi đi ngủ (~3–7 phút)
+```powershell
+.\rust_v2\bin\hexudon.exe role-sweep --map gen32_001 --teams 10 --budget 1.5 --max-r 2
+```
+
+### Bước 4: Treo máy chạy full toàn bộ 80 map qua đêm (tự lưu liên tục + hỗ trợ chạy tiếp)
+```powershell
+# Budget 1.2s/ngày (~5-6 tiếng cho cả 80 map 32x32 x 29-37 cấu hình Tanker)
+.\rust_v2\bin\hexudon.exe role-sweep --maps-dir generated_maps --teams 10 --budget 1.2 --max-r 2 --out .bench\role_sweep.jsonl
+
+# Nếu bị ngắt giữa chừng, chạy lại đúng lệnh trên kèm --resume để làm tiếp phần còn thiếu:
+.\rust_v2\bin\hexudon.exe role-sweep --maps-dir generated_maps --teams 10 --budget 1.2 --max-r 2 --out .bench\role_sweep.jsonl --resume
+
+# Hoặc chạy riêng trên map giải Nhật (ví dụ final_m1) với budget 2.0s/ngày:
+.\rust_v2\bin\hexudon.exe role-sweep --map official\jp\maps\final_m1.json --teams 10 --budget 2.0 --max-r 2 --out .bench\role_sweep_final_m1.jsonl
+```
+
+### Cách đọc log kết quả (`role_sweep.jsonl` & `role_sweep.summary.csv`)
+- **Mỗi cấu hình xong** ghi ngay 1 dòng vào `.bench/role_sweep.jsonl` (không sợ mất dữ liệu nếu tắt máy) và in ra console:
+  - `pick=*` đánh dấu cấu hình mà `roles.rs` tự chọn; `eval=Y/N` cho biết cấu hình đó có lọt vào danh sách lọc `eval_cands` của `roles.rs` hay bị loại từ đầu.
+  - `uniq / daily / ud`: điểm thật khi chạy `solve_day_matheuristic`.
+  - `minF`: lượng xăng thấp nhất của các Patrol cuối mỗi ngày; `jam`: số ô đường tắc đầu mỗi ngày.
+  - `miss(S/F/R)`: số chuỗi-ngày bị mất do `UNREACHABLE_STEPS` / `UNREACHABLE_FUEL` / `REACHABLE_MISSED`.
+- **Tổng hợp từng map** được lưu tự động vào `.bench/role_sweep.summary.csv`:
+  - Nếu `gap_daily > 0` (hoặc `gap_uniq > 0`) và `best_in_eval_cands = false` → lỗi do bộ lọc `compute_k_median_tanker_sets` / `allowed_r` loại mất Tanker xịn.
+  - Nếu `best_in_eval_cands = true` nhưng `pick_rank_in_sweep > 1` → lỗi do hàm rollout trong `roles.rs` đánh giá sai thứ hạng.
