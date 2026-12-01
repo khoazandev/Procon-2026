@@ -10,6 +10,14 @@ use crate::grid::{
 };
 use crate::sim::{simulate_internal_fast, FlatPlan, SimEvalOut};
 
+struct CompactPathRows {
+    grid: Box<GridInfo>,
+    road_pen: [u64; MAX_CELLS],
+    tanker_road_pen: [u64; MAX_CELLS],
+    spot_bonus: [u64; MAX_CELLS],
+    ready: [bool; MAX_CELLS],
+}
+
 pub struct SolverProblem {
     pub grid: GridInfo,
     pub day_steps: i32,
@@ -63,6 +71,7 @@ pub struct SolverProblem {
     pub apsp_fuel: Vec<i32>,
     pub apsp_dir: Vec<i8>,
     pub(crate) compact_apsp: bool,
+    compact_path_rows: Option<Box<CompactPathRows>>,
     pub tk_steps: Vec<i32>,
     pub tk_dir: Vec<i8>,
     pub nearest_spots: Vec<u16>,
@@ -196,6 +205,7 @@ impl SolverProblem {
             apsp_fuel: Vec::new(),
             apsp_dir: Vec::new(),
             compact_apsp: false,
+            compact_path_rows: None,
             tk_steps: Vec::new(),
             tk_dir: Vec::new(),
             nearest_spots: Vec::new(),
@@ -340,6 +350,7 @@ impl SolverProblem {
         if expired() {
             return false;
         }
+        self.compact_path_rows = None;
         let n = self.grid.n;
         let nn = n * n;
 
@@ -672,10 +683,10 @@ impl SolverProblem {
 
     /// Sparse-source compact APSP for next-day Held-Karp feasibility probes (`< 1 ms` vs `28 ms` full APSP).
     /// Computes exact patrol (modes 0, 1) and tanker SSSP ONLY from `{agent_cell} ∪ {spot_cell}`.
-    fn precompute_sources_apsp_until(&mut self, deadline: Option<Instant>) -> bool {
+    fn precompute_sources_apsp_until(&mut self, deadline: Option<Instant>) -> Option<usize> {
         let expired = || deadline.is_some_and(|d| Instant::now() >= d);
         if expired() {
-            return false;
+            return None;
         }
         let n = self.grid.n;
         let nn = n * n;
@@ -751,6 +762,7 @@ impl SolverProblem {
         self.compact_apsp = true;
         let modes = 2usize;
         if self.apsp_steps.len() != modes * nn {
+            self.compact_path_rows = None;
             self.apsp_steps = vec![INF_DIST; modes * nn];
             self.apsp_fuel = vec![INF_DIST; modes * nn];
             self.apsp_dir = vec![-1; modes * nn];
@@ -758,10 +770,6 @@ impl SolverProblem {
             self.tk_dir = vec![-1; nn];
         }
 
-        let patrol_weights = [
-            sssp_edge_weights(&self.grid, 0, &self.road_pen, &self.spot_bonus),
-            sssp_edge_weights(&self.grid, 1, &self.road_pen, &self.spot_bonus),
-        ];
         let mut tk_road_pen = self.road_pen;
         if self.current_day >= 3 && self.day_steps <= 68 {
             let prefer_plains_over_busy_rd = !self.is_last_day
@@ -790,7 +798,7 @@ impl SolverProblem {
                 }
             }
         }
-        let tanker_weights = sssp_edge_weights(&self.grid, 2, &tk_road_pen, &[0; MAX_CELLS]);
+
 
         let mut need_src = vec![false; n];
         for a in 0..self.num_agents {
@@ -805,14 +813,42 @@ impl SolverProblem {
                 need_src[c as usize] = true;
             }
         }
+        if self.compact_path_rows.as_ref().is_none_or(|rows| {
+            self.grid != *rows.grid
+                || self.road_pen != rows.road_pen
+                || tk_road_pen != rows.tanker_road_pen
+                || self.spot_bonus != rows.spot_bonus
+        }) {
+            self.compact_path_rows = Some(Box::new(CompactPathRows {
+                grid: Box::new(self.grid.clone()),
+                road_pen: self.road_pen,
+                tanker_road_pen: tk_road_pen,
+                spot_bonus: self.spot_bonus,
+                ready: [false; MAX_CELLS],
+            }));
+        }
+        let rows = self.compact_path_rows.as_mut().unwrap();
+        for (need, &ready) in need_src.iter_mut().zip(&rows.ready) {
+            *need &= !ready;
+        }
+        if !need_src.contains(&true) {
+            return (!expired()).then_some(0);
+        }
+
+        let patrol_weights = [
+            sssp_edge_weights(&self.grid, 0, &self.road_pen, &self.spot_bonus),
+            sssp_edge_weights(&self.grid, 1, &self.road_pen, &self.spot_bonus),
+        ];
+        let tanker_weights = sssp_edge_weights(&self.grid, 2, &tk_road_pen, &[0; MAX_CELLS]);
         let mut dummy_fuel = vec![0i32; n];
         let mut shortest_path = SsspScratch::new(n);
+        let mut rows_built = 0;
         for (s, &need) in need_src.iter().enumerate() {
             if !need {
                 continue;
             }
             if expired() {
-                return false;
+                return None;
             }
             for (m, weights) in patrol_weights.iter().enumerate() {
                 let off = (s * modes + m) * n;
@@ -834,8 +870,10 @@ impl SolverProblem {
                 &mut dummy_fuel[..],
                 &mut self.tk_dir[toff..toff + n],
             );
+            rows.ready[s] = true;
+            rows_built += 1;
         }
-        !expired()
+        (!expired()).then_some(rows_built)
     }
 }
 
@@ -10162,6 +10200,7 @@ pub fn solve_day_matheuristic(
             np_prob.matheuristic_mode = true;
             np_prob
         });
+        let mut forecast_grid: Option<(Vec<i32>, Box<GridInfo>)> = None;
         let mut forecast = |trace: &crate::sim::SimTraceResult, tag: u64, until: Instant| {
             let next_stocks = spot_stocks;
             let mut traffic = vec![0; cfg.num_cells];
@@ -10281,7 +10320,12 @@ pub fn solve_day_matheuristic(
             );
             let mut next_chains = *match_collected_chains;
             next_chains.bitor_assign(&trace.daily_chain_mask);
-            let grid = Box::new(GridInfo::new(cfg.width, cfg.height, &cfg.terrain, &traffic));
+            if forecast_grid.as_ref().is_none_or(|(road, _)| *road != traffic) {
+                forecast_grid = Some((
+                    traffic.clone(), Box::new(GridInfo::new(cfg.width, cfg.height, &cfg.terrain, &traffic)),
+                ));
+            }
+            let (_, grid) = forecast_grid.as_ref().unwrap();
             let mut best: Option<((i32, i32), BitMask256)> = None;
             let try_both_styles = !use_hk_probe
                 || until.saturating_duration_since(Instant::now()) >= Duration::from_millis(110);
@@ -10299,7 +10343,7 @@ pub fn solve_day_matheuristic(
                     &trace.end_cells[..na], &trace.end_fuels[..na], current_day_1idx + 1, style,
                 );
                 let next = crate::sim::simulate_day_trace(
-                    &grid, prob.next_day_steps, cfg.fuel_limit, cfg.num_spots, na,
+                    grid, prob.next_day_steps, cfg.fuel_limit, cfg.num_spots, na,
                     &cfg.cell_spot, &cfg.spot_chain, next_stocks, agent_types,
                     &trace.end_cells[..na], &trace.end_fuels[..na], None, &preview.plan, true,
                 );
@@ -10321,7 +10365,7 @@ pub fn solve_day_matheuristic(
             let mut apsp_ready = false;
             if let Some(ref mut next_prob) = next_prob_opt {
                 if Instant::now() + Duration::from_millis(5) < until {
-                    next_prob.grid = (*grid).clone();
+                    next_prob.grid = (**grid).clone();
                     let cn = cfg.num_cells.min(trace.stays.len());
                     next_prob.prev_road_stays[..cn].copy_from_slice(&trace.stays[..cn]);
                     next_prob.spot_stock[..cfg.num_spots].copy_from_slice(next_stocks);
@@ -10330,7 +10374,10 @@ pub fn solve_day_matheuristic(
                     next_prob.agent_fuel[..na].copy_from_slice(&trace.end_fuels[..na]);
                     next_prob.road_pen[..cfg.num_cells].fill(0);
                     next_prob.spot_bonus[..cfg.num_cells].fill(0);
-                    if next_prob.precompute_sources_apsp_until(Some(until)) {
+                    if let Some(rows_built) = next_prob.precompute_sources_apsp_until(Some(until)) {
+                        if trace_phases {
+                            eprintln!("[solo-lookahead-paths] day={current_day_1idx} tag={tag} rows_built={rows_built}");
+                        }
                         apsp_ready = true;
                         let today_st = route_state_from_trace(&prob, trace);
                         let rem_u = until.saturating_duration_since(Instant::now()).as_secs_f64() * 1000.0;
@@ -12498,6 +12545,64 @@ mod tests {
     }
 
     #[test]
+    fn compact_paths_reuse_unchanged_sources_and_refresh_changed_costs() {
+        let terrain = [0, 3, 3, 0, 0, 0, 0, 0];
+        let road_state = [0; 8];
+        let make_problem = || SolverProblem::from_slices(
+            4, 2, 66, 100, 1, 1, 2, 3, 10,
+            &terrain, &road_state, &[-1, -1, -1, 0, -1, -1, -1, -1],
+            &[3], &[0], &[1], BitMask256::default(), &[0, 1], &[0, 4],
+            &[100, 100], &[BitMask256::default(); 2], &[90],
+            None, 1.0, 2.0, 1, 0,
+        );
+        let mut reused = make_problem();
+        assert_eq!(reused.precompute_sources_apsp_until(None), Some(3));
+        reused.agent_cell[1] = 5;
+        reused.agent_fuel[0] = 47;
+        reused.road_pen.fill(0);
+        assert_eq!(
+            reused.precompute_sources_apsp_until(None),
+            Some(1),
+            "an unchanged road profile only needs the newly requested source",
+        );
+        let mut cold = make_problem();
+        cold.agent_cell[1] = 5;
+        assert_eq!(cold.precompute_sources_apsp_until(None), Some(3));
+        let assert_current_rows_match = |left: &SolverProblem, right: &SolverProblem| {
+            for src in [0, 3, 5] {
+                for dst in 0..8 {
+                    for mode in 0..2 {
+                        assert_eq!(left.p_steps(mode, src, dst), right.p_steps(mode, src, dst));
+                        assert_eq!(left.p_fuel(mode, src, dst), right.p_fuel(mode, src, dst));
+                        assert_eq!(left.p_dir(mode, src, dst), right.p_dir(mode, src, dst));
+                    }
+                    assert_eq!(left.t_steps(src, dst), right.t_steps(src, dst));
+                    assert_eq!(left.t_dir(src, dst), right.t_dir(src, dst));
+                }
+            }
+        };
+        assert_current_rows_match(&reused, &cold);
+        let jammed = [0, 2, 0, 0, 0, 0, 0, 0];
+        for problem in [&mut reused, &mut cold] {
+            problem.grid = GridInfo::new(4, 2, &terrain, &jammed);
+            problem.road_pen.fill(0);
+        }
+        assert_eq!(reused.precompute_sources_apsp_until(None), Some(3));
+        assert_eq!(cold.precompute_sources_apsp_until(None), Some(3));
+        assert_current_rows_match(&reused, &cold);
+
+        reused.prev_road_stays[2] = 5;
+        reused.road_pen.fill(0);
+        assert_eq!(reused.precompute_sources_apsp_until(None), Some(3));
+        let mut changed_cost = make_problem();
+        changed_cost.agent_cell[1] = 5;
+        changed_cost.grid = GridInfo::new(4, 2, &terrain, &jammed);
+        changed_cost.prev_road_stays[2] = 5;
+        assert_eq!(changed_cost.precompute_sources_apsp_until(None), Some(3));
+        assert_current_rows_match(&reused, &changed_cost);
+    }
+
+    #[test]
     fn test_solo_flank_sparse_corner_quadrant_penalizes_28_steps_and_pond_apsp() {
         let gw = 32;
         let gh = 32;
@@ -12575,7 +12680,7 @@ mod tests {
             1,
             0,
         );
-        assert!(np.precompute_sources_apsp_until(None));
+        assert!(np.precompute_sources_apsp_until(None).is_some());
         assert!(np.p_steps(0, pond_patrol, ne_spot) >= 26);
         let pen_apsp = compute_solo_lookahead_flank_pen(
             gw,

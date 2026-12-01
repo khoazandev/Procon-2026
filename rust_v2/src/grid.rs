@@ -12,7 +12,7 @@ pub const EVEN_DY: [i32; 6] = [-1, -1, 0, 1, 1, 0];
 pub const ODD_DX: [i32; 6] = [-1, 0, 1, 0, -1, -1];
 pub const ODD_DY: [i32; 6] = [-1, -1, 0, 1, 1, 0];
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct GridInfo {
     pub w: i32,
     pub h: i32,
