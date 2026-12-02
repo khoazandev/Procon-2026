@@ -2,6 +2,7 @@
 name = "hexudon_v2"
 version = "0.3.0"
 edition = "2021"
+default-run = "hexudon"
 
 [lib]
 name = "hexudon_v2"

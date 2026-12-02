@@ -972,6 +972,116 @@ mod tests {
     }
 
     #[test]
+    fn missing_acceptance_skips_tied_chunk_timing_sort_and_emits_null_total() {
+        let wait0 = r#"{"day":0,"actions":[[-60],[-60],[-60]]}"#;
+        let wait1 = r#"{"day":1,"actions":[[-60],[-60],[-60]]}"#;
+
+        // Case A: slot 1 ("a") is slower on day 0 (2s vs 1s) and misses day 1 acceptance;
+        // slot 2 ("b") submits both days (total 2s). Score ties at (0, 0, 0).
+        let mut ma = LocalMatch::new(ServeOptions {
+            map_name: "missing_timing_a".into(),
+            cfg_json: parse_json(CFG).unwrap(),
+            teams: 2,
+            bots: 0,
+            self_paced: false,
+            day_seconds: Some(10.0),
+            verbose: false,
+        })
+        .unwrap();
+        let start_a = Instant::now() - Duration::from_secs(25);
+        ma.ensure_started(start_a);
+        assert_eq!(
+            ma.route_received("POST", "/api/game/actions", "a", wait0, start_a + Duration::from_secs(2), None).0,
+            200
+        );
+        assert_eq!(
+            ma.route_received("POST", "/api/game/actions", "b", wait0, start_a + Duration::from_secs(1), None).0,
+            200
+        );
+        ma.tick_at(start_a + Duration::from_secs(10));
+        assert_eq!(ma.day, 1);
+        assert_eq!(
+            ma.route_received("POST", "/api/game/actions", "b", wait1, start_a + Duration::from_secs(11), None).0,
+            200
+        );
+        ma.tick_at(start_a + Duration::from_secs(20));
+        assert_eq!(ma.day, 2);
+
+        let res_a = parse_json(&ma.result_json()).unwrap();
+        let rank_a: Vec<&str> = res_a
+            .get("ranking")
+            .and_then(JsonVal::as_arr)
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        // Because team "1" has response_time() == None, server.rs:510 skips sorting the tied chunk,
+        // preserving slot order ["1", "2"] rather than promoting faster/complete team "2".
+        assert_eq!(rank_a, vec!["1", "2"]);
+        let det_a = res_a.get("detail").unwrap();
+        let a1 = det_a.get("1").unwrap();
+        let a2 = det_a.get("2").unwrap();
+        assert_eq!(a1.get("days_submitted").and_then(JsonVal::as_i32), Some(1));
+        assert!(a1.get("cumulative_response_time").unwrap().is_null());
+        let dr1 = a1.get("daily_responses").and_then(JsonVal::as_arr).unwrap();
+        assert_eq!(dr1.len(), 2);
+        assert_eq!(dr1[0].get("seconds").and_then(JsonVal::as_f64), Some(2.0));
+        assert!(dr1[1].is_null());
+        assert_eq!(a2.get("days_submitted").and_then(JsonVal::as_i32), Some(2));
+        assert!((a2.get("cumulative_response_time").and_then(JsonVal::as_f64).unwrap() - 2.0).abs() < 1e-9);
+        let dr2 = a2.get("daily_responses").and_then(JsonVal::as_arr).unwrap();
+        assert_eq!(dr2.len(), 2);
+        assert_eq!(dr2[0].get("seconds").and_then(JsonVal::as_f64), Some(1.0));
+        assert_eq!(dr2[1].get("seconds").and_then(JsonVal::as_f64), Some(1.0));
+
+        // Case B (symmetry): slot 2 ("b") misses day 1 while slot 1 ("a") completes both days.
+        let mut mb = LocalMatch::new(ServeOptions {
+            map_name: "missing_timing_b".into(),
+            cfg_json: parse_json(CFG).unwrap(),
+            teams: 2,
+            bots: 0,
+            self_paced: false,
+            day_seconds: Some(10.0),
+            verbose: false,
+        })
+        .unwrap();
+        let start_b = Instant::now() - Duration::from_secs(25);
+        mb.ensure_started(start_b);
+        assert_eq!(
+            mb.route_received("POST", "/api/game/actions", "a", wait0, start_b + Duration::from_secs(2), None).0,
+            200
+        );
+        assert_eq!(
+            mb.route_received("POST", "/api/game/actions", "b", wait0, start_b + Duration::from_secs(1), None).0,
+            200
+        );
+        mb.tick_at(start_b + Duration::from_secs(10));
+        assert_eq!(
+            mb.route_received("POST", "/api/game/actions", "a", wait1, start_b + Duration::from_secs(12), None).0,
+            200
+        );
+        mb.tick_at(start_b + Duration::from_secs(20));
+
+        let res_b = parse_json(&mb.result_json()).unwrap();
+        let rank_b: Vec<&str> = res_b
+            .get("ranking")
+            .and_then(JsonVal::as_arr)
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert_eq!(rank_b, vec!["1", "2"]);
+        let det_b = res_b.get("detail").unwrap();
+        let b1 = det_b.get("1").unwrap();
+        let b2 = det_b.get("2").unwrap();
+        assert_eq!(b1.get("days_submitted").and_then(JsonVal::as_i32), Some(2));
+        assert!((b1.get("cumulative_response_time").and_then(JsonVal::as_f64).unwrap() - 4.0).abs() < 1e-9);
+        assert_eq!(b2.get("days_submitted").and_then(JsonVal::as_i32), Some(1));
+        assert!(b2.get("cumulative_response_time").unwrap().is_null());
+        assert!(b2.get("daily_responses").and_then(JsonVal::as_arr).unwrap()[1].is_null());
+    }
+
+    #[test]
     fn queued_request_received_before_cutoff_is_applied_before_tick() {
         let mut m = LocalMatch::new(ServeOptions {
             map_name: "queued".into(), cfg_json: parse_json(CFG).unwrap(), teams: 1, bots: 0,

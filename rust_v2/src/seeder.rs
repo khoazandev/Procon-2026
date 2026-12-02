@@ -2047,10 +2047,10 @@ mod tests {
 
     #[test]
     fn test_seed_day_fast_styles_produce_valid_plans_and_spot_tours() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap();
-        let mock_s = std::fs::read_to_string(root.join(".bench/vn/mock_contest_maps.json")).unwrap();
+        let mock_s = std::fs::read_to_string(
+            crate::wire::test_repo_root().join(".bench/vn/mock_contest_maps.json"),
+        )
+        .unwrap();
         let mock_j = crate::json::parse_json(&mock_s).unwrap();
         let maps = mock_j.get("maps").unwrap().as_arr().unwrap();
         let cfg = crate::wire::parse_match_config(maps[0].get("config").unwrap()).unwrap();

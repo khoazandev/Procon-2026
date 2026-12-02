@@ -1673,8 +1673,10 @@ mod tests {
 
     #[test]
     fn test_crowd_mc_cpu_and_gpu_quantiles_monotonic_on_mock_q11() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let mock_s = std::fs::read_to_string(root.join(".bench/vn/mock_contest_maps.json")).unwrap();
+        let mock_s = std::fs::read_to_string(
+            crate::wire::test_repo_root().join(".bench/vn/mock_contest_maps.json"),
+        )
+        .unwrap();
         let mock_j = parse_json(&mock_s).unwrap();
         let q11 = mock_j
             .get("maps")
@@ -1855,8 +1857,10 @@ mod tests {
         assert_eq!(zero_to.backend, McBackendUsed::Avx2Cpu);
 
         // 2. Concurrent multi-threaded OpenCL / CPU calls with observed opponents
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let mock_s = std::fs::read_to_string(root.join(".bench/vn/mock_contest_maps.json")).unwrap();
+        let mock_s = std::fs::read_to_string(
+            crate::wire::test_repo_root().join(".bench/vn/mock_contest_maps.json"),
+        )
+        .unwrap();
         let mock_j = parse_json(&mock_s).unwrap();
         let q11 = mock_j
             .get("maps")

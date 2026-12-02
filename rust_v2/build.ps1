@@ -28,7 +28,7 @@ $ProfileDir = if ($Fast) { "dev-fast" } else { "release" }
 $prevFlags = $env:RUSTFLAGS
 $env:RUSTFLAGS = "-C target-cpu=native -C link-arg=-static"
 try {
-    & cargo +stable-x86_64-pc-windows-gnu build $ProfileArg --target x86_64-pc-windows-gnullvm --manifest-path $CargoToml
+    & cargo +stable-x86_64-pc-windows-gnu build $ProfileArg --bin hexudon --target x86_64-pc-windows-gnullvm --manifest-path $CargoToml
     if ($LASTEXITCODE -ne 0) { throw "rust_v2 build failed with exit code $LASTEXITCODE" }
 } finally {
     $env:RUSTFLAGS = $prevFlags

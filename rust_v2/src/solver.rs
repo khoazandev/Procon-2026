@@ -1,6 +1,7 @@
 use std::cmp::Ordering;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering as AtomicOrd};
-use std::sync::Mutex;
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -67,15 +68,161 @@ pub struct SolverProblem {
     pub relay_cells: [i32; 16],
     pub relay_cnt: usize,
 
-    pub apsp_steps: Vec<i32>,
-    pub apsp_fuel: Vec<i32>,
-    pub apsp_dir: Vec<i8>,
+    pub apsp_steps: Arc<Vec<i32>>,
+    pub apsp_fuel: Arc<Vec<i32>>,
+    pub apsp_dir: Arc<Vec<i8>>,
     pub(crate) compact_apsp: bool,
     compact_path_rows: Option<Box<CompactPathRows>>,
-    pub tk_steps: Vec<i32>,
-    pub tk_dir: Vec<i8>,
-    pub nearest_spots: Vec<u16>,
+    pub tk_steps: Arc<Vec<i32>>,
+    pub tk_dir: Arc<Vec<i8>>,
+    pub nearest_spots: Arc<Vec<u16>>,
     pub base_chain_dist: Vec<u8>,
+}
+
+/// Exact structural/cost key for deduplicating Stage-2 APSP tables across finalists and days.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ApspCacheKey {
+    pub w: i32,
+    pub h: i32,
+    pub step_cost: Vec<u8>,
+    pub fuel_cost: Vec<u8>,
+    pub is_pond: Vec<u8>,
+    pub is_road: Vec<u8>,
+    pub spot_cell: Vec<i32>,
+    pub road_pen: Vec<u64>,
+    pub tk_road_pen: Vec<u64>,
+    pub spot_bonus: Vec<u64>,
+    pub compact: bool,
+    pub relay_grid_mode: bool,
+}
+
+/// Shared immutable APSP payload plus environment-independent hub/relay geometry.
+pub(crate) struct CachedApsp {
+    pub compact_apsp: bool,
+    pub apsp_steps: Arc<Vec<i32>>,
+    pub apsp_fuel: Arc<Vec<i32>>,
+    pub apsp_dir: Arc<Vec<i8>>,
+    pub tk_steps: Arc<Vec<i32>>,
+    pub tk_dir: Arc<Vec<i8>>,
+    pub nearest_spots: Arc<Vec<u16>>,
+    pub tanker_hub_cell: Option<i32>,
+    pub relay_cells: [i32; 16],
+    pub relay_cnt: usize,
+}
+
+enum ApspCacheSlot {
+    InFlight,
+    Ready(Arc<CachedApsp>),
+}
+
+/// Thread-safe exact-key APSP cache with deadline-bounded single-flight deduplication.
+pub(crate) struct ApspCache {
+    state: Mutex<HashMap<ApspCacheKey, ApspCacheSlot>>,
+    cv: Condvar,
+}
+
+struct InFlightGuard<'a> {
+    cache: &'a ApspCache,
+    key: Option<ApspCacheKey>,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(key) = self.key.take() {
+            if let Ok(mut guard) = self.cache.state.lock() {
+                if matches!(guard.get(&key), Some(ApspCacheSlot::InFlight)) {
+                    guard.remove(&key);
+                }
+                self.cache.cv.notify_all();
+            }
+        }
+    }
+}
+
+impl ApspCache {
+    /// Creates an empty per-allocation APSP cache.
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(HashMap::new()),
+            cv: Condvar::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn len_ready(&self) -> usize {
+        self.state
+            .lock()
+            .map(|g| {
+                g.values()
+                    .filter(|s| matches!(s, ApspCacheSlot::Ready(_)))
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.state.lock().map(|g| g.is_empty()).unwrap_or(true)
+    }
+
+    /// Releases cached multi-MB APSP buffers off the deadline-bounded return path.
+    pub fn drop_async(self) {
+        if !self.is_empty() {
+            let _ = thread::spawn(move || drop(self));
+        }
+    }
+
+    /// Returns a cached APSP entry or computes it once across concurrent callers sharing `key`.
+    pub fn get_or_compute<F>(
+        &self,
+        key: ApspCacheKey,
+        deadline: Option<Instant>,
+        compute: F,
+    ) -> Option<Arc<CachedApsp>>
+    where
+        F: FnOnce() -> Option<CachedApsp>,
+    {
+        let mut guard = self.state.lock().ok()?;
+        loop {
+            if let Some(dl) = deadline {
+                if Instant::now() >= dl {
+                    return None;
+                }
+            }
+            match guard.get(&key) {
+                Some(ApspCacheSlot::Ready(entry)) => return Some(Arc::clone(entry)),
+                Some(ApspCacheSlot::InFlight) => {
+                    guard = if let Some(dl) = deadline {
+                        let rem = dl.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return None;
+                        }
+                        self.cv.wait_timeout(guard, rem).ok()?.0
+                    } else {
+                        self.cv.wait(guard).ok()?
+                    };
+                }
+                None => {
+                    guard.insert(key.clone(), ApspCacheSlot::InFlight);
+                    break;
+                }
+            }
+        }
+        drop(guard);
+
+        let mut in_flight_guard = InFlightGuard {
+            cache: self,
+            key: Some(key.clone()),
+        };
+
+        let computed = compute()?;
+        let arc = Arc::new(computed);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.insert(key, ApspCacheSlot::Ready(Arc::clone(&arc)));
+            in_flight_guard.key = None;
+            self.cv.notify_all();
+        }
+        Some(arc)
+    }
 }
 
 impl SolverProblem {
@@ -107,6 +254,45 @@ impl SolverProblem {
         jam_threshold: f64,
         players: i32,
         apsp_threads: usize,
+    ) -> Box<Self> {
+        Self::from_slices_with_base_dist(
+            width, height, day_steps, fuel_limit, num_spots, num_chains, num_agents,
+            current_day, total_days, terrain, road_state, cell_spot, spot_cell,
+            spot_chain, spot_stock, match_chain_mask, agent_type, agent_cell,
+            agent_fuel, agent_daily_coll, future_day_steps, prev_road_stays,
+            busy_threshold, jam_threshold, players, apsp_threads, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn from_slices_with_base_dist(
+        width: i32,
+        height: i32,
+        day_steps: i32,
+        fuel_limit: i32,
+        num_spots: usize,
+        num_chains: usize,
+        num_agents: usize,
+        current_day: i32,
+        total_days: i32,
+        terrain: &[i32],
+        road_state: &[i32],
+        cell_spot: &[i32],
+        spot_cell: &[i32],
+        spot_chain: &[i32],
+        spot_stock: &[i32],
+        match_chain_mask: BitMask256,
+        agent_type: &[i32],
+        agent_cell: &[i32],
+        agent_fuel: &[i32],
+        agent_daily_coll: &[BitMask256],
+        future_day_steps: &[i32],
+        prev_road_stays: Option<&[i32]>,
+        busy_threshold: f64,
+        jam_threshold: f64,
+        players: i32,
+        apsp_threads: usize,
+        precomputed_base_chain_dist: Option<&[u8]>,
     ) -> Box<Self> {
         let n = (width * height) as usize;
         let rem_days = (total_days - current_day).max(0) as usize;
@@ -148,15 +334,18 @@ impl SolverProblem {
         let eve_bottleneck = !is_last
             && (eff_busy * (eff_players as f64) <= 6.5)
             && (next_ds <= eve_cap || (fragile_roads && horizon_min_ds <= 76));
-        let base_chain_dist = crate::grid::build_base_chain_dist(
-            width,
-            height,
-            terrain,
-            num_chains,
-            num_spots,
-            spot_cell,
-            spot_chain,
-        );
+        let base_chain_dist = match precomputed_base_chain_dist {
+            Some(bcd) if bcd.len() == n * num_chains => bcd.to_vec(),
+            _ => crate::grid::build_base_chain_dist(
+                width,
+                height,
+                terrain,
+                num_chains,
+                num_spots,
+                spot_cell,
+                spot_chain,
+            ),
+        };
 
         let mut prob = Box::new(Self {
             grid: GridInfo::new(width, height, terrain, road_state),
@@ -201,14 +390,14 @@ impl SolverProblem {
             tanker_hub_cell: 0,
             relay_cells: [0; 16],
             relay_cnt: 0,
-            apsp_steps: Vec::new(),
-            apsp_fuel: Vec::new(),
-            apsp_dir: Vec::new(),
+            apsp_steps: Arc::new(Vec::new()),
+            apsp_fuel: Arc::new(Vec::new()),
+            apsp_dir: Arc::new(Vec::new()),
             compact_apsp: false,
             compact_path_rows: None,
-            tk_steps: Vec::new(),
-            tk_dir: Vec::new(),
-            nearest_spots: Vec::new(),
+            tk_steps: Arc::new(Vec::new()),
+            tk_dir: Arc::new(Vec::new()),
+            nearest_spots: Arc::new(Vec::new()),
             base_chain_dist,
         });
 
@@ -275,7 +464,9 @@ impl SolverProblem {
             &[]
         };
         let daily_coll = [BitMask256::default(); MAX_AGENTS];
-        Self::from_slices(
+        let bcd_opt = (cfg.base_chain_dist.len() == cfg.num_cells * cfg.num_chains)
+            .then_some(cfg.base_chain_dist.as_slice());
+        Self::from_slices_with_base_dist(
             cfg.width,
             cfg.height,
             day_steps,
@@ -302,6 +493,7 @@ impl SolverProblem {
             cfg.jammed,
             cfg.players,
             apsp_threads,
+            bcd_opt,
         )
     }
 
@@ -327,6 +519,11 @@ impl SolverProblem {
         self.apsp_dir[self.patrol_path_index(m, u, v)]
     }
     #[inline(always)]
+    pub(crate) fn has_tanker_detour_paths(&self) -> bool {
+        // Compact patrol tables alias mode 3 to the minimum-fuel path.
+        !self.compact_apsp && !self.apsp_dir.is_empty()
+    }
+    #[inline(always)]
     pub fn t_steps(&self, u: i32, v: i32) -> i32 {
         let n = self.grid.n;
         self.tk_steps[(u as usize) * n + v as usize]
@@ -345,14 +542,8 @@ impl SolverProblem {
         self.precompute_apsp_until(n_threads, None, false);
     }
 
-    pub(crate) fn precompute_apsp_until(&mut self, n_threads: usize, deadline: Option<Instant>, compact: bool) -> bool {
-        let expired = || deadline.is_some_and(|d| Instant::now() >= d);
-        if expired() {
-            return false;
-        }
-        self.compact_path_rows = None;
+    fn prepare_apsp_penalties(&mut self) -> [u64; MAX_CELLS] {
         let n = self.grid.n;
-        let nn = n * n;
 
         // Precompute proactive 2-day sliding-window road-jam penalties & stocked-spot tie-break bonuses
         if !self.is_last_day {
@@ -435,18 +626,6 @@ impl SolverProblem {
             }
         }
 
-        self.compact_apsp = compact;
-        let mode_map: &[i32] = if compact { &[0, 1] } else { &[0, 1, 3, 4] };
-        let modes = mode_map.len();
-        self.apsp_steps = vec![INF_DIST; modes * nn];
-        self.apsp_fuel = vec![INF_DIST; modes * nn];
-        self.apsp_dir = vec![-1; modes * nn];
-        self.tk_steps = vec![INF_DIST; nn];
-        self.tk_dir = vec![-1; nn];
-
-        let patrol_weights: Vec<_> = mode_map.iter().map(|&mode| {
-            sssp_edge_weights(&self.grid, mode, &self.road_pen, &self.spot_bonus)
-        }).collect();
         let mut tk_road_pen = self.road_pen;
         if self.current_day >= 3 && self.day_steps <= 68 {
             let prefer_plains_over_busy_rd = !self.is_last_day
@@ -475,7 +654,35 @@ impl SolverProblem {
                 }
             }
         }
-        let tanker_weights = sssp_edge_weights(&self.grid, 2, &tk_road_pen, &[0; MAX_CELLS]);
+        tk_road_pen
+    }
+
+    fn compute_apsp_tables(
+        &self,
+        tk_road_pen: &[u64; MAX_CELLS],
+        n_threads: usize,
+        deadline: Option<Instant>,
+        compact: bool,
+    ) -> Option<CachedApsp> {
+        let expired = || deadline.is_some_and(|d| Instant::now() >= d);
+        if expired() {
+            return None;
+        }
+        let n = self.grid.n;
+        let nn = n * n;
+        let mode_map: &[i32] = if compact { &[0, 1] } else { &[0, 1, 3, 4] };
+        let modes = mode_map.len();
+        let mut apsp_steps = vec![INF_DIST; modes * nn];
+        let mut apsp_fuel = vec![INF_DIST; modes * nn];
+        let mut apsp_dir = vec![-1; modes * nn];
+        let mut tk_steps = vec![INF_DIST; nn];
+        let mut tk_dir = vec![-1; nn];
+
+        let patrol_weights: Vec<_> = mode_map
+            .iter()
+            .map(|&mode| sssp_edge_weights(&self.grid, mode, &self.road_pen, &self.spot_bonus))
+            .collect();
+        let tanker_weights = sssp_edge_weights(&self.grid, 2, tk_road_pen, &[0; MAX_CELLS]);
         let nt = if n >= 192 && n_threads > 1 {
             n_threads.min(16)
         } else {
@@ -486,7 +693,7 @@ impl SolverProblem {
             let mut shortest_path = SsspScratch::new(n);
             for s in 0..n {
                 if expired() {
-                    return false;
+                    return None;
                 }
                 for (m, weights) in patrol_weights.iter().enumerate() {
                     let off = (s * modes + m) * n;
@@ -494,9 +701,9 @@ impl SolverProblem {
                         &self.grid,
                         s,
                         weights,
-                        &mut self.apsp_steps[off..off + n],
-                        &mut self.apsp_fuel[off..off + n],
-                        &mut self.apsp_dir[off..off + n],
+                        &mut apsp_steps[off..off + n],
+                        &mut apsp_fuel[off..off + n],
+                        &mut apsp_dir[off..off + n],
                     );
                 }
                 let toff = s * n;
@@ -504,9 +711,9 @@ impl SolverProblem {
                     &self.grid,
                     s,
                     &tanker_weights,
-                    &mut self.tk_steps[toff..toff + n],
+                    &mut tk_steps[toff..toff + n],
                     &mut dummy_fuel[..],
-                    &mut self.tk_dir[toff..toff + n],
+                    &mut tk_dir[toff..toff + n],
                 );
             }
         } else {
@@ -515,13 +722,12 @@ impl SolverProblem {
             let patrol_weights = &patrol_weights;
             let tanker_weights = &tanker_weights;
             thread::scope(|scope| {
-                for (ci, ((((sc, fc), dc), tk_sc), tk_dc)) in self
-                    .apsp_steps
+                for (ci, ((((sc, fc), dc), tk_sc), tk_dc)) in apsp_steps
                     .chunks_mut(chunk_s * modes * n)
-                    .zip(self.apsp_fuel.chunks_mut(chunk_s * modes * n))
-                    .zip(self.apsp_dir.chunks_mut(chunk_s * modes * n))
-                    .zip(self.tk_steps.chunks_mut(chunk_s * n))
-                    .zip(self.tk_dir.chunks_mut(chunk_s * n))
+                    .zip(apsp_fuel.chunks_mut(chunk_s * modes * n))
+                    .zip(apsp_dir.chunks_mut(chunk_s * modes * n))
+                    .zip(tk_steps.chunks_mut(chunk_s * n))
+                    .zip(tk_dir.chunks_mut(chunk_s * n))
                     .enumerate()
                 {
                     let s_base = ci * chunk_s;
@@ -560,51 +766,50 @@ impl SolverProblem {
             });
         }
         if expired() {
-            return false;
+            return None;
         }
 
         // Precompute sorted nearest spots per cell for fast spatial SA insertion
         let ns = self.num_spots;
-        self.nearest_spots = vec![0u16; n * ns.max(1)];
+        let mut nearest_spots = vec![0u16; n * ns.max(1)];
         if ns > 0 {
             let mut order_buf = [0u16; MAX_SPOTS];
             for c in 0..n {
                 if c & 31 == 0 && expired() {
-                    return false;
+                    return None;
                 }
                 for s in 0..ns {
                     order_buf[s] = s as u16;
                 }
-                order_buf[..ns]
-                    .sort_unstable_by_key(|&si| self.p_steps(0, c as i32, self.spot_cell[si as usize]));
+                let row_off = c * modes * n;
+                order_buf[..ns].sort_unstable_by_key(|&si| {
+                    apsp_steps[row_off + self.spot_cell[si as usize] as usize]
+                });
                 let base = c * ns;
-                self.nearest_spots[base..base + ns].copy_from_slice(&order_buf[..ns]);
+                nearest_spots[base..base + ns].copy_from_slice(&order_buf[..ns]);
             }
         }
 
         let mut best_sum = i64::MAX;
-        let mut best_c = if self.num_patrols > 0 {
-            self.agent_cell[self.patrol_ids[0]]
-        } else {
-            0
-        };
+        let mut best_c_opt: Option<i32> = None;
         for c in 0..n {
             if self.grid.is_pond[c] != 0 || self.grid.is_road[c] != 0 {
                 continue;
             }
             let mut sdist = 0i64;
+            let row_off = c * n;
             for s in 0..self.num_spots {
-                let d = self.t_steps(c as i32, self.spot_cell[s]);
+                let d = tk_steps[row_off + self.spot_cell[s] as usize];
                 sdist += if d >= INF_DIST { 10000 } else { d as i64 };
             }
             if sdist < best_sum {
                 best_sum = sdist;
-                best_c = c as i32;
+                best_c_opt = Some(c as i32);
             }
         }
-        self.tanker_hub_cell = best_c;
 
-        self.relay_cnt = 0;
+        let mut relay_cells = [0i32; 16];
+        let mut relay_cnt = 0usize;
         let n_i = n as i32;
         if self.matheuristic_mode && self.current_day >= 2 && self.grid.w >= 8 && n_i >= 64 {
             // Blueprint C2.4.3: 4x4 2D grid relay hubs across the entire map!
@@ -612,7 +817,7 @@ impl SolverProblem {
             let gh = (n_i / gw).max(1);
             for gy in 0..4i32 {
                 for gx in 0..4i32 {
-                    if self.relay_cnt >= 16 {
+                    if relay_cnt >= 16 {
                         break;
                     }
                     let tx = ((2 * gx + 1) * gw) / 8;
@@ -624,7 +829,7 @@ impl SolverProblem {
                         let cu = c as usize;
                         if self.grid.is_pond[cu] == 0
                             && self.grid.is_road[cu] == 0
-                            && !self.relay_cells[..self.relay_cnt].contains(&c)
+                            && !relay_cells[..relay_cnt].contains(&c)
                         {
                             let d = hex_cell_dist(gw, tcell, c);
                             if d < best_rd {
@@ -634,14 +839,14 @@ impl SolverProblem {
                         }
                     }
                     if best_rc >= 0 {
-                        self.relay_cells[self.relay_cnt] = best_rc;
-                        self.relay_cnt += 1;
+                        relay_cells[relay_cnt] = best_rc;
+                        relay_cnt += 1;
                     }
                 }
             }
         } else {
             for k in 0..16i32 {
-                if self.relay_cnt >= 16 {
+                if relay_cnt >= 16 {
                     break;
                 }
                 let tgt = ((k * n_i + n_i / 32) / 16).min(n_i - 1);
@@ -652,7 +857,7 @@ impl SolverProblem {
                         let u1 = c1 as usize;
                         if self.grid.is_pond[u1] == 0
                             && self.grid.is_road[u1] == 0
-                            && !self.relay_cells[..self.relay_cnt].contains(&c1)
+                            && !relay_cells[..relay_cnt].contains(&c1)
                         {
                             found = c1;
                             break;
@@ -664,7 +869,7 @@ impl SolverProblem {
                             let u2 = c2 as usize;
                             if self.grid.is_pond[u2] == 0
                                 && self.grid.is_road[u2] == 0
-                                && !self.relay_cells[..self.relay_cnt].contains(&c2)
+                                && !relay_cells[..relay_cnt].contains(&c2)
                             {
                                 found = c2;
                                 break;
@@ -673,12 +878,101 @@ impl SolverProblem {
                     }
                 }
                 if found >= 0 {
-                    self.relay_cells[self.relay_cnt] = found;
-                    self.relay_cnt += 1;
+                    relay_cells[relay_cnt] = found;
+                    relay_cnt += 1;
                 }
             }
         }
-        !expired()
+        if expired() {
+            return None;
+        }
+        Some(CachedApsp {
+            compact_apsp: compact,
+            apsp_steps: Arc::new(apsp_steps),
+            apsp_fuel: Arc::new(apsp_fuel),
+            apsp_dir: Arc::new(apsp_dir),
+            tk_steps: Arc::new(tk_steps),
+            tk_dir: Arc::new(tk_dir),
+            nearest_spots: Arc::new(nearest_spots),
+            tanker_hub_cell: best_c_opt,
+            relay_cells,
+            relay_cnt,
+        })
+    }
+
+    fn apply_cached_apsp(&mut self, cached: &CachedApsp) {
+        self.compact_path_rows = None;
+        self.compact_apsp = cached.compact_apsp;
+        self.apsp_steps = Arc::clone(&cached.apsp_steps);
+        self.apsp_fuel = Arc::clone(&cached.apsp_fuel);
+        self.apsp_dir = Arc::clone(&cached.apsp_dir);
+        self.tk_steps = Arc::clone(&cached.tk_steps);
+        self.tk_dir = Arc::clone(&cached.tk_dir);
+        self.nearest_spots = Arc::clone(&cached.nearest_spots);
+        self.tanker_hub_cell = cached.tanker_hub_cell.unwrap_or_else(|| {
+            if self.num_patrols > 0 {
+                self.agent_cell[self.patrol_ids[0]]
+            } else {
+                0
+            }
+        });
+        self.relay_cells = cached.relay_cells;
+        self.relay_cnt = cached.relay_cnt;
+    }
+
+    pub(crate) fn precompute_apsp_until(
+        &mut self,
+        n_threads: usize,
+        deadline: Option<Instant>,
+        compact: bool,
+    ) -> bool {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return false;
+        }
+        self.compact_path_rows = None;
+        let tk_road_pen = self.prepare_apsp_penalties();
+        let Some(cached) = self.compute_apsp_tables(&tk_road_pen, n_threads, deadline, compact)
+        else {
+            return false;
+        };
+        self.apply_cached_apsp(&cached);
+        true
+    }
+
+    pub(crate) fn precompute_apsp_cached_until(
+        &mut self,
+        n_threads: usize,
+        deadline: Option<Instant>,
+        compact: bool,
+        cache: &ApspCache,
+    ) -> bool {
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            return false;
+        }
+        self.compact_path_rows = None;
+        let tk_road_pen = self.prepare_apsp_penalties();
+        let n = self.grid.n;
+        let key = ApspCacheKey {
+            w: self.grid.w,
+            h: self.grid.h,
+            step_cost: self.grid.step_cost[..n].to_vec(),
+            fuel_cost: self.grid.fuel_cost[..n].to_vec(),
+            is_pond: self.grid.is_pond[..n].to_vec(),
+            is_road: self.grid.is_road[..n].to_vec(),
+            spot_cell: self.spot_cell[..self.num_spots].to_vec(),
+            road_pen: self.road_pen[..n].to_vec(),
+            tk_road_pen: tk_road_pen[..n].to_vec(),
+            spot_bonus: self.spot_bonus[..n].to_vec(),
+            compact,
+            relay_grid_mode: self.matheuristic_mode && self.current_day >= 2,
+        };
+        let Some(cached) = cache.get_or_compute(key, deadline, || {
+            self.compute_apsp_tables(&tk_road_pen, n_threads, deadline, compact)
+        }) else {
+            return false;
+        };
+        self.apply_cached_apsp(&cached);
+        !deadline.is_some_and(|d| Instant::now() >= d)
     }
 
     /// Sparse-source compact APSP for next-day Held-Karp feasibility probes (`< 1 ms` vs `28 ms` full APSP).
@@ -763,11 +1057,11 @@ impl SolverProblem {
         let modes = 2usize;
         if self.apsp_steps.len() != modes * nn {
             self.compact_path_rows = None;
-            self.apsp_steps = vec![INF_DIST; modes * nn];
-            self.apsp_fuel = vec![INF_DIST; modes * nn];
-            self.apsp_dir = vec![-1; modes * nn];
-            self.tk_steps = vec![INF_DIST; nn];
-            self.tk_dir = vec![-1; nn];
+            self.apsp_steps = Arc::new(vec![INF_DIST; modes * nn]);
+            self.apsp_fuel = Arc::new(vec![INF_DIST; modes * nn]);
+            self.apsp_dir = Arc::new(vec![-1; modes * nn]);
+            self.tk_steps = Arc::new(vec![INF_DIST; nn]);
+            self.tk_dir = Arc::new(vec![-1; nn]);
         }
 
         let mut tk_road_pen = self.road_pen;
@@ -843,6 +1137,11 @@ impl SolverProblem {
         let mut dummy_fuel = vec![0i32; n];
         let mut shortest_path = SsspScratch::new(n);
         let mut rows_built = 0;
+        let apsp_steps = Arc::make_mut(&mut self.apsp_steps);
+        let apsp_fuel = Arc::make_mut(&mut self.apsp_fuel);
+        let apsp_dir = Arc::make_mut(&mut self.apsp_dir);
+        let tk_steps = Arc::make_mut(&mut self.tk_steps);
+        let tk_dir = Arc::make_mut(&mut self.tk_dir);
         for (s, &need) in need_src.iter().enumerate() {
             if !need {
                 continue;
@@ -856,9 +1155,9 @@ impl SolverProblem {
                     &self.grid,
                     s,
                     weights,
-                    &mut self.apsp_steps[off..off + n],
-                    &mut self.apsp_fuel[off..off + n],
-                    &mut self.apsp_dir[off..off + n],
+                    &mut apsp_steps[off..off + n],
+                    &mut apsp_fuel[off..off + n],
+                    &mut apsp_dir[off..off + n],
                 );
             }
             let toff = s * n;
@@ -866,9 +1165,9 @@ impl SolverProblem {
                 &self.grid,
                 s,
                 &tanker_weights,
-                &mut self.tk_steps[toff..toff + n],
+                &mut tk_steps[toff..toff + n],
                 &mut dummy_fuel[..],
-                &mut self.tk_dir[toff..toff + n],
+                &mut tk_dir[toff..toff + n],
             );
             rows.ready[s] = true;
             rows_built += 1;
@@ -1849,7 +2148,9 @@ pub(crate) fn append_tanker_moves_until(
 ) -> i32 {
     let mut cur = start_cell;
     let lim_t = deadline_t.min(prob.day_steps);
-    let try_offroad = !prob.is_last_day && (prob.fragile_roads || prob.eve_of_bottleneck);
+    let try_offroad = prob.has_tanker_detour_paths()
+        && !prob.is_last_day
+        && (prob.fragile_roads || prob.eve_of_bottleneck);
     while cur != target_cell && *count < max_len {
         let d = if try_offroad && *cur_t + prob.p_steps(3, cur, target_cell) <= lim_t {
             prob.p_dir(3, cur, target_cell)
@@ -2834,6 +3135,11 @@ impl SoloFlankFixes {
     }
 
     #[inline(always)]
+    fn quadrant_distance_threshold(self, spot_count: i32) -> i32 {
+        if !self.corner_span && spot_count < 3 { 32 } else { 22 }
+    }
+
+    #[inline(always)]
     pub fn tight_reserve_cap(self) -> i32 {
         if self.q4_tight76 { 74 } else { 70 }
     }
@@ -3050,6 +3356,40 @@ pub(crate) fn eval_patrol_flank_state(
     }
 }
 
+fn endpoint_flank_rank_penalty(
+    spots: &SoloSpotFlankMap,
+    patrols: &SoloPatrolFlankState,
+    fixes: SoloFlankFixes,
+) -> i64 {
+    let mut penalty = 0;
+    for i in 0..4 {
+        if spots.f_ch[i] >= 4 && patrols.f_p[i] == 0 {
+            penalty += 1_500_000;
+        }
+        if spots.q_ch[i] >= 3 && patrols.strict_qp[i] == 0 {
+            penalty += 1_500_000;
+        } else {
+            let threshold = fixes.quadrant_distance_threshold(spots.q_ch[i]);
+            let distance = patrols.q_worst_d[i];
+            if distance >= threshold {
+                penalty += i64::from(distance - (threshold - 2)) * 85_000;
+            }
+        }
+    }
+    let total = spots.q_ch.iter().sum::<i32>();
+    let east_spots = spots.q_ch[1] + spots.q_ch[3];
+    let east_patrols = patrols.strict_qp[1] + patrols.strict_qp[3];
+    if total >= 20
+        && east_spots >= 4
+        && east_spots <= (total * 28) / 100
+        && east_patrols >= 2
+        && spots.east_compact_y
+    {
+        penalty += i64::from(east_patrols - 1) * 1_200_000;
+    }
+    penalty + i64::from(patrols.close_pairs) * 900_000
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn compute_solo_lookahead_flank_pen(
     gw: i32,
@@ -3097,11 +3437,7 @@ pub(crate) fn compute_solo_lookahead_flank_pen(
             let base_q_pen = if smap.q_ch[qi] >= 5 { 44 } else { 32 };
             flank_pen += base_q_pen + (pstate.q_worst_d[qi] - 18).max(0) / 2;
         } else if smap.q_ch[qi] >= 1 {
-            let q_th = if !fixes.corner_span && smap.q_ch[qi] < 3 {
-                32
-            } else {
-                22
-            };
+            let q_th = fixes.quadrant_distance_threshold(smap.q_ch[qi]);
             if pstate.q_worst_d[qi] >= q_th {
                 flank_pen += pstate.q_worst_d[qi] - (q_th - 2);
             }
@@ -4856,7 +5192,9 @@ pub(crate) fn decode_and_score_screened(
                         && !prob.is_last_day
                         && (prob.fragile_roads || prob.eve_of_bottleneck);
                     while c_cur != stg && tk_cnt[ti] < ACT_SAFE_CAP {
-                        let d = if avoid_roads || prob.p_steps(3, c_cur, stg) <= prob.t_steps(c_cur, stg) {
+                        let d = if prob.has_tanker_detour_paths()
+                            && (avoid_roads || prob.p_steps(3, c_cur, stg) <= prob.t_steps(c_cur, stg))
+                        {
                             prob.p_dir(3, c_cur, stg)
                         } else {
                             prob.t_dir(c_cur, stg)
@@ -5266,7 +5604,13 @@ pub(crate) fn decode_and_score_screened(
         + (extra_same_chain as i64) * 45_000
         + (sim.udons as i64) * udon_w
         + fuel_score
-        + (min_ef as i64) * 14_000
+        + crate::polish::min_ef_bonus_capped(
+            prob.is_last_day,
+            prob.fuel_limit,
+            prob.danger_fuel_line,
+            prob.next_day_steps,
+            min_ef,
+        )
         - crit_fuel_cnt * 650_000
         - (zero_fuel_pen as i64) * 1_800_000
         - (road_end_cnt as i64) * 90_000
@@ -5937,12 +6281,7 @@ fn init_regret2_candidate(
         }
 
         if let Some((aid, s, pos, ds, df)) = chosen {
-            let len = st.len[aid] as usize;
-            for i in (pos + 1..=len).rev() {
-                st.route[aid][i] = st.route[aid][i - 1];
-            }
-            st.route[aid][pos] = s as i16;
-            st.len[aid] += 1;
+            st.insert_visit(aid, pos, s as i16);
             rem_stock[s] -= 1;
             cov_chains.set(prob.spot_chain[s]);
             est_t[aid] += ds;
@@ -6051,12 +6390,7 @@ fn init_regret2_candidate(
             }
         }
         if let Some((aid, s, pos, ds, df)) = best_ins {
-            let len = st.len[aid] as usize;
-            for i in (pos + 1..=len).rev() {
-                st.route[aid][i] = st.route[aid][i - 1];
-            }
-            st.route[aid][pos] = s as i16;
-            st.len[aid] += 1;
+            st.insert_visit(aid, pos, s as i16);
             rem_stock[s] -= 1;
             est_t[aid] += ds;
             est_f[aid] -= df.max(0);
@@ -7771,6 +8105,20 @@ pub(crate) fn solve_day_core_with_init(
     (plan, metrics, state, iters)
 }
 
+#[derive(Clone, Copy, Debug)]
+enum EarlyStopPolicy {
+    Tier1 {
+        chain_ceiling: i32,
+    },
+    Tier2Wave1 {
+        chain_ceiling: i32,
+        udon_ceiling: i32,
+    },
+    Tier2Wave2 {
+        chain_ceiling: i32,
+    },
+}
+
 #[allow(clippy::too_many_arguments)]
 fn solve_day_core_ext(
     prob: &SolverProblem,
@@ -7781,14 +8129,38 @@ fn solve_day_core_ext(
     rem_ms: f64,
     seed: u64,
     threads: usize,
-    early_stop_ceiling: Option<i32>,
+    early_stop: Option<EarlyStopPolicy>,
 ) -> (FlatPlan, DecodedMetrics, CandidateState, u64, Vec<FlatPlan>, bool) {
     let t_core = Instant::now();
     let eff_ms = rem_ms.max(1.0);
     let deadline = t_core + Duration::from_micros((eff_ms * 972.0) as u64);
-    let es_ceil = early_stop_ceiling.unwrap_or(0);
-    let es_min_elapsed_us = ((eff_ms * 0.25).clamp(100.0, 1_400.0) * 1000.0) as u64;
-    let es_plateau_us = ((eff_ms * 0.15).clamp(70.0, 750.0) * 1000.0) as u64;
+    let (es_enabled, es_ceil, es_min_elapsed_us, es_plateau_us, es_udon_ceil) = match early_stop {
+        None => (false, 0, 0, 0, None),
+        Some(EarlyStopPolicy::Tier1 { chain_ceiling }) => (
+            true,
+            chain_ceiling,
+            ((eff_ms * 0.25).clamp(100.0, 1_400.0) * 1000.0) as u64,
+            ((eff_ms * 0.15).clamp(70.0, 750.0) * 1000.0) as u64,
+            None,
+        ),
+        Some(EarlyStopPolicy::Tier2Wave1 {
+            chain_ceiling,
+            udon_ceiling,
+        }) => (
+            true,
+            chain_ceiling,
+            ((eff_ms * 0.35).clamp(1_400.0, 5_500.0) * 1000.0) as u64,
+            ((eff_ms * 0.18).clamp(900.0, 2_200.0) * 1000.0) as u64,
+            Some(udon_ceiling),
+        ),
+        Some(EarlyStopPolicy::Tier2Wave2 { chain_ceiling }) => (
+            true,
+            chain_ceiling,
+            ((eff_ms * 0.25).clamp(600.0, 1_500.0) * 1000.0) as u64,
+            ((eff_ms * 0.20).clamp(500.0, 1_200.0) * 1000.0) as u64,
+            None,
+        ),
+    };
 
     struct SharedBest {
         plan: FlatPlan,
@@ -7850,6 +8222,7 @@ fn solve_day_core_ext(
 
     let global_best_obj = AtomicI64::new(i64::MIN / 2);
     let best_daily_chains = AtomicI64::new(0);
+    let best_udons = AtomicI64::new(0);
     let last_improve_us = AtomicU64::new(0);
     let early_stop_flag = AtomicBool::new(false);
     let total_iters = AtomicU64::new(0);
@@ -7873,6 +8246,7 @@ fn solve_day_core_ext(
         if tmp_m.valid {
             global_best_obj.store(tmp_m.objective, AtomicOrd::Relaxed);
             best_daily_chains.store(tmp_m.daily_chains as i64, AtomicOrd::Relaxed);
+            best_udons.store(tmp_m.udons as i64, AtomicOrd::Relaxed);
             let mut sb = shared_best.lock().unwrap();
             sb.plan = tmp_p;
             sb.metrics = tmp_m;
@@ -7892,6 +8266,7 @@ fn solve_day_core_ext(
                 if init_m.objective > global_best_obj.load(AtomicOrd::Relaxed) {
                     global_best_obj.store(init_m.objective, AtomicOrd::Relaxed);
                     best_daily_chains.store(init_m.daily_chains as i64, AtomicOrd::Relaxed);
+                    best_udons.store(init_m.udons as i64, AtomicOrd::Relaxed);
                     sb.plan = init_p;
                     sb.metrics = init_m;
                     sb.state.copy_active_from(st0, prob.num_agents);
@@ -7913,6 +8288,7 @@ fn solve_day_core_ext(
             let prob_ref = prob;
             let obj_ref = &global_best_obj;
             let chains_ref = &best_daily_chains;
+            let udons_ref = &best_udons;
             let imp_us_ref = &last_improve_us;
             let es_flag_ref = &early_stop_flag;
             let best_ref = &shared_best;
@@ -7977,6 +8353,7 @@ fn solve_day_core_ext(
                     if cur_m.objective > obj_ref.load(AtomicOrd::Relaxed) {
                         obj_ref.store(cur_m.objective, AtomicOrd::Relaxed);
                         chains_ref.store(cur_m.daily_chains as i64, AtomicOrd::Relaxed);
+                        udons_ref.store(cur_m.udons as i64, AtomicOrd::Relaxed);
                         if cur_m.daily_chains > sb.sig_chains
                             || cur_m.udons > sb.sig_udons
                             || cur_m.objective.saturating_sub(sb.sig_obj) >= 20_000
@@ -8029,14 +8406,19 @@ fn solve_day_core_ext(
                     }
                     if (local_iters & 63) == 0 {
                         let now_el = t_core.elapsed();
-                        if es_ceil > 0
+                        if es_enabled
                             && chains_ref.load(AtomicOrd::Relaxed) >= es_ceil as i64
                         {
                             let now_us = now_el.as_micros() as u64;
-                            if now_us >= es_min_elapsed_us
-                                && now_us.saturating_sub(imp_us_ref.load(AtomicOrd::Relaxed))
-                                    >= es_plateau_us
-                            {
+                            let stall_us =
+                                now_us.saturating_sub(imp_us_ref.load(AtomicOrd::Relaxed));
+                            let fast_saturated = es_udon_ceil.is_some_and(|uc| {
+                                uc > 0 && udons_ref.load(AtomicOrd::Relaxed) >= uc as i64
+                            }) && now_us >= 400_000
+                                && stall_us >= 250_000;
+                            let converged =
+                                now_us >= es_min_elapsed_us && stall_us >= es_plateau_us;
+                            if fast_saturated || converged {
                                 es_flag_ref.store(true, AtomicOrd::Relaxed);
                                 break;
                             }
@@ -8223,6 +8605,7 @@ fn solve_day_core_ext(
                             if cur_m.objective > obj_ref.load(AtomicOrd::Relaxed) {
                                 obj_ref.store(cur_m.objective, AtomicOrd::Relaxed);
                                 chains_ref.store(cur_m.daily_chains as i64, AtomicOrd::Relaxed);
+                                udons_ref.store(cur_m.udons as i64, AtomicOrd::Relaxed);
                                 if cur_m.daily_chains > sb.sig_chains
                                     || cur_m.udons > sb.sig_udons
                                     || cur_m.objective.saturating_sub(sb.sig_obj) >= 20_000
@@ -8816,8 +9199,23 @@ pub fn solve_day_matheuristic(
     };
     let w1_ms = (sa_budget_ms * w1_frac).max(2.0);
 
-    let es_opt = if opts.enable_early_stop && active_chain_ceiling > 0 {
-        Some(active_chain_ceiling)
+    let total_avail_stock: i32 = (0..prob.num_spots)
+        .fold(0i32, |acc, s| acc.saturating_add(prob.spot_stock[s].max(0)));
+    let udon_ceiling: i32 =
+        total_avail_stock.min((prob.num_patrols as i32).saturating_mul(prob.day_steps.max(0)));
+    let generous_live_clock = time_budget_ms > 4_500.0 && udon_ceiling > 0;
+
+    let es_opt = if opts.enable_early_stop {
+        if generous_live_clock {
+            Some(EarlyStopPolicy::Tier2Wave1 {
+                chain_ceiling: active_chain_ceiling,
+                udon_ceiling,
+            })
+        } else {
+            Some(EarlyStopPolicy::Tier1 {
+                chain_ceiling: active_chain_ceiling,
+            })
+        }
     } else {
         None
     };
@@ -8836,6 +9234,15 @@ pub fn solve_day_matheuristic(
             es_opt,
         );
     phase("wave1", Some(w1_metrics.daily_chains));
+    let hard_early_stop =
+        w1_early_stopped && (!generous_live_clock || w1_metrics.udons >= udon_ceiling);
+    if trace_phases {
+        eprintln!(
+            "[solver-early-stop] day={current_day_1idx} tier={} budget_ms={time_budget_ms:.1} w1_es={w1_early_stopped} hard_es={hard_early_stop} w1_udons={} udon_ceil={udon_ceiling}",
+            if generous_live_clock { 2 } else { 1 },
+            w1_metrics.udons
+        );
+    }
 
     let mut raw_plans: Vec<FlatPlan> = Vec::with_capacity(28);
     raw_plans.push(seed_blitz.plan);
@@ -8988,7 +9395,7 @@ pub fn solve_day_matheuristic(
     let beam_ms = beam_ms.min((remaining_ms() - post_reserve_ms - stitch_reserve_ms - lookahead_reserve_ms).max(0.0));
     if beam_ms >= 8.0 && prob.num_patrols > 0 {
         if let Some(ref repr) = repr_opt {
-            let eff_beam_ms = if w1_early_stopped
+            let eff_beam_ms = if hard_early_stop
                 || (ultra_tight_solo_vrp && w1_metrics.daily_chains >= active_chain_ceiling && !use_solo_lookahead)
             {
                 beam_ms.min(25.0)
@@ -9173,7 +9580,7 @@ pub fn solve_day_matheuristic(
                 }
             }
         }
-    } else if !w1_early_stopped
+    } else if !hard_early_stop
         && !(ultra_tight_solo_vrp && w1_metrics.daily_chains >= active_chain_ceiling && !use_solo_lookahead)
         && w1_metrics.valid
         && rem_before_post >= 45.0
@@ -9184,12 +9591,22 @@ pub fn solve_day_matheuristic(
         } else {
             0.0
         };
-        let w2_ms = remaining_ms()
+        let raw_w2_ms = remaining_ms()
             - post_reserve_ms
             - stitch_reserve_ms
             - lookahead_reserve_ms
             - repair_reserve_ms
             - forced_col_reserve_ms;
+        let (w2_ms, w2_es) = if w1_early_stopped {
+            (
+                raw_w2_ms.min((time_budget_ms * 0.30).clamp(800.0, 6_500.0)),
+                Some(EarlyStopPolicy::Tier2Wave2 {
+                    chain_ceiling: active_chain_ceiling,
+                }),
+            )
+        } else {
+            (raw_w2_ms, None)
+        };
         if w2_ms >= 15.0 {
             let (w2_plan, w2_metrics, _w2_st, w2_iters, w2_islands, _) = solve_day_core_ext(
                 &prob,
@@ -9200,9 +9617,10 @@ pub fn solve_day_matheuristic(
                 w2_ms,
                 seed ^ 0x5DEECE66Du64,
                 threads,
-                None,
+                w2_es,
             );
             total_iters += w2_iters;
+            phase("wave2-exploit", w2_metrics.valid.then_some(w2_metrics.daily_chains));
             if w2_metrics.valid {
                 if repr_opt.is_some() {
                     pool.insert_from_flat_plan(
@@ -9272,7 +9690,7 @@ pub fn solve_day_matheuristic(
         } else {
             raw_col_deadline
         };
-        let skip_forced_cols = w1_early_stopped
+        let skip_forced_cols = hard_early_stop
             || (ultra_tight_solo_vrp && best_raw_chains >= active_chain_ceiling && !use_solo_lookahead);
         if !skip_forced_cols && Instant::now() < column_deadline {
             let mut target_chains = BitMask256::default();
@@ -9320,7 +9738,7 @@ pub fn solve_day_matheuristic(
         && pool.total_columns() > 0
         && rem_for_stitch >= 8.0 && stitch_reserve_ms > 0.0
     {
-        let stitch_ms = if w1_early_stopped {
+        let stitch_ms = if hard_early_stop {
             stitch_reserve_ms.min(rem_for_stitch).clamp(8.0, 24.0)
         } else {
             stitch_reserve_ms
@@ -9353,8 +9771,10 @@ pub fn solve_day_matheuristic(
 
     // 5. Closed-Loop Post-Polish + Stage 2 Free-Fuel Boost
     let mut rem_polish_ms = remaining_ms() - lookahead_reserve_ms - repair_reserve_ms - 4.0;
-    if w1_early_stopped {
+    if hard_early_stop {
         rem_polish_ms = rem_polish_ms.min(post_reserve_ms.max(40.0));
+    } else if w1_early_stopped {
+        rem_polish_ms = rem_polish_ms.min((post_reserve_ms * 2.0).max(1_800.0));
     }
     let (polished, polished_pool) = if rem_polish_ms >= 4.0 {
         let (best_p, pool_p) = crate::polish::polish_and_boost_day_with_pool(
@@ -9603,7 +10023,7 @@ pub fn solve_day_matheuristic(
             } else {
                 (remaining_ms() * 0.18).clamp(28.0, 95.0)
             } as u64;
-            let ep_deadline = Instant::now() + Duration::from_millis(ep_ms);
+            let ep_deadline = (Instant::now() + Duration::from_millis(ep_ms)).min(search_deadline);
             let gw = prob.grid.w.max(1);
             let gh = (prob.grid.n as i32 / gw).max(1);
             let center_cell = (gh / 2) * gw + (gw / 2);
@@ -9630,6 +10050,9 @@ pub fn solve_day_matheuristic(
                 );
             }
             for base_st in &base_states {
+                if Instant::now() >= ep_deadline {
+                    break;
+                }
                 let mut ep_pair = [(usize::MAX, usize::MAX); MAX_AGENTS];
                 let mut ep_opts = [[usize::MAX; 5]; MAX_AGENTS];
                 let mut ep_opt_len = [0usize; MAX_AGENTS];
@@ -9744,32 +10167,14 @@ pub fn solve_day_matheuristic(
                 // Rank up to 5^np (`<= 625`) cluster-extreme endpoint combinations (`< 0.12ms`!)
                 // by exact EOD dispersion + strict 4-quadrant & plain-step corner coverage!
                 let np_ep = prob.num_patrols.min(6);
-                let mut ep_f_ch = [0i32; 4];
-                let mut ep_q_ch = [0i32; 4];
-                if np_ep >= 4 && gw >= 24 && gh >= 24 && prob.next_day_steps <= 72 {
-                    for s in 0..prob.num_spots {
-                        if prob.spot_stock[s] > 0 {
-                            let sc_s = prob.spot_cell[s];
-                            let sx = sc_s % gw;
-                            let sy = sc_s / gw;
-                            if sx < gw / 4 {
-                                ep_f_ch[0] += 1;
-                            } else if sx >= (gw * 3) / 4 {
-                                ep_f_ch[1] += 1;
-                            }
-                            if sy < gh / 4 {
-                                ep_f_ch[2] += 1;
-                            } else if sy >= (gh * 3) / 4 {
-                                ep_f_ch[3] += 1;
-                            }
-                            if sx != gw / 2 {
-                                let q = usize::from(sx > gw / 2) + 2 * usize::from(sy >= gh / 2);
-                                ep_q_ch[q] += 1;
-                            }
-                        }
-                    }
-                }
-                let use_quad_grid = np_ep <= 4 && prob.next_day_steps <= 72;
+                let tight_tomorrow = prob.next_day_steps <= solo_fixes.tight_flank_cap();
+                let endpoint_flank_map = (np_ep >= 4 && gw >= 24 && gh >= 24 && tight_tomorrow)
+                    .then(|| {
+                        SoloSpotFlankMap::build(
+                            gw, gh, prob.num_spots, &prob.spot_cell, &prob.spot_stock, solo_fixes,
+                        )
+                    });
+                let use_quad_grid = np_ep <= 4 && tight_tomorrow;
                 let mut total_combos = 1usize;
                 let mut radices = [1usize; 6];
                 for pi in 0..np_ep {
@@ -9785,6 +10190,9 @@ pub fn solve_day_matheuristic(
                 let mut mask_list: Vec<(i64, [usize; 6])> = Vec::with_capacity(total_combos);
                 let full_f = [prob.fuel_limit; MAX_AGENTS];
                 for combo in 0..total_combos {
+                    if Instant::now() >= ep_deadline {
+                        break;
+                    }
                     let mut rem_c = combo;
                     let mut picks = [usize::MAX; 6];
                     let mut pc_try = [0i32; MAX_AGENTS];
@@ -9822,82 +10230,13 @@ pub fn solve_day_matheuristic(
                         &pc_try[..np_ep],
                         &full_f[..np_ep],
                     );
-                    if np_ep >= 4 && gw >= 24 && gh >= 24 && prob.next_day_steps <= 72 {
-                        let mut ep_fp = [0i32; 4];
-                        let mut ep_qp = [0i32; 4];
-                        for &pc in &pc_try[..np_ep] {
-                            if pc >= 0 {
-                                let px = pc % gw;
-                                let py = pc / gw;
-                                if px < (gw * 3) / 8 {
-                                    ep_fp[0] += 1;
-                                } else if px >= (gw * 5) / 8 {
-                                    ep_fp[1] += 1;
-                                }
-                                if py < (gh * 3) / 8 {
-                                    ep_fp[2] += 1;
-                                } else if py >= (gh * 5) / 8 {
-                                    ep_fp[3] += 1;
-                                }
-                                if px != gw / 2 && !((px - gw / 2).abs() <= 3 && (py - gh / 2).abs() <= 3) {
-                                    let q = usize::from(px > gw / 2) + 2 * usize::from(py >= gh / 2);
-                                    ep_qp[q] += 1;
-                                }
-                            }
-                        }
-                        for fi in 0..4 {
-                            if ep_f_ch[fi] >= 4 && ep_fp[fi] == 0 {
-                                dpen += 1_500_000;
-                            }
-                        }
-                        let mut ep_q_worst = [0i32; 4];
-                        for s in 0..prob.num_spots {
-                            if prob.spot_stock[s] <= 0 {
-                                continue;
-                            }
-                            let sc_s = prob.spot_cell[s];
-                            let sx = sc_s % gw;
-                            let sy = sc_s / gw;
-                            if sx == gw / 2 {
-                                continue;
-                            }
-                            let q = usize::from(sx > gw / 2) + 2 * usize::from(sy >= gh / 2);
-                            let mut bd = 255i32;
-                            for &pc in &pc_try[..np_ep] {
-                                if pc >= 0 {
-                                    bd = bd.min(hex_cell_dist(gw, pc, sc_s) * 2);
-                                }
-                            }
-                            if bd > ep_q_worst[q] {
-                                ep_q_worst[q] = bd;
-                            }
-                        }
-                        for qi in 0..4 {
-                            if ep_q_ch[qi] >= 3 && ep_qp[qi] == 0 {
-                                dpen += 1_500_000;
-                            } else {
-                                let q_th = if ep_q_ch[qi] < 3 { 32 } else { 22 };
-                                if ep_q_worst[qi] >= q_th {
-                                    dpen += (ep_q_worst[qi] - (q_th - 2)) as i64 * 85_000;
-                                }
-                            }
-                        }
-                        let ep_tot_s = ep_q_ch[0] + ep_q_ch[1] + ep_q_ch[2] + ep_q_ch[3];
-                        let ep_east_ch = ep_q_ch[1] + ep_q_ch[3];
-                        let ep_east_p = ep_qp[1] + ep_qp[3];
-                        if ep_tot_s >= 20 && ep_east_ch >= 4 && ep_east_ch <= (ep_tot_s * 28) / 100 && ep_east_p >= 2 {
-                            dpen += (ep_east_p - 1) as i64 * 1_200_000;
-                        }
-                        for ia in 0..np_ep {
-                            for ib in (ia + 1)..np_ep {
-                                if pc_try[ia] >= 0
-                                    && pc_try[ib] >= 0
-                                    && hex_cell_dist(gw, pc_try[ia], pc_try[ib]) <= 4
-                                {
-                                    dpen += 900_000;
-                                }
-                            }
-                        }
+                    if let Some(spots) = &endpoint_flank_map {
+                        let patrols = eval_patrol_flank_state(
+                            gw, gh, prob.grid.n, prob.num_spots, &prob.spot_cell, &prob.spot_stock,
+                            &pc_try[..np_ep], solo_fixes,
+                            |pc, sc| hex_cell_dist(gw, pc, sc) * 2,
+                        );
+                        dpen += endpoint_flank_rank_penalty(spots, &patrols, solo_fixes);
                     }
                     mask_list.push((dpen, picks));
                 }
@@ -11216,6 +11555,51 @@ mod tests {
     }
 
     #[test]
+    fn regret2_insertions_keep_the_original_refuel_spot() {
+        // The new chain at cell 5 requires a refuel. A nearer stop is inserted before it.
+        let mut matched = BitMask256::default();
+        matched.set(1);
+        let mut prob = SolverProblem::from_slices(
+            9, 1, 30, 20, 2, 2, 2, 1, 1,
+            &[3; 9], &[0; 9], &[-1, -1, 1, -1, -1, 0, -1, -1, -1],
+            &[5, 2], &[0, 1], &[1, 1], matched, &[0, 1], &[0, 0], &[8, 20],
+            &[BitMask256::default(); 2], &[], None, 10.0, 40.0, 1, 1,
+        );
+        prob.today_refuel_line = 0;
+        let mut state = CandidateState::default();
+        init_regret2_candidate(&prob, true, 0, false, false, &mut state);
+        assert_eq!(state.route[0][..state.len[0] as usize], [1, 0]);
+        assert_eq!(state.mid_refuel[0], [2, -1]);
+    }
+
+    #[test]
+    fn compact_tanker_move_uses_the_dedicated_tanker_path() {
+        let mut prob = SolverProblem::from_slices(
+            5, 3, 30, 30, 0, 0, 2, 1, 1,
+            &[0, 3, 3, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+            &[0; 15], &[-1; 15], &[], &[], &[], BitMask256::default(),
+            &[0, 1], &[0, 0], &[25, 30], &[BitMask256::default(); 2],
+            &[], None, 10.0, 40.0, 1, 1,
+        );
+        prob.fragile_roads = true;
+        prob.is_last_day = false;
+        assert!(prob.precompute_apsp_until(1, None, true));
+        assert_ne!(prob.p_dir(1, 0, 4), prob.t_dir(0, 4));
+        let mut kinds = [0; 30];
+        let mut vals = [0; 30];
+        let mut time = 0;
+        let mut count = 0;
+        assert_eq!(
+            append_tanker_moves_until(
+                &prob, 0, 4, 30, &mut time, &mut kinds, &mut vals, &mut count, 30,
+            ),
+            4
+        );
+        assert_eq!(vals[0], i32::from(prob.t_dir(0, 4)));
+        assert_eq!(time, prob.t_steps(0, 4));
+    }
+
+    #[test]
     fn test_sota_route_edits_keep_each_anchored_visit() {
         let mut st = CandidateState::default();
         st.route[0][..4].copy_from_slice(&[0, 1, 2, 3]);
@@ -11359,10 +11743,10 @@ mod tests {
 
     #[test]
     fn test_solve_day_core_on_mock_contest_q01_255_steps_strict_valid() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap();
-        let mock_s = std::fs::read_to_string(root.join(".bench/vn/mock_contest_maps.json")).unwrap();
+        let mock_s = std::fs::read_to_string(
+            crate::wire::test_repo_root().join(".bench/vn/mock_contest_maps.json"),
+        )
+        .unwrap();
         let mock_j = crate::json::parse_json(&mock_s).unwrap();
         let q01 = &mock_j.get("maps").unwrap().as_arr().unwrap()[0];
         let cfg = crate::wire::parse_match_config(q01.get("config").unwrap()).unwrap();
@@ -11578,10 +11962,10 @@ mod tests {
 
     #[test]
     fn test_mock_contest_q01_255_steps_526_fuel_no_overflow_and_full_chains() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap();
-        let mock_s = std::fs::read_to_string(root.join(".bench/vn/mock_contest_maps.json")).unwrap();
+        let mock_s = std::fs::read_to_string(
+            crate::wire::test_repo_root().join(".bench/vn/mock_contest_maps.json"),
+        )
+        .unwrap();
         let mock_j = crate::json::parse_json(&mock_s).unwrap();
         let maps = mock_j.get("maps").unwrap().as_arr().unwrap();
 
@@ -11730,8 +12114,10 @@ mod tests {
 
     #[test]
     fn test_solve_day_matheuristic_early_stop_and_2pc_cluster_integration() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let prac_s = std::fs::read_to_string(root.join(".bench/vn/practice_maps.json")).unwrap();
+        let prac_s = std::fs::read_to_string(
+            crate::wire::test_repo_root().join(".bench/vn/practice_maps.json"),
+        )
+        .unwrap();
         let prac_j = crate::json::parse_json(&prac_s).unwrap();
         let q2 = &prac_j.get("maps").unwrap().as_arr().unwrap()[1]; // Q2: 32 chains, fast ceiling hit
         let cfg = crate::wire::parse_match_config(q2.get("config").unwrap()).unwrap();
@@ -11761,10 +12147,12 @@ mod tests {
         );
         let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(res_es.daily_chains, cfg.num_chains as i32);
+        let max_ms = if cfg!(debug_assertions) { 2500.0 } else { 1100.0 };
         assert!(
-            elapsed_ms < 1100.0,
-            "Adaptive Early-Stop must save response time on ceiling hit (took {:.1}ms / 1500ms)",
-            elapsed_ms
+            elapsed_ms < max_ms,
+            "Adaptive Early-Stop must save response time on ceiling hit (took {:.1}ms / 1500ms, max {:.1}ms)",
+            elapsed_ms,
+            max_ms
         );
 
         // 2. Verify 2-PC loopback Commander + Worker integration inside solve_day_matheuristic
@@ -11787,7 +12175,7 @@ mod tests {
             &cfg.agent_starts,
             &fuels,
             1,
-            900.0,
+            if cfg!(debug_assertions) { 2500.0 } else { 900.0 },
             2026,
             4,
             MatheuristicOptions {
@@ -12498,6 +12886,20 @@ mod tests {
         let stocks = vec![1; spots.len()];
         let patrols = [6 * gw + 4, 23 * gw + 4, 3 * gw + 30, 27 * gw + 31];
 
+        let legacy = SoloFlankFixes::default();
+        let wide = SoloFlankFixes { corner_span: true, ..legacy };
+        let shortlist_state = eval_patrol_flank_state(
+            gw, gh, (gw * gh) as usize, spots.len(), &spots, &stocks, &patrols, wide,
+            |pc, sc| hex_cell_dist(gw, pc, sc) * 2,
+        );
+        let legacy_map = SoloSpotFlankMap::build(gw, gh, spots.len(), &spots, &stocks, legacy);
+        let wide_map = SoloSpotFlankMap::build(gw, gh, spots.len(), &spots, &stocks, wide);
+        assert_eq!(
+            endpoint_flank_rank_penalty(&legacy_map, &shortlist_state, legacy)
+                - endpoint_flank_rank_penalty(&wide_map, &shortlist_state, wide),
+            1_200_000,
+        );
+
         let pen_legacy = compute_solo_lookahead_flank_pen(
             gw,
             gh,
@@ -13123,5 +13525,696 @@ mod tests {
         let tl = p_1t_4isl.total_len;
         assert_eq!(p_1t_4isl.kinds[..tl], p_4t_4isl.kinds[..tl]);
         assert_eq!(p_1t_4isl.vals[..tl], p_4t_4isl.vals[..tl]);
+    }
+
+    #[test]
+    fn test_apsp_cache_bit_exact_key_isolation_and_hub_fallback() {
+        let w = 8i32;
+        let h = 8i32;
+        let n = (w * h) as usize;
+        let mut terrain = vec![0i32; n];
+        for r in [9usize, 10, 11, 20, 28] {
+            terrain[r] = 3;
+        }
+        terrain[19] = 1;
+        terrain[36] = 2;
+
+        let spot_cell = vec![2i32, 53];
+        let spot_chain = vec![0i32, 1];
+        let spot_stock = vec![2i32, 1];
+        let mut cell_spot = vec![-1i32; n];
+        cell_spot[spot_cell[0] as usize] = 0;
+        cell_spot[spot_cell[1] as usize] = 1;
+
+        let mut road_state = vec![0i32; n];
+        road_state[10] = 1;
+        let mut prev_stays = vec![0i32; n];
+        prev_stays[11] = 20;
+
+        let make_prob = |rs: &[i32],
+                         prs: &[i32],
+                         stk: &[i32],
+                         sc: &[i32],
+                         cs: &[i32],
+                         types: &[i32],
+                         cells: &[i32],
+                         fuels: &[i32],
+                         chains: BitMask256,
+                         day: i32,
+                         math_mode: bool| {
+            let mut p = SolverProblem::from_slices(
+                w,
+                h,
+                70,
+                100,
+                sc.len(),
+                2,
+                types.len(),
+                day,
+                4,
+                &terrain,
+                rs,
+                cs,
+                sc,
+                &spot_chain,
+                stk,
+                chains,
+                types,
+                cells,
+                fuels,
+                &[BitMask256::default(); 2],
+                &[64, 70],
+                Some(prs),
+                1.0,
+                3.0,
+                4,
+                0,
+            );
+            p.matheuristic_mode = math_mode;
+            p
+        };
+
+        let cache = ApspCache::new();
+        for compact in [false, true] {
+            let mut p_ref = make_prob(
+                &road_state,
+                &prev_stays,
+                &spot_stock,
+                &spot_cell,
+                &cell_spot,
+                &[0, 1],
+                &[1, 60],
+                &[90, 90],
+                BitMask256::default(),
+                2,
+                true,
+            );
+            assert!(p_ref.precompute_apsp_until(1, None, compact));
+
+            let mut p_c1 = make_prob(
+                &road_state,
+                &prev_stays,
+                &spot_stock,
+                &spot_cell,
+                &cell_spot,
+                &[0, 1],
+                &[1, 60],
+                &[90, 90],
+                BitMask256::default(),
+                2,
+                true,
+            );
+            assert!(p_c1.precompute_apsp_cached_until(1, None, compact, &cache));
+
+            assert_eq!(p_c1.compact_apsp, p_ref.compact_apsp);
+            assert_eq!(*p_c1.apsp_steps, *p_ref.apsp_steps);
+            assert_eq!(*p_c1.apsp_fuel, *p_ref.apsp_fuel);
+            assert_eq!(*p_c1.apsp_dir, *p_ref.apsp_dir);
+            assert_eq!(*p_c1.tk_steps, *p_ref.tk_steps);
+            assert_eq!(*p_c1.tk_dir, *p_ref.tk_dir);
+            assert_eq!(*p_c1.nearest_spots, *p_ref.nearest_spots);
+            assert_eq!(p_c1.tanker_hub_cell, p_ref.tanker_hub_cell);
+            assert_eq!(p_c1.relay_cnt, p_ref.relay_cnt);
+            assert_eq!(p_c1.relay_cells, p_ref.relay_cells);
+        }
+        assert_eq!(cache.len_ready(), 2);
+
+        // Cache hit when only role/cell/fuel/match_chains differ
+        let mut mask_diff = BitMask256::default();
+        mask_diff.set(0);
+        let mut p_same = make_prob(
+            &road_state,
+            &prev_stays,
+            &spot_stock,
+            &spot_cell,
+            &cell_spot,
+            &[1, 0],
+            &[15, 40],
+            &[40, 20],
+            mask_diff,
+            2,
+            true,
+        );
+        let mut p_orig = make_prob(
+            &road_state,
+            &prev_stays,
+            &spot_stock,
+            &spot_cell,
+            &cell_spot,
+            &[0, 1],
+            &[1, 60],
+            &[90, 90],
+            BitMask256::default(),
+            2,
+            true,
+        );
+        assert!(p_orig.precompute_apsp_cached_until(1, None, true, &cache));
+        assert!(p_same.precompute_apsp_cached_until(1, None, true, &cache));
+        assert_eq!(cache.len_ready(), 2);
+        assert!(Arc::ptr_eq(&p_orig.apsp_steps, &p_same.apsp_steps));
+
+        // Cache misses when road_state, prev_stays, spot_stock, spot_cell, or relay_grid_mode change
+        let mut rs_var = road_state.clone();
+        rs_var[20] = 2;
+        let mut p_rs = make_prob(
+            &rs_var, &prev_stays, &spot_stock, &spot_cell, &cell_spot, &[0, 1], &[1, 60], &[90, 90],
+            BitMask256::default(), 2, true,
+        );
+        assert!(p_rs.precompute_apsp_cached_until(1, None, true, &cache));
+        assert_eq!(cache.len_ready(), 3);
+        assert!(!Arc::ptr_eq(&p_orig.apsp_steps, &p_rs.apsp_steps));
+
+        let mut prs_var = prev_stays.clone();
+        prs_var[28] = 25;
+        let mut p_prs = make_prob(
+            &road_state, &prs_var, &spot_stock, &spot_cell, &cell_spot, &[0, 1], &[1, 60], &[90, 90],
+            BitMask256::default(), 2, true,
+        );
+        assert!(p_prs.precompute_apsp_cached_until(1, None, true, &cache));
+        assert_eq!(cache.len_ready(), 4);
+
+        let mut p_stk = make_prob(
+            &road_state, &prev_stays, &[0, 1], &spot_cell, &cell_spot, &[0, 1], &[1, 60], &[90, 90],
+            BitMask256::default(), 2, true,
+        );
+        assert!(p_stk.precompute_apsp_cached_until(1, None, true, &cache));
+        assert_eq!(cache.len_ready(), 5);
+
+        let sc_var = vec![3i32, 53];
+        let mut cs_var = vec![-1i32; n];
+        cs_var[3] = 0;
+        cs_var[53] = 1;
+        let mut p_sc = make_prob(
+            &road_state, &prev_stays, &spot_stock, &sc_var, &cs_var, &[0, 1], &[1, 60], &[90, 90],
+            BitMask256::default(), 2, true,
+        );
+        assert!(p_sc.precompute_apsp_cached_until(1, None, true, &cache));
+        assert_eq!(cache.len_ready(), 6);
+
+        let mut p_relay = make_prob(
+            &road_state, &prev_stays, &spot_stock, &spot_cell, &cell_spot, &[0, 1], &[1, 60], &[90, 90],
+            BitMask256::default(), 2, false,
+        );
+        assert!(p_relay.precompute_apsp_cached_until(1, None, true, &cache));
+        assert_eq!(cache.len_ready(), 7);
+        assert_ne!(p_relay.relay_cells, p_orig.relay_cells);
+
+        // Degenerate all-road map: hub fallback depends on agent_cell[patrol_ids[0]] even on cache hit
+        let deg_cache = ApspCache::new();
+        let all_road = vec![3i32; n];
+        let mut deg_cs = vec![-1i32; n];
+        deg_cs[10] = 0;
+        let mut d_a = SolverProblem::from_slices(
+            w, h, 40, 80, 1, 1, 2, 1, 2, &all_road, &vec![0; n], &deg_cs, &[10], &[0], &[1],
+            BitMask256::default(), &[0, 1], &[5, 55], &[80, 80], &[BitMask256::default(); 2], &[40],
+            None, 10.0, 20.0, 1, 0,
+        );
+        let mut d_b = SolverProblem::from_slices(
+            w, h, 40, 80, 1, 1, 2, 1, 2, &all_road, &vec![0; n], &deg_cs, &[10], &[0], &[1],
+            BitMask256::default(), &[1, 0], &[5, 55], &[80, 80], &[BitMask256::default(); 2], &[40],
+            None, 10.0, 20.0, 1, 0,
+        );
+        assert!(d_a.precompute_apsp_cached_until(1, None, true, &deg_cache));
+        assert!(d_b.precompute_apsp_cached_until(1, None, true, &deg_cache));
+        assert_eq!(deg_cache.len_ready(), 1);
+        assert!(Arc::ptr_eq(&d_a.apsp_steps, &d_b.apsp_steps));
+        assert_eq!(d_a.tanker_hub_cell, 5);
+        assert_eq!(d_b.tanker_hub_cell, 55);
+    }
+
+    #[test]
+    fn test_apsp_cache_concurrent_dedup_and_abort_recovery() {
+        let p0 = road_corridor(7, Some(3), 8, 12);
+        let key = ApspCacheKey {
+            w: p0.grid.w,
+            h: p0.grid.h,
+            step_cost: p0.grid.step_cost[..p0.grid.n].to_vec(),
+            fuel_cost: p0.grid.fuel_cost[..p0.grid.n].to_vec(),
+            is_pond: p0.grid.is_pond[..p0.grid.n].to_vec(),
+            is_road: p0.grid.is_road[..p0.grid.n].to_vec(),
+            spot_cell: p0.spot_cell[..p0.num_spots].to_vec(),
+            road_pen: p0.road_pen[..p0.grid.n].to_vec(),
+            tk_road_pen: p0.road_pen[..p0.grid.n].to_vec(),
+            spot_bonus: p0.spot_bonus[..p0.grid.n].to_vec(),
+            compact: true,
+            relay_grid_mode: false,
+        };
+
+        // 4 concurrent callers must run compute() only once and share one Arc
+        let cache = ApspCache::new();
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(4);
+        let res_arcs: std::sync::Mutex<Vec<Arc<CachedApsp>>> = std::sync::Mutex::new(Vec::new());
+        thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    barrier.wait();
+                    let entry = cache
+                        .get_or_compute(key.clone(), Some(Instant::now() + Duration::from_secs(2)), || {
+                            calls.fetch_add(1, AtomicOrd::SeqCst);
+                            thread::sleep(Duration::from_millis(15));
+                            p0.compute_apsp_tables(&p0.road_pen, 1, None, true)
+                        })
+                        .expect("concurrent cache compute must succeed");
+                    res_arcs.lock().unwrap().push(entry);
+                });
+            }
+        });
+        assert_eq!(calls.load(AtomicOrd::SeqCst), 1);
+        let arcs = res_arcs.into_inner().unwrap();
+        assert_eq!(arcs.len(), 4);
+        for a in &arcs[1..] {
+            assert!(Arc::ptr_eq(&arcs[0], a));
+        }
+
+        // Leader abort on expired deadline must clear InFlight so waiter recomputes cleanly
+        let cache2 = ApspCache::new();
+        let calls2 = std::sync::atomic::AtomicUsize::new(0);
+        let entered = std::sync::Mutex::new(false);
+        let entered_cv = std::sync::Condvar::new();
+        thread::scope(|s| {
+            s.spawn(|| {
+                let r1 = cache2.get_or_compute(key.clone(), None, || {
+                    calls2.fetch_add(1, AtomicOrd::SeqCst);
+                    {
+                        let mut g = entered.lock().unwrap();
+                        *g = true;
+                        entered_cv.notify_all();
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                    None
+                });
+                assert!(r1.is_none());
+            });
+            s.spawn(|| {
+                let mut g = entered.lock().unwrap();
+                while !*g {
+                    g = entered_cv.wait(g).unwrap();
+                }
+                drop(g);
+                let r2 = cache2
+                    .get_or_compute(key.clone(), Some(Instant::now() + Duration::from_secs(2)), || {
+                        calls2.fetch_add(1, AtomicOrd::SeqCst);
+                        p0.compute_apsp_tables(&p0.road_pen, 1, None, true)
+                    })
+                    .expect("waiter must recover and compute after aborted leader");
+                assert!(r2.compact_apsp);
+            });
+        });
+        assert_eq!(calls2.load(AtomicOrd::SeqCst), 2);
+        assert_eq!(cache2.len_ready(), 1);
+    }
+
+    #[test]
+    fn test_solver_problem_from_config_reuses_static_base_chain_dist_exactly() {
+        let cfg = crate::wire::parse_match_config(
+            &crate::json::parse_json(include_str!("../../official/jp/maps/sample_16.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        let mut roads = vec![0; cfg.num_cells];
+        for (c, &is_r) in cfg.is_road.iter().enumerate() {
+            if is_r != 0 && c % 3 == 0 {
+                roads[c] = 2;
+            }
+        }
+        let fuels = vec![cfg.fuel_limit; cfg.num_agents];
+        let roles = vec![0; cfg.num_agents];
+        let mut daily_coll = vec![BitMask256::default(); cfg.num_agents];
+        let prob_cfg = SolverProblem::from_config(
+            &cfg,
+            &roads,
+            None,
+            &cfg.spot_stock,
+            &BitMask256::default(),
+            &roles,
+            &cfg.agent_starts,
+            &fuels,
+            1,
+            0,
+        );
+        let prob_raw = SolverProblem::from_slices(
+            cfg.width,
+            cfg.height,
+            cfg.day_steps[0],
+            cfg.fuel_limit,
+            cfg.num_spots,
+            cfg.num_chains,
+            cfg.num_agents,
+            1,
+            cfg.day_steps.len() as i32,
+            &cfg.terrain,
+            &roads,
+            &cfg.cell_spot,
+            &cfg.spot_cell,
+            &cfg.spot_chain,
+            &cfg.spot_stock,
+            BitMask256::default(),
+            &roles,
+            &cfg.agent_starts,
+            &fuels,
+            &mut daily_coll,
+            &cfg.day_steps[1..],
+            None,
+            cfg.busy,
+            cfg.jammed,
+            cfg.players,
+            0,
+        );
+        assert_eq!(prob_cfg.base_chain_dist, prob_raw.base_chain_dist);
+
+        // Verify matching-dimension cfg.base_chain_dist is reused verbatim instead of recomputed
+        let mut cfg_sentinel = cfg.clone();
+        cfg_sentinel.base_chain_dist = vec![42u8; cfg.num_cells * cfg.num_chains];
+        let prob_sentinel = SolverProblem::from_config(
+            &cfg_sentinel,
+            &roads,
+            None,
+            &cfg.spot_stock,
+            &BitMask256::default(),
+            &roles,
+            &cfg.agent_starts,
+            &fuels,
+            1,
+            0,
+        );
+        assert_eq!(prob_sentinel.base_chain_dist, cfg_sentinel.base_chain_dist);
+    }
+
+    #[test]
+    fn test_evaluate_state_fast_caps_surplus_min_end_fuel() {
+        let mut cell_spot = [-1i32; 12];
+        cell_spot[1] = 0;
+        cell_spot[10] = 1;
+        let prob = SolverProblem::from_slices(
+            12,
+            1,
+            40,
+            208,
+            2,
+            1,
+            1,
+            1,
+            2,
+            &[0; 12],
+            &[0; 12],
+            &cell_spot,
+            &[1, 10],
+            &[0, 0],
+            &[1, 1],
+            BitMask256::default(),
+            &[0],
+            &[0],
+            &[208],
+            &[BitMask256::default()],
+            &[147],
+            None,
+            2.0,
+            4.0,
+            2,
+            1,
+        );
+        assert_eq!(prob.danger_fuel_line, 66);
+
+        let mut st_1udon = CandidateState::default();
+        st_1udon.len[0] = 1;
+        st_1udon.route[0][0] = 0;
+
+        let mut st_2udon = CandidateState::default();
+        st_2udon.len[0] = 2;
+        st_2udon.route[0][0] = 0;
+        st_2udon.route[0][1] = 1;
+
+        let mut ws = Box::new(DecodeWorkspace::new());
+        ws.preserve_route_endpoints = true;
+        let mut plan_1 = FlatPlan::default();
+        let mut m_1 = DecodedMetrics::default();
+        decode_and_score(&prob, &st_1udon, &mut ws, &mut plan_1, &mut m_1);
+
+        let mut plan_2 = FlatPlan::default();
+        let mut m_2 = DecodedMetrics::default();
+        decode_and_score(&prob, &st_2udon, &mut ws, &mut plan_2, &mut m_2);
+
+        assert!(m_1.valid && m_2.valid);
+        assert_eq!((m_1.daily_chains, m_1.udons, m_1.end_fuel_sum), (1, 1, 207));
+        assert_eq!((m_2.daily_chains, m_2.udons, m_2.end_fuel_sum), (1, 2, 198));
+
+        let expected_delta = 85_000i64 - 9 * 120
+            + (crate::polish::min_ef_bonus_capped(
+                false,
+                208,
+                prob.danger_fuel_line,
+                147,
+                198,
+            ) - crate::polish::min_ef_bonus_capped(
+                false,
+                208,
+                prob.danger_fuel_line,
+                147,
+                207,
+            ));
+        assert_eq!(m_2.objective - m_1.objective, expected_delta);
+
+        if crate::polish::ENABLE_SHARED_MIN_EF_CAP {
+            assert!(
+                m_2.objective > m_1.objective,
+                "capped surplus min_ef must let +1 udon beat conserving 9 surplus fuel ({} > {})",
+                m_2.objective,
+                m_1.objective
+            );
+        } else {
+            assert!(
+                m_2.objective < m_1.objective,
+                "uncapped min_ef * 14_000 must outweigh +1 udon when saving 9 fuel ({} < {})",
+                m_2.objective,
+                m_1.objective
+            );
+        }
+    }
+
+    #[test]
+    fn test_two_tier_early_stop_preserves_tight_budget_and_unlocks_generous_exploitation() {
+        let make_cfg = |stock: i32| -> crate::wire::MatchConfig {
+            let terrain = vec![0i32; 4];
+            let is_road = vec![0u8; 4];
+            let spot_cell = vec![2i32];
+            let spot_chain = vec![0i32];
+            let spot_stock = vec![stock];
+            let mut cell_spot = vec![-1i32; 4];
+            cell_spot[2] = 0;
+            crate::wire::MatchConfig {
+                width: 4,
+                height: 1,
+                num_cells: 4,
+                terrain: terrain.clone(),
+                is_road,
+                spots: vec![crate::wire::SpotDef {
+                    spot_id: 0,
+                    pos: 2,
+                    brand: 0,
+                    dense_chain: 0,
+                    stocks: stock,
+                }],
+                num_spots: 1,
+                num_chains: 1,
+                chain_ids_sorted: vec![0],
+                cell_spot,
+                spot_cell: spot_cell.clone(),
+                spot_chain: spot_chain.clone(),
+                spot_stock,
+                num_agents: 1,
+                agent_starts: vec![0],
+                day_steps: vec![6, 6],
+                day_seconds: vec![10.0, 10.0],
+                fuel_limit: 60,
+                players: 2,
+                busy: 2.0,
+                jammed: 4.0,
+                starts_at: 0.0,
+                base_chain_dist: crate::grid::build_base_chain_dist(
+                    4,
+                    1,
+                    &terrain,
+                    1,
+                    1,
+                    &spot_cell,
+                    &spot_chain,
+                ),
+            }
+        };
+
+        let rs = vec![0i32; 4];
+        let roles = vec![0i32];
+        let fuels = vec![60i32];
+        let empty_mask = BitMask256::default();
+
+        // 1. Zero-stock (udon_ceiling == 0) uses Tier-1 fast stop even on a > 4500ms budget
+        let cfg_zero = make_cfg(0);
+        let t_zero = Instant::now();
+        let res_zero = solve_day_matheuristic(
+            &cfg_zero,
+            &rs,
+            None,
+            &cfg_zero.spot_stock,
+            &empty_mask,
+            &roles,
+            &cfg_zero.agent_starts,
+            &fuels,
+            1,
+            4_800.0,
+            42,
+            2,
+            MatheuristicOptions {
+                enable_early_stop: true,
+                ..MatheuristicOptions::default()
+            },
+        );
+        let ms_zero = t_zero.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!((res_zero.daily_chains, res_zero.udons), (0, 0));
+        assert!(
+            ms_zero < 3_000.0,
+            "zero-stock Tier-1 fast stop took {:.1}ms / 4800ms",
+            ms_zero
+        );
+
+        // 2. Tight budget (<= 4500ms) preserves Tier-1 fast stop
+        let cfg_stock = make_cfg(10);
+        let t_tight = Instant::now();
+        let res_tight = solve_day_matheuristic(
+            &cfg_stock,
+            &rs,
+            None,
+            &cfg_stock.spot_stock,
+            &empty_mask,
+            &roles,
+            &cfg_stock.agent_starts,
+            &fuels,
+            1,
+            600.0,
+            42,
+            2,
+            MatheuristicOptions {
+                enable_early_stop: true,
+                ..MatheuristicOptions::default()
+            },
+        );
+        let ms_tight = t_tight.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!((res_tight.daily_chains, res_tight.udons), (1, 1));
+        let tight_cap = if cfg!(debug_assertions) { 1_200.0 } else { 550.0 };
+        assert!(
+            ms_tight < tight_cap,
+            "tight-budget Tier-1 fast stop took {:.1}ms (cap {:.1}ms)",
+            ms_tight,
+            tight_cap
+        );
+
+        // 3. Direct Tier-2 Wave-1 policy check: udon saturation fast-stops at ~400ms,
+        // while unsaturated udons require Tier-2 convergence floor (>= 1750ms at 5000ms budget)
+        let prob = SolverProblem::from_config(
+            &cfg_stock,
+            &rs,
+            None,
+            &cfg_stock.spot_stock,
+            &empty_mask,
+            &roles,
+            &cfg_stock.agent_starts,
+            &fuels,
+            1,
+            1,
+        );
+        let t_sat = Instant::now();
+        let (_, m_sat, _, _, _, es_sat) = solve_day_core_ext(
+            &prob,
+            None,
+            None,
+            None,
+            1.0,
+            5_000.0,
+            42,
+            2,
+            Some(EarlyStopPolicy::Tier2Wave1 {
+                chain_ceiling: 1,
+                udon_ceiling: 1,
+            }),
+        );
+        let ms_sat = t_sat.elapsed().as_secs_f64() * 1000.0;
+        assert!(es_sat);
+        assert_eq!((m_sat.daily_chains, m_sat.udons), (1, 1));
+        assert!(
+            ms_sat < 1_300.0,
+            "saturated Tier-2 Wave 1 must fast-stop near 400ms, took {:.1}ms",
+            ms_sat
+        );
+
+        let t_unsat = Instant::now();
+        let (_, m_unsat, _, _, _, es_unsat) = solve_day_core_ext(
+            &prob,
+            None,
+            None,
+            None,
+            1.0,
+            5_000.0,
+            42,
+            2,
+            Some(EarlyStopPolicy::Tier2Wave1 {
+                chain_ceiling: 1,
+                udon_ceiling: 6,
+            }),
+        );
+        let ms_unsat = t_unsat.elapsed().as_secs_f64() * 1000.0;
+        assert!(es_unsat);
+        assert_eq!((m_unsat.daily_chains, m_unsat.udons), (1, 1));
+        assert!(
+            ms_unsat >= 1_700.0 && ms_unsat < 3_500.0,
+            "unsaturated Tier-2 Wave 1 must wait for Tier-2 convergence (took {:.1}ms)",
+            ms_unsat
+        );
+
+        // 4. End-to-end generous budget (> 4500ms) with udons < udon_ceiling (1 < 6)
+        // unlocks Wave 2 exploitation (min 1400ms Wave 1 + min 600ms Wave 2) yet still converges early
+        let t_gen = Instant::now();
+        let res_gen = solve_day_matheuristic(
+            &cfg_stock,
+            &rs,
+            None,
+            &cfg_stock.spot_stock,
+            &empty_mask,
+            &roles,
+            &cfg_stock.agent_starts,
+            &fuels,
+            1,
+            4_600.0,
+            42,
+            2,
+            MatheuristicOptions {
+                enable_early_stop: true,
+                ..MatheuristicOptions::default()
+            },
+        );
+        let ms_gen = t_gen.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!((res_gen.daily_chains, res_gen.udons), (1, 1));
+        let grid = GridInfo::new(cfg_stock.width, cfg_stock.height, &cfg_stock.terrain, &rs);
+        let tr_gen = crate::sim::simulate_day_trace(
+            &grid,
+            cfg_stock.day_steps[0],
+            cfg_stock.fuel_limit,
+            cfg_stock.num_spots,
+            cfg_stock.num_agents,
+            &cfg_stock.cell_spot,
+            &cfg_stock.spot_chain,
+            &cfg_stock.spot_stock,
+            &roles,
+            &cfg_stock.agent_starts,
+            &fuels,
+            None,
+            &res_gen.plan,
+            true,
+        );
+        assert!(tr_gen.valid, "generous Tier-2 plan must be strict valid (err={})", tr_gen.error_code);
+        assert!(
+            ms_gen >= 1_900.0 && ms_gen < 4_400.0,
+            "generous Tier-2 with udons < ceiling must unlock Wave 2 exploitation yet finish before budget (took {:.1}ms / 4600ms)",
+            ms_gen
+        );
     }
 }

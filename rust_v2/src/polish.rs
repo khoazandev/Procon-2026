@@ -14,6 +14,44 @@ use crate::solver::{
 };
 use crate::wire::{make_emergency_wait_plan, MatchConfig};
 
+pub(crate) const ENABLE_SHARED_MIN_EF_CAP: bool = true;
+
+#[inline]
+pub(crate) fn capped_min_ef_line(
+    is_last_day: bool,
+    fuel_limit: i32,
+    danger_line: i32,
+    next_day_steps: i32,
+) -> i32 {
+    if is_last_day || fuel_limit <= 85 {
+        return fuel_limit;
+    }
+    let next_cov = (next_day_steps * 65) / 100;
+    danger_line
+        .saturating_add(16)
+        .max(next_cov)
+        .min(fuel_limit)
+}
+
+#[inline]
+pub(crate) fn min_ef_bonus_capped(
+    is_last_day: bool,
+    fuel_limit: i32,
+    danger_line: i32,
+    next_day_steps: i32,
+    min_ef: i32,
+) -> i64 {
+    if !ENABLE_SHARED_MIN_EF_CAP || is_last_day || fuel_limit <= 85 {
+        return (min_ef as i64) * 14_000;
+    }
+    let cap = capped_min_ef_line(is_last_day, fuel_limit, danger_line, next_day_steps);
+    if min_ef <= cap {
+        (min_ef as i64) * 14_000
+    } else {
+        (cap as i64) * 14_000 + ((min_ef - cap) as i64) * 120
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn score_canonical_inner(
     trace: &SimTraceResult,
@@ -279,7 +317,13 @@ fn score_canonical_inner(
         + extra_same_chain_spots * 45_000
         + udons * udon_w
         + fuel_score
-        + (min_ef as i64) * 14_000
+        + min_ef_bonus_capped(
+            is_last_day,
+            fuel_limit,
+            danger_line,
+            next_day_steps,
+            min_ef,
+        )
         - crit_fuel_cnt * 650_000
         - zero_fuel_cnt * 1_800_000
         - road_end_cnt * 120_000
@@ -1476,8 +1520,9 @@ fn append_tk_path_vec(
     let lim_t = deadline_t.min(prob.day_steps);
     let try_offroad = !prob.is_last_day && (prob.fragile_roads || prob.eve_of_bottleneck);
     while cur != target_c && acts.len() < ACT_SAFE_CAP {
-        let d = if (try_offroad && *cur_t + prob.p_steps(3, cur, target_c) <= lim_t)
-            || prob.p_steps(3, cur, target_c) <= prob.t_steps(cur, target_c)
+        let d = if prob.has_tanker_detour_paths()
+            && ((try_offroad && *cur_t + prob.p_steps(3, cur, target_c) <= lim_t)
+                || prob.p_steps(3, cur, target_c) <= prob.t_steps(cur, target_c))
         {
             prob.p_dir(3, cur, target_c)
         } else {
@@ -1552,7 +1597,9 @@ fn stage_tanker_eod_vec(
             && !prob.is_last_day
             && (prob.fragile_roads || prob.eve_of_bottleneck);
         while *tc != stg && acts.len() < ACT_SAFE_CAP {
-            let d = if avoid_roads || prob.p_steps(3, *tc, stg) <= prob.t_steps(*tc, stg) {
+            let d = if prob.has_tanker_detour_paths()
+                && (avoid_roads || prob.p_steps(3, *tc, stg) <= prob.t_steps(*tc, stg))
+            {
                 prob.p_dir(3, *tc, stg)
             } else {
                 prob.t_dir(*tc, stg)
@@ -2285,7 +2332,9 @@ pub fn upgrade_tanker_sweep_and_chase(prob: &SolverProblem, base_plan: &FlatPlan
     // Keep the greedy sweep when testing the joint schedule over parked patrols,
     // plus an off-road-clean EOD sweep (`offroad_only = true`) so fragile-road days never forfeit EOD refuels!
     let compare_joint = prob.num_tankers == 2 && joint_eod_enabled();
-    let try_clean_offroad = !prob.is_last_day && (prob.fragile_roads || prob.eve_of_bottleneck);
+    let try_clean_offroad = prob.has_tanker_detour_paths()
+        && !prob.is_last_day
+        && (prob.fragile_roads || prob.eve_of_bottleneck);
     let mut sweep_configs: Vec<(bool, bool)> = vec![(false, false)];
     if compare_joint {
         sweep_configs.push((true, false));
@@ -4942,6 +4991,17 @@ pub fn polish_and_boost_day(
     polish_and_boost_day_with_threads(prob, raw_plans, remaining_budget_ms, seed, workers)
 }
 
+#[inline]
+fn plans_active_eq(a: &FlatPlan, b: &FlatPlan, na: usize) -> bool {
+    let n = na.min(crate::grid::MAX_AGENTS);
+    if a.offsets[..=n] != b.offsets[..=n] {
+        return false;
+    }
+    let tl_a = a.total_len.min(a.kinds.len()).min(a.vals.len());
+    let tl_b = b.total_len.min(b.kinds.len()).min(b.vals.len());
+    tl_a == tl_b && a.kinds[..tl_a] == b.kinds[..tl_b] && a.vals[..tl_a] == b.vals[..tl_b]
+}
+
 pub(crate) fn polish_and_boost_day_with_threads(
     prob: &SolverProblem,
     raw_plans: &[FlatPlan],
@@ -4985,14 +5045,37 @@ pub(crate) fn polish_and_boost_day_with_pool(
         num_threads.clamp(1, 16)
     };
 
-    let polish_one_raw = |rp: &FlatPlan| -> (i64, FlatPlan) {
-        let mut loc_best = rp.clone();
-        let tr0 = simulate_prob_trace(prob, &loc_best);
-        let mut loc_sc = if tr0.valid {
-            canonical_plan_score(prob, &tr0)
+    let na = prob.num_agents;
+    let mut uniq_raws: Vec<(usize, bool, i64)> = Vec::with_capacity(raw_plans.len());
+    for (ri, rp) in raw_plans.iter().enumerate() {
+        if uniq_raws
+            .iter()
+            .any(|&(prev_ri, _, _)| plans_active_eq(&raw_plans[prev_ri], rp, na))
+        {
+            continue;
+        }
+        let tr0 = simulate_prob_trace(prob, rp);
+        let sc0 = if tr0.valid {
+            let sc = canonical_plan_score(prob, &tr0);
+            if sc > best_score {
+                best_score = sc;
+                best_plan = rp.clone();
+            }
+            sc
         } else {
             i64::MIN / 2
         };
+        uniq_raws.push((ri, tr0.valid, sc0));
+    }
+    uniq_raws.sort_unstable_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.2.cmp(&a.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+
+    let polish_one_raw = |rp: &FlatPlan, valid0: bool, sc0: i64| -> (i64, FlatPlan) {
+        let mut loc_best = rp.clone();
+        let mut loc_sc = if valid0 { sc0 } else { i64::MIN / 2 };
         let mut cands_s = Vec::with_capacity(8);
         cands_s.push(rp.clone());
         if !prob.is_last_day
@@ -5010,7 +5093,7 @@ pub(crate) fn polish_and_boost_day_with_pool(
         for sw in upgrade_tanker_sweep_and_chase(prob, rp) {
             cands_s.push(sw);
         }
-        for cand_s in cands_s {
+        for (cs_idx, cand_s) in cands_s.into_iter().enumerate() {
             if Instant::now() >= deadline {
                 break;
             }
@@ -5027,56 +5110,69 @@ pub(crate) fn polish_and_boost_day_with_pool(
                     consider(dec_c, &mut loc_best, &mut loc_sc);
                 }
             }
-            consider(cand_s, &mut loc_best, &mut loc_sc);
+            if cs_idx > 0 {
+                consider(cand_s, &mut loc_best, &mut loc_sc);
+            }
         }
         (loc_sc, loc_best)
     };
 
-    let mut top_cands: Vec<(i64, usize, FlatPlan)> = Vec::with_capacity(raw_plans.len());
-    if n_workers <= 1 || raw_plans.len() <= 1 {
-        for (ri, rp) in raw_plans.iter().enumerate() {
+    let mut top_cands: Vec<(i64, usize, FlatPlan)> = Vec::with_capacity(uniq_raws.len());
+    if n_workers <= 1 || uniq_raws.len() <= 1 {
+        for &(orig_ri, valid0, sc0) in &uniq_raws {
             if Instant::now() >= deadline {
-                break;
+                if valid0 {
+                    top_cands.push((sc0, orig_ri, raw_plans[orig_ri].clone()));
+                }
+                continue;
             }
-            let (sc, pl) = polish_one_raw(rp);
+            let (sc, pl) = polish_one_raw(&raw_plans[orig_ri], valid0, sc0);
             if sc > best_score {
                 best_score = sc;
                 best_plan = pl.clone();
             }
-            top_cands.push((sc, ri, pl));
+            top_cands.push((sc, orig_ri, pl));
         }
     } else {
-        let next_ri = AtomicUsize::new(0);
-        let wk_cnt = n_workers.min(raw_plans.len());
+        let next_ui = AtomicUsize::new(0);
+        let wk_cnt = n_workers.min(uniq_raws.len());
         let wk_outs: Vec<std::sync::Mutex<Vec<(usize, i64, FlatPlan)>>> =
             (0..wk_cnt).map(|_| std::sync::Mutex::new(Vec::new())).collect();
+        let uniq_ref = &uniq_raws;
         thread::scope(|scope| {
             for wo in &wk_outs {
-                let nri_ref = &next_ri;
+                let nui_ref = &next_ui;
                 scope.spawn(move || {
                     let mut loc = Vec::new();
                     loop {
-                        let ri = nri_ref.fetch_add(1, AtomicOrd::Relaxed);
-                        if ri >= raw_plans.len() || Instant::now() >= deadline {
+                        let ui = nui_ref.fetch_add(1, AtomicOrd::Relaxed);
+                        if ui >= uniq_ref.len() || Instant::now() >= deadline {
                             break;
                         }
-                        let (sc, pl) = polish_one_raw(&raw_plans[ri]);
-                        loc.push((ri, sc, pl));
+                        let (orig_ri, valid0, sc0) = uniq_ref[ui];
+                        let (sc, pl) = polish_one_raw(&raw_plans[orig_ri], valid0, sc0);
+                        loc.push((ui, sc, pl));
                     }
                     *wo.lock().unwrap() = loc;
                 });
             }
         });
+        let mut done_u = vec![false; uniq_raws.len()];
         for wo in wk_outs {
-            for (ri, sc, pl) in wo.into_inner().unwrap() {
-                top_cands.push((sc, ri, pl));
+            for (ui, sc, pl) in wo.into_inner().unwrap() {
+                done_u[ui] = true;
+                let orig_ri = uniq_raws[ui].0;
+                if sc > best_score {
+                    best_score = sc;
+                    best_plan = pl.clone();
+                }
+                top_cands.push((sc, orig_ri, pl));
             }
         }
-        top_cands.sort_unstable_by_key(|x| x.1);
-        for &(sc, _, ref pl) in &top_cands {
-            if sc > best_score {
-                best_score = sc;
-                best_plan = pl.clone();
+        for (ui, &done) in done_u.iter().enumerate() {
+            if !done && uniq_raws[ui].1 {
+                let (orig_ri, _, sc0) = uniq_raws[ui];
+                top_cands.push((sc0, orig_ri, raw_plans[orig_ri].clone()));
             }
         }
     }
@@ -5086,16 +5182,22 @@ pub(crate) fn polish_and_boost_day_with_pool(
         let s2_sub_ms = (s2_gate_ms * 0.70).max(6.0);
         top_cands.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
         let mut boost_bases: Vec<FlatPlan> = Vec::with_capacity(8);
+        let push_unique_base = |bases: &mut Vec<FlatPlan>, cand: FlatPlan| {
+            if !bases.iter().any(|b| plans_active_eq(b, &cand, na)) {
+                bases.push(cand);
+            }
+        };
         let base_best = best_plan.clone();
         if let Some(late_base) = build_late_aligned_eod_sweep(prob, &base_best) {
             consider(late_base.clone(), &mut best_plan, &mut best_score);
-            boost_bases.push(late_base);
+            push_unique_base(&mut boost_bases, late_base);
         }
-        boost_bases.push(base_best);
-        for &(_, _, ref pl) in top_cands.iter().take(3) {
-            if boost_bases.len() < 4 {
-                boost_bases.push(pl.clone());
+        push_unique_base(&mut boost_bases, base_best);
+        for &(_, _, ref pl) in &top_cands {
+            if boost_bases.len() >= 4 {
+                break;
             }
+            push_unique_base(&mut boost_bases, pl.clone());
         }
 
         let eval_boost_job = |base_pl: &FlatPlan, job_seed: u64| -> Option<(i64, FlatPlan)> {
@@ -5133,8 +5235,9 @@ pub(crate) fn polish_and_boost_day_with_pool(
                 if let Some((sc, pl)) = eval_boost_job(bp, js) {
                     if sc > best_score {
                         best_score = sc;
-                        best_plan = pl;
+                        best_plan = pl.clone();
                     }
+                    top_cands.push((sc, 10_000 + bi, pl));
                 }
             }
         } else {
@@ -5195,7 +5298,11 @@ pub(crate) fn polish_and_boost_day_with_pool(
         if pool_out.len() >= 12 {
             break;
         }
-        pool_out.push(pl);
+        if !plans_active_eq(&pl, &best_plan, na)
+            && !pool_out.iter().any(|p| plans_active_eq(p, &pl, na))
+        {
+            pool_out.push(pl);
+        }
     }
     (best_plan, pool_out)
 }
@@ -5891,5 +5998,285 @@ mod tests {
             anchored.is_some(),
             "solo_terminal_variants under HEXUDON_CAND_OUTLIER_PARK=1 must emit a valid full-chain plan anchoring a patrol within hd <= 2 of outlier cell 58"
         );
+    }
+
+    #[test]
+    fn test_polish_preserves_tail_strict_incumbent_under_tight_deadline() {
+        let terrain = vec![0i32; 12];
+        let road_state = vec![0i32; 12];
+        let mut cell_spot = vec![-1i32; 12];
+        let spot_cell = [1i32, 3, 7, 9];
+        for (s, &c) in spot_cell.iter().enumerate() {
+            cell_spot[c as usize] = s as i32;
+        }
+        let spot_chain = [0, 1, 2, 3];
+        let spot_stock = [1, 1, 1, 1];
+        let agent_types = [0, 0];
+        let agent_starts = [0, 6];
+        let agent_fuels = [20, 20];
+        let prob = SolverProblem::from_slices(
+            6,
+            2,
+            10,
+            20,
+            4,
+            4,
+            2,
+            1,
+            2,
+            &terrain,
+            &road_state,
+            &cell_spot,
+            &spot_cell,
+            &spot_chain,
+            &spot_stock,
+            BitMask256::default(),
+            &agent_types,
+            &agent_starts,
+            &agent_fuels,
+            &[BitMask256::default(); 2],
+            &[10],
+            None,
+            1.0,
+            3.0,
+            1,
+            1,
+        );
+        let wait_plan = make_emergency_wait_plan(2, 10);
+        let one_chain = pack_and_pad_plan(
+            &prob.grid,
+            2,
+            10,
+            &agent_starts,
+            &[vec![(0, 2), (1, 8)], vec![(1, 10)]],
+        )
+        .unwrap();
+        let two_chains = pack_and_pad_plan(
+            &prob.grid,
+            2,
+            10,
+            &agent_starts,
+            &[vec![(0, 2), (1, 8)], vec![(0, 2), (1, 8)]],
+        )
+        .unwrap();
+        let three_chains = pack_and_pad_plan(
+            &prob.grid,
+            2,
+            10,
+            &agent_starts,
+            &[
+                vec![(0, 2), (0, 2), (0, 2), (1, 4)],
+                vec![(0, 2), (1, 8)],
+            ],
+        )
+        .unwrap();
+        let tr3 = simulate_prob_trace(&prob, &three_chains);
+        assert!(tr3.valid && tr3.daily_chains == 3);
+        let sc3 = canonical_plan_score(&prob, &tr3);
+
+        // Place inferior and duplicate plans ahead of the strongest tail plan, with 0ms budget.
+        let raw_plans = vec![
+            wait_plan.clone(),
+            wait_plan,
+            one_chain.clone(),
+            one_chain,
+            two_chains,
+            three_chains.clone(),
+            three_chains,
+        ];
+        let (best_p, pool_out) =
+            polish_and_boost_day_with_pool(&prob, &raw_plans, 0.0, 2026, 1);
+        let tr_best = simulate_prob_trace(&prob, &best_p);
+        assert!(tr_best.valid, "best_p must be strictly valid");
+        assert_eq!(tr_best.daily_chains, 3);
+        assert!(
+            canonical_plan_score(&prob, &tr_best) >= sc3,
+            "must preserve >= tail strict score {}",
+            sc3
+        );
+        assert!(
+            !pool_out.iter().any(|p| plans_active_eq(p, &best_p, 2)),
+            "pool_out must not duplicate best_p"
+        );
+    }
+
+    #[test]
+    fn test_min_ef_bonus_capped_noop_cap_and_canonical_config_parity() {
+        // 1. No-op exact equality for fl <= 85 and for is_last_day == true (any fl)
+        for fl in [40, 68, 80, 85] {
+            assert_eq!(capped_min_ef_line(false, fl, 29, 66), fl);
+            for ef in [0, 12, fl] {
+                assert_eq!(
+                    min_ef_bonus_capped(false, fl, 29, 66, ef),
+                    (ef as i64) * 14_000
+                );
+            }
+        }
+        assert_eq!(capped_min_ef_line(true, 208, 66, 147), 208);
+        assert_eq!(min_ef_bonus_capped(true, 208, 66, 147, 150), 150 * 14_000);
+
+        // 2. Exact cap lines & piecewise formula above cap for Q03, Q06, and Q1
+        assert_eq!(capped_min_ef_line(false, 161, 59, 132), 85);
+        assert_eq!(
+            min_ef_bonus_capped(false, 161, 59, 132, 85),
+            85 * 14_000
+        );
+        if ENABLE_SHARED_MIN_EF_CAP {
+            assert_eq!(
+                min_ef_bonus_capped(false, 161, 59, 132, 130),
+                85 * 14_000 + 45 * 120
+            );
+        } else {
+            assert_eq!(
+                min_ef_bonus_capped(false, 161, 59, 132, 130),
+                130 * 14_000
+            );
+        }
+
+        assert_eq!(capped_min_ef_line(false, 208, 66, 147), 95);
+        assert_eq!(
+            min_ef_bonus_capped(false, 208, 66, 147, 95),
+            95 * 14_000
+        );
+        if ENABLE_SHARED_MIN_EF_CAP {
+            assert_eq!(
+                min_ef_bonus_capped(false, 208, 66, 147, 180),
+                95 * 14_000 + 85 * 120
+            );
+        } else {
+            assert_eq!(
+                min_ef_bonus_capped(false, 208, 66, 147, 180),
+                180 * 14_000
+            );
+        }
+
+        assert_eq!(capped_min_ef_line(false, 100, 29, 66), 45);
+        assert_eq!(
+            min_ef_bonus_capped(false, 100, 29, 66, 45),
+            45 * 14_000
+        );
+        if ENABLE_SHARED_MIN_EF_CAP {
+            assert_eq!(
+                min_ef_bonus_capped(false, 100, 29, 66, 80),
+                45 * 14_000 + 35 * 120
+            );
+        } else {
+            assert_eq!(
+                min_ef_bonus_capped(false, 100, 29, 66, 80),
+                80 * 14_000
+            );
+        }
+
+        // 3. Canonical == score_config_plan parity & excess-fuel tie-break / +1 udon ordering on fl=208
+        for players in [2i32, 19i32] {
+            let raw = format!(
+                r#"{{
+                  "daySeconds": [30.0, 30.0],
+                  "daySteps": [80, 147],
+                  "fuelLimits": 208,
+                  "players": {players},
+                  "busyThreshold": 2,
+                  "jammedThreshold": 4,
+                  "agents": [0, 1],
+                  "spots": [
+                    {{"pos": 2, "brand": 0, "stocks": 3}},
+                    {{"pos": 3, "brand": 1, "stocks": 3}},
+                    {{"pos": 7, "brand": 2, "stocks": 3}}
+                  ],
+                  "map": {{
+                    "width": 4,
+                    "height": 4,
+                    "cells": [
+                      [0, 0, 0, 0],
+                      [0, 0, 0, 0],
+                      [0, 0, 0, 0],
+                      [0, 0, 0, 0]
+                    ]
+                  }}
+                }}"#
+            );
+            let cfg =
+                crate::wire::parse_match_config(&crate::json::parse_json(&raw).unwrap()).unwrap();
+            let agent_types = [0, 1];
+            let agent_fuels = [208, 208];
+            let road_state = vec![0i32; cfg.num_cells];
+            let match_mask = BitMask256::default();
+            let prob = SolverProblem::from_slices(
+                cfg.width,
+                cfg.height,
+                cfg.day_steps[0],
+                cfg.fuel_limit,
+                cfg.num_spots,
+                cfg.num_chains,
+                cfg.num_agents,
+                1,
+                2,
+                &cfg.terrain,
+                &road_state,
+                &cfg.cell_spot,
+                &cfg.spot_cell,
+                &cfg.spot_chain,
+                &cfg.spot_stock,
+                match_mask,
+                &agent_types,
+                &cfg.agent_starts,
+                &agent_fuels,
+                &[BitMask256::default(); 2],
+                &cfg.day_steps[1..],
+                None,
+                cfg.busy,
+                cfg.jammed,
+                cfg.players,
+                1,
+            );
+            assert_eq!(prob.danger_fuel_line, 66);
+
+            let mut tr_hi = SimTraceResult::default();
+            tr_hi.valid = true;
+            tr_hi.daily_chains = 1;
+            tr_hi.udons = 1;
+            tr_hi.daily_chain_mask.set(0);
+            tr_hi.end_cells[0] = 2;
+            tr_hi.end_fuels[0] = 150;
+            tr_hi.stays = vec![0i32; cfg.num_cells];
+
+            let mut tr_lo = tr_hi.clone();
+            tr_lo.end_fuels[0] = 140;
+
+            let mut tr_plus_udon = tr_lo.clone();
+            tr_plus_udon.udons = 2;
+
+            let sc_hi = canonical_plan_score(&prob, &tr_hi);
+            let sc_lo = canonical_plan_score(&prob, &tr_lo);
+            let sc_plus_udon = canonical_plan_score(&prob, &tr_plus_udon);
+
+            assert_eq!(
+                sc_hi,
+                score_config_plan(&cfg, None, &match_mask, &agent_types, 1, &tr_hi)
+            );
+            assert_eq!(
+                sc_lo,
+                score_config_plan(&cfg, None, &match_mask, &agent_types, 1, &tr_lo)
+            );
+            assert_eq!(
+                sc_plus_udon,
+                score_config_plan(&cfg, None, &match_mask, &agent_types, 1, &tr_plus_udon)
+            );
+            assert!(
+                sc_hi > sc_lo,
+                "above-cap min_ef tie-break must still favor higher fuel ({sc_hi} > {sc_lo})"
+            );
+            if ENABLE_SHARED_MIN_EF_CAP {
+                assert!(
+                    sc_plus_udon > sc_hi,
+                    "+1 udon costing 10 excess fuel above cap=95 must beat conserving excess fuel ({sc_plus_udon} > {sc_hi})"
+                );
+            } else {
+                assert!(
+                    sc_hi > sc_plus_udon,
+                    "without cap, 10 excess fuel * 14_000 outweighs +1 udon ({sc_hi} > {sc_plus_udon})"
+                );
+            }
+        }
     }
 }

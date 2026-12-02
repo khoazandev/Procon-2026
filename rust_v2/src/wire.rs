@@ -539,6 +539,97 @@ pub fn make_emergency_wait_plan(num_agents: usize, day_steps: i32) -> FlatPlan {
 }
 
 #[cfg(test)]
+fn normalize_git_path(base: &std::path::Path, raw: &str) -> std::path::PathBuf {
+    let raw_norm = if cfg!(windows) {
+        std::borrow::Cow::Borrowed(raw.trim())
+    } else {
+        std::borrow::Cow::Owned(raw.trim().replace('\\', "/"))
+    };
+    let parsed = std::path::PathBuf::from(raw_norm.as_ref());
+    let joined = if parsed.is_absolute() {
+        parsed
+    } else {
+        base.join(parsed)
+    };
+    if !cfg!(windows) {
+        if let Ok(canon) = std::fs::canonicalize(&joined) {
+            return canon;
+        }
+    }
+    let mut out = std::path::PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(std::path::Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+fn find_bench_vn_root_in_git_ancestors(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    for g_anc in path.ancestors() {
+        if g_anc.file_name().is_some_and(|n| n == ".git") {
+            if let Some(parent) = g_anc.parent() {
+                if parent.join(".bench").join("vn").is_dir() {
+                    return Some(parent.to_path_buf());
+                }
+            }
+        }
+        if g_anc.join(".bench").join("vn").is_dir() {
+            return Some(g_anc.to_path_buf());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+pub(crate) fn resolve_repo_root_from(manifest_dir: &std::path::Path) -> std::path::PathBuf {
+    for anc in manifest_dir.ancestors() {
+        if anc.join(".bench").join("vn").is_dir() {
+            return anc.to_path_buf();
+        }
+    }
+    for anc in manifest_dir.ancestors() {
+        let dot_git = anc.join(".git");
+        if dot_git.is_file() {
+            if let Ok(text) = std::fs::read_to_string(&dot_git) {
+                for line in text.lines() {
+                    if let Some(raw) = line.trim().strip_prefix("gitdir:") {
+                        let gitdir = normalize_git_path(anc, raw);
+                        let commondir_file = gitdir.join("commondir");
+                        if commondir_file.is_file() {
+                            if let Ok(common_raw) = std::fs::read_to_string(&commondir_file) {
+                                let common = normalize_git_path(&gitdir, common_raw.trim());
+                                if let Some(found) = find_bench_vn_root_in_git_ancestors(&common) {
+                                    return found;
+                                }
+                            }
+                        }
+                        if let Some(found) = find_bench_vn_root_in_git_ancestors(&gitdir) {
+                            return found;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    manifest_dir.parent().unwrap_or(manifest_dir).to_path_buf()
+}
+
+#[cfg(test)]
+pub(crate) fn test_repo_root() -> std::path::PathBuf {
+    resolve_repo_root_from(std::path::Path::new(env!("CARGO_MANIFEST_DIR")))
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -591,9 +682,7 @@ mod tests {
 
     #[test]
     fn test_load_all_real_mock_vn_and_jp_configs() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap();
+        let root = test_repo_root();
         let mock_s = std::fs::read_to_string(root.join(".bench/vn/mock_contest_maps.json")).unwrap();
         let mock_j = crate::json::parse_json(&mock_s).unwrap();
         let arr = mock_j.get("maps").unwrap().as_arr().unwrap();
@@ -644,5 +733,37 @@ mod tests {
         let g = crate::grid::GridInfo::new(2, 1, &[0, 2], &[0, 0]);
         assert!(decode_wire_plan(&g, &[0], &[vec![2]]).is_err());
         assert!(decode_wire_plan(&g, &[0], &[vec![5]]).is_err());
+    }
+
+    #[test]
+    fn test_repo_root_resolves_worktree_gitdir_file() {
+        let real_repo = test_repo_root();
+        assert!(
+            real_repo.join(".bench").join("vn").is_dir(),
+            "test_repo_root() must locate .bench/vn (got {})",
+            real_repo.display()
+        );
+        let uniq = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let probe_root = std::env::temp_dir().join(format!(
+            "hexudon_wt_probe_{}_{}",
+            std::process::id(),
+            uniq
+        ));
+        let probe_rust_v2 = probe_root.join("rust_v2");
+        std::fs::create_dir_all(&probe_rust_v2).unwrap();
+        let gitdir_target = real_repo.join(".git").join("worktrees").join("probe");
+        std::fs::write(
+            probe_root.join(".git"),
+            format!("gitdir: {}\n", gitdir_target.display()),
+        )
+        .unwrap();
+
+        let resolved = resolve_repo_root_from(&probe_rust_v2);
+        let _ = std::fs::remove_dir_all(&probe_root);
+        assert_eq!(resolved, real_repo);
+        assert!(resolved.join(".bench").join("vn").is_dir());
     }
 }

@@ -28,10 +28,10 @@ Procon-2026/
 ├── rust_v2/
 │   ├── Cargo.toml            # Thuần std (0 crate ngoài), fat LTO, target-cpu=native
 │   ├── build.ps1             # Script build static binary & chạy toàn bộ unit/integration tests
-│   ├── bin/hexudon.exe       # Binary CLI độc lập duy nhất (~1.3 MB)
+│   ├── bin/hexudon.exe       # Binary solver và CLI thi đấu
 │   └── src/
-│       ├── main.rs           # CLI: play (VN/JP), worker (2-PC), bench-mock/vn/jp/all
-│       ├── lib.rs            # Khai báo 15 module nội bộ
+│       ├── main.rs           # CLI: play, games, practice-all, serve, selfplay, diagnose, worker, bench-mock/vn/jp/all
+│       ├── lib.rs            # Khai báo 17 module nội bộ (19 file .rs)
 │       ├── grid.rs           # Lưới even-r, chi phí địa hình, Dijkstra APSP 3 chế độ
 │       ├── sim.rs            # SimulationEngine, BitMask256, TrafficTracker, PreFlightValidator
 │       ├── json.rs           # Bộ phân tích & tuần tự hóa JSON zero-dep
@@ -41,11 +41,13 @@ Procon-2026/
 │       ├── seeder.rs         # Phase 1 Safety Lock (< 2 ms: Blitz / Balanced / Eco)
 │       ├── pool.rs           # RoutePool & ExactSetPackingStitcher (AVX2)
 │       ├── beam.rs           # ChokudaiBeamEngine tìm kiếm lộ trình đa xe
+│       ├── hk_vrp.rs         # Held-Karp bitmask TSP & VRP packing + kiểm tra khả thi ngày tiếp theo
 │       ├── solver.rs         # Phase 2 Multi-Island ALNS/SA, GTSP Op 9 & 4-Stage Space-Time Decoder
 │       ├── polish.rs         # Hậu xử lý: ghép nạp xăng EOD, Stage 2 Free-Fuel Boost, tránh kẹt đường
 │       ├── gpu_mc.rs         # OpenCL động (RTX 4060 2048 kịch bản Crowd MC) + AVX2 fallback
 │       ├── cluster.rs        # Giao thức TCP nhị phân HXCL 2 máy (Commander + Worker)
 │       ├── http_client.rs    # HTTP/HTTPS runner 2 pha cho JP (Procon-Token) & VN (Bearer JWT)
+│       ├── server.rs         # Server local (API VN + JP) kèm bot nội bộ cho luyện tập & selfplay offline
 │       └── arena.rs          # Đấu trường giả lập 20 đội dùng chung lưu lượng đường
 ├── official/                 # Đề thi, Q&A Q1–Q62, OpenAPI VN, 18 bản đồ & server Nhật
 ├── .bench/vn/                # Dữ liệu bản đồ offline VN Mock Contest (8 map) & Practice (5 map)
@@ -95,3 +97,21 @@ powershell -ExecutionPolicy Bypass -File rust_v2\build.ps1 -Test
 .\rust_v2\bin\hexudon.exe selfplay   --map Q01 --clients 20 --budget 0.5 --threads 1 --day-seconds 6
 .\rust_v2\bin\hexudon.exe diagnose   --map final_m1 --budget 2.0 --teams 10
 ```
+
+### Kiểm thử trực tiếp bằng Rust
+
+Chạy unit test qua `cargo test --manifest-path rust_v2/Cargo.toml` trong terminal đã cấu hình toolchain. Chạy trực tiếp `hexudon selfplay` để thu JSON trận.
+
+`hexudon-check` chạy lại các lệnh đã lưu của một replay solo bằng strict simulator. Nó chấm lại điểm và đối chiếu các mốc xăng, vị trí và đường đã có trong replay. Có thể kiểm cả trận hoặc một chuỗi ngày liên tiếp bắt đầu từ ngày 1. Với file wire lưu riêng mảng lệnh theo ngày, truyền tên trường ở `--actions-key`, ví dụ `--actions-key d1_d6_actions`.
+
+```powershell
+# Build công cụ riêng trong Rust toolchain hiện tại
+cargo build --manifest-path rust_v2/Cargo.toml --profile dev-fast --bin hexudon-check
+
+.\rust_v2\bin\hexudon-check.exe replay <config-solo.json> <replay.json>
+.\rust_v2\bin\hexudon-check.exe timed .bench/agy-research/benchmark.lock -- .\rust_v2\bin\hexudon.exe selfplay --map Q03 --clients 2 --day-seconds 4 --budget 2 --out .bench/q03-check.json
+```
+
+Lệnh `cargo build` đặt binary trong thư mục target của Cargo. Trên máy nghiên cứu có thể dùng bản `hexudon-check.exe` riêng trong `rust_v2/bin`. Khi khóa đang bận, `timed` trả mã 75 ngay. Người điều phối có thể dùng `timed --wait` nếu muốn chờ. Replay và test xác định chạy trực tiếp.
+
+Xem [mốc tiếp tục nghiên cứu](docs/RESEARCH-BASELINE.md) để tra quyết định nghiệm thu và kết quả đã lưu.

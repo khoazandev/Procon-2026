@@ -1043,13 +1043,16 @@ fn run_serve(a: ServeArgs) -> Result<(), String> {
     Ok(())
 }
 
-fn parse_live_finish_line(stdout: &str) -> Option<(i32, i32, i32, i32, i32)> {
+fn parse_live_finish_line(stdout: &str) -> Option<(i32, i32, i32, i32, i32, bool)> {
     for line in stdout.lines().rev() {
         let Some(rest) = line.split("match finished:").nth(1) else { continue };
         let mut kv = HashMap::new();
+        let mut score_verified = false;
         for tok in rest.split_whitespace() {
             if let Some((k, v)) = tok.split_once('=') {
-                if let Ok(n) = v.parse::<i32>() {
+                if k == "score_verified" {
+                    score_verified = v == "true";
+                } else if let Ok(n) = v.parse::<i32>() {
                     kv.insert(k, n);
                 }
             }
@@ -1060,6 +1063,7 @@ fn parse_live_finish_line(stdout: &str) -> Option<(i32, i32, i32, i32, i32)> {
             *kv.get("daily_sum")?,
             *kv.get("udons")?,
             *kv.get("mismatches")?,
+            score_verified,
         ));
     }
     None
@@ -1294,6 +1298,9 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
     let mut crashes = 0usize;
     let mut mismatch_clients = 0usize;
     let mut missed_day_teams = 0usize;
+    let mut unverified_score_clients = 0usize;
+    let mut missed_selection_teams = 0usize;
+    let mut rejected_role_clients = 0usize;
     let mut invalid_plans = 0i32;
     let mut late_plan_attempts = 0i32;
     let mut uncertain_submissions = 0usize;
@@ -1328,13 +1335,17 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
         if srv_days_sub < n_days {
             missed_day_teams += 1;
         }
+        let missed_selection = srv_det.and_then(|v| v.get("missed_selection"))
+            .and_then(JsonVal::as_bool) == Some(true);
+        missed_selection_teams += usize::from(missed_selection);
 
         match out_res {
             Ok(out) => {
                 let code = out.status.code().unwrap_or(-1);
                 let stdout_s = String::from_utf8_lossy(&out.stdout);
                 let stderr_s = String::from_utf8_lossy(&out.stderr);
-                if let Some((days, chains, dsum, u, mm)) = parse_live_finish_line(&stdout_s) {
+                if let Some((days, chains, dsum, u, mm, score_verified)) = parse_live_finish_line(&stdout_s) {
+                    unverified_score_clients += usize::from(!score_verified);
                     let final_disagree = chains != srv_chains || dsum != srv_daily || u != srv_udons;
                     let tot_mm = mm + i32::from(final_disagree);
                     if !out.status.success() || days < n_days {
@@ -1363,6 +1374,7 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
                         .and_then(|r| r.get("accepted"))
                         .cloned()
                         .unwrap_or(JsonVal::Null);
+                    rejected_role_clients += usize::from(role_accepted.as_bool() == Some(false));
                     let roles_val = role_timing
                         .as_ref()
                         .and_then(|r| r.get("roles"))
@@ -1400,6 +1412,8 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
                         ("udons".to_string(), JsonVal::Num(u as f64)),
                         ("server_udons".to_string(), JsonVal::Num(srv_udons as f64)),
                         ("mismatches".to_string(), JsonVal::Num(tot_mm as f64)),
+                        ("score_verified".into(), JsonVal::Bool(score_verified)),
+                        ("missed_selection".into(), JsonVal::Bool(missed_selection)),
                         ("role_alloc_ms".into(), role_alloc_ms),
                         ("role_select_ms".into(), role_select_ms),
                         ("role_accepted".into(), role_accepted),
@@ -1456,9 +1470,11 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
         .max()
         .unwrap_or(0);
 
-    let paired_result = if crashes == 0 && mismatch_clients == 0 && missed_day_teams == 0
+    let valid_for_ranking = timed_out.is_empty()
+        && crashes == 0 && mismatch_clients == 0 && missed_day_teams == 0
         && invalid_plans == 0 && late_plan_attempts == 0 && uncertain_submissions == 0
-    {
+        && unverified_score_clients == 0 && missed_selection_teams == 0 && rejected_role_clients == 0;
+    let paired_result = if valid_for_ranking {
         server_by_name.get("baseline").zip(server_by_name.get("candidate"))
             .and_then(|(baseline, candidate)| compare_selfplay_pair(baseline, candidate))
     } else {
@@ -1489,11 +1505,15 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
         ("protocol".into(), JsonVal::Str(protocol.into())),
         ("assignments".into(), JsonVal::Arr(assignments)),
         ("pair".into(), pair_json),
-        ("timed_out_clients".into(), JsonVal::Arr(timed_out.into_iter().map(JsonVal::Str).collect())),
+        ("valid_for_ranking".into(), JsonVal::Bool(valid_for_ranking)),
+        ("timed_out_clients".into(), JsonVal::Arr(timed_out.iter().cloned().map(JsonVal::Str).collect())),
         ("elapsed_sec".to_string(), JsonVal::Num((elapsed_sec * 100.0).round() / 100.0)),
         ("crashes".to_string(), JsonVal::Num(crashes as f64)),
         ("mismatch_clients".to_string(), JsonVal::Num(mismatch_clients as f64)),
         ("missed_day_teams".to_string(), JsonVal::Num(missed_day_teams as f64)),
+        ("unverified_score_clients".into(), JsonVal::Num(unverified_score_clients as f64)),
+        ("missed_selection_teams".into(), JsonVal::Num(missed_selection_teams as f64)),
+        ("rejected_role_clients".into(), JsonVal::Num(rejected_role_clients as f64)),
         ("invalid_plans".into(), JsonVal::Num(invalid_plans as f64)),
         ("late_plan_attempts".into(), JsonVal::Num(late_plan_attempts as f64)),
         ("uncertain_submissions".into(), JsonVal::Num(uncertain_submissions as f64)),
@@ -1533,12 +1553,11 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
     if let Some((outcome, criterion)) = paired_result {
         println!("  candidate {} by {}", outcome, criterion);
     }
-    if crashes > 0 || mismatch_clients > 0 || missed_day_teams > 0
-        || invalid_plans > 0 || late_plan_attempts > 0 || uncertain_submissions > 0
-    {
+    if !valid_for_ranking {
         return Err(format!(
-            "selfplay failed pass criteria: crashes={} mismatch_clients={} missed_day_teams={} invalid_plans={} late_plan_attempts={} uncertain_submissions={}",
-            crashes, mismatch_clients, missed_day_teams, invalid_plans, late_plan_attempts, uncertain_submissions
+            "selfplay failed pass criteria: crashes={} timed_out_clients={} mismatch_clients={} missed_day_teams={} invalid_plans={} late_plan_attempts={} uncertain_submissions={} unverified_score_clients={} missed_selection_teams={} rejected_role_clients={}",
+            crashes, timed_out.len(), mismatch_clients, missed_day_teams, invalid_plans,
+            late_plan_attempts, uncertain_submissions, unverified_score_clients, missed_selection_teams, rejected_role_clients
         ));
     }
     Ok(())
@@ -1932,7 +1951,11 @@ mod tests {
         }
         assert_eq!(
             parse_live_finish_line("x\nVN match finished: days=10 chains=20 daily_sum=198 udons=640 mismatches=0\n"),
-            Some((10, 20, 198, 640, 0))
+            Some((10, 20, 198, 640, 0, false))
+        );
+        assert_eq!(
+            parse_live_finish_line("VN match finished: days=10 chains=20 daily_sum=198 udons=640 mismatches=0 score_verified=true"),
+            Some((10, 20, 198, 640, 0, true))
         );
         match parse_cli_args(["hexudon", "diagnose", "--map", "semi_m4", "--teams=8"]).unwrap() {
             CliCommand::Diagnose(d) => {
@@ -1983,5 +2006,41 @@ mod tests {
         assert_eq!(kv.get("username").map(String::as_str), Some("u1"));
         assert!(!kv.contains_key("password"));
         assert_eq!(kv.get("game_id").map(String::as_str), Some("g=1"));
+    }
+
+    #[test]
+    fn compare_selfplay_pair_resolves_complete_tie_and_rejects_missing_timing() {
+        let base_ok = parse_json(
+            r#"{"distinct_types":25,"cumulative_daily_types":149,"total_servings":159,"cumulative_response_time":12.9864948}"#,
+        )
+        .unwrap();
+        let cand_ok = parse_json(
+            r#"{"distinct_types":25,"cumulative_daily_types":149,"total_servings":159,"cumulative_response_time":12.967943}"#,
+        )
+        .unwrap();
+        let base_null = parse_json(
+            r#"{"distinct_types":25,"cumulative_daily_types":149,"total_servings":159,"cumulative_response_time":null}"#,
+        )
+        .unwrap();
+        let cand_null = parse_json(
+            r#"{"distinct_types":25,"cumulative_daily_types":149,"total_servings":159,"cumulative_response_time":null}"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            compare_selfplay_pair(&base_ok, &cand_ok),
+            Some(("win", "cumulative_response_time"))
+        );
+        assert_eq!(
+            compare_selfplay_pair(&cand_ok, &base_ok),
+            Some(("loss", "cumulative_response_time"))
+        );
+        assert_eq!(
+            compare_selfplay_pair(&cand_ok, &cand_ok),
+            Some(("tie", "cumulative_response_time"))
+        );
+        assert_eq!(compare_selfplay_pair(&base_null, &cand_ok), None);
+        assert_eq!(compare_selfplay_pair(&base_ok, &cand_null), None);
+        assert_eq!(compare_selfplay_pair(&base_null, &cand_null), None);
     }
 }

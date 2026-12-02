@@ -12,7 +12,7 @@ use crate::polish::{
 use crate::seeder::{seed_day_fast, TacticalStyle};
 use crate::sim::{simulate_day_trace, TrafficTracker};
 use crate::solver::{
-    pack_warm_tours, solve_day_core_det, solve_day_core_det_islands, SolverProblem,
+    pack_warm_tours, solve_day_core_det, solve_day_core_det_islands, ApspCache, SolverProblem,
 };
 use crate::wire::{make_emergency_wait_plan, MatchConfig};
 
@@ -887,9 +887,34 @@ fn allocate_fleet_roles_bounded(
             850
         };
         let compact_s2_apsp = cfg.num_cells > 450;
+        let apsp_cache = ApspCache::new();
+        let d1_road = vec![0i32; cfg.num_cells];
+        let d1_fuels = vec![cfg.fuel_limit; na];
+        let d1_chains = BitMask256::default();
+        let mut d1_prob = SolverProblem::from_config(
+            cfg,
+            &d1_road,
+            None,
+            &cfg.spot_stock,
+            &d1_chains,
+            &heuristic_roles,
+            &cfg.agent_starts,
+            &d1_fuels,
+            1,
+            0,
+        );
+        let d1_ready = d1_prob.precompute_apsp_cached_until(
+            eff_threads.min(16),
+            Some(hard_stop),
+            compact_s2_apsp,
+            &apsp_cache,
+        );
+        drop(d1_prob);
 
-        let eval_stage2_finalist =
-            |orig_idx: usize, fin_stop: Instant| -> Option<(RoleRankKey, Vec<i32>)> {
+        let mut s2_results: Vec<Option<(RoleRankKey, Vec<i32>)>> = vec![None; finalists.len()];
+        {
+            let eval_stage2_finalist =
+                |orig_idx: usize, fin_stop: Instant| -> Option<(RoleRankKey, Vec<i32>)> {
                 if Instant::now() >= fin_stop {
                     return None;
                 }
@@ -958,7 +983,12 @@ fn allocate_fleet_roles_bounded(
                         d as i32,
                         0,
                     );
-                    if !prob.precompute_apsp_until(threads_per_cand, Some(fin_stop), compact_s2_apsp) {
+                    if !prob.precompute_apsp_cached_until(
+                        threads_per_cand,
+                        Some(fin_stop),
+                        compact_s2_apsp,
+                        &apsp_cache,
+                    ) {
                         return None;
                     }
                     let now_d = Instant::now();
@@ -1190,43 +1220,48 @@ fn allocate_fleet_roles_bounded(
                 Some((key, roles))
             };
 
-        let mut s2_results: Vec<Option<(RoleRankKey, Vec<i32>)>> = vec![None; finalists.len()];
-        if eff_threads == 1 {
-            for (fin_pos, &orig_idx) in finalists.iter().enumerate() {
-                let now = Instant::now();
-                if now >= hard_stop {
-                    break;
-                }
-                let rem_fin = (finalists.len() - fin_pos).max(1) as f64;
-                let slice_s = hard_stop.saturating_duration_since(now).as_secs_f64() / rem_fin;
-                let fin_stop = (now + Duration::from_secs_f64(slice_s)).min(hard_stop);
-                s2_results[fin_pos] = eval_stage2_finalist(orig_idx, fin_stop);
-            }
-        } else {
-            let batch_sz = (eff_threads / threads_per_cand.max(1)).max(1);
-            let num_waves = finalists.len().div_ceil(batch_sz).max(1);
-            for (w_idx, (f_chunk, out_chunk)) in finalists
-                .chunks(batch_sz)
-                .zip(s2_results.chunks_mut(batch_sz))
-                .enumerate()
-            {
-                let now = Instant::now();
-                if now >= hard_stop {
-                    break;
-                }
-                let rem_waves = (num_waves - w_idx).max(1) as f64;
-                let slice_s = hard_stop.saturating_duration_since(now).as_secs_f64() / rem_waves;
-                let fin_stop = (now + Duration::from_secs_f64(slice_s)).min(hard_stop);
-                let eval_ref = &eval_stage2_finalist;
-                thread::scope(|scope| {
-                    for (&orig_idx, out_slot) in f_chunk.iter().zip(out_chunk.iter_mut()) {
-                        scope.spawn(move || {
-                            *out_slot = eval_ref(orig_idx, fin_stop);
+            if d1_ready && Instant::now() < hard_stop {
+                if eff_threads == 1 {
+                    for (fin_pos, &orig_idx) in finalists.iter().enumerate() {
+                        let now = Instant::now();
+                        if now >= hard_stop {
+                            break;
+                        }
+                        let rem_fin = (finalists.len() - fin_pos).max(1) as f64;
+                        let slice_s =
+                            hard_stop.saturating_duration_since(now).as_secs_f64() / rem_fin;
+                        let fin_stop = (now + Duration::from_secs_f64(slice_s)).min(hard_stop);
+                        s2_results[fin_pos] = eval_stage2_finalist(orig_idx, fin_stop);
+                    }
+                } else {
+                    let batch_sz = (eff_threads / threads_per_cand.max(1)).max(1);
+                    let num_waves = finalists.len().div_ceil(batch_sz).max(1);
+                    for (w_idx, (f_chunk, out_chunk)) in finalists
+                        .chunks(batch_sz)
+                        .zip(s2_results.chunks_mut(batch_sz))
+                        .enumerate()
+                    {
+                        let now = Instant::now();
+                        if now >= hard_stop {
+                            break;
+                        }
+                        let rem_waves = (num_waves - w_idx).max(1) as f64;
+                        let slice_s =
+                            hard_stop.saturating_duration_since(now).as_secs_f64() / rem_waves;
+                        let fin_stop = (now + Duration::from_secs_f64(slice_s)).min(hard_stop);
+                        let eval_ref = &eval_stage2_finalist;
+                        thread::scope(|scope| {
+                            for (&orig_idx, out_slot) in f_chunk.iter().zip(out_chunk.iter_mut()) {
+                                scope.spawn(move || {
+                                    *out_slot = eval_ref(orig_idx, fin_stop);
+                                });
+                            }
                         });
                     }
-                });
+                }
             }
         }
+        apsp_cache.drop_async();
 
         if s2_results.first().and_then(|x| x.as_ref()).is_some()
             && s2_results.iter().skip(1).any(|x| x.is_some())
@@ -1820,8 +1855,10 @@ mod tests {
 
     #[test]
     fn test_allocate_fleet_roles_crowd_large_20_team_map() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let mock_s = std::fs::read_to_string(root.join(".bench/vn/mock_contest_maps.json")).unwrap();
+        let mock_s = std::fs::read_to_string(
+            crate::wire::test_repo_root().join(".bench/vn/mock_contest_maps.json"),
+        )
+        .unwrap();
         let mock_j = crate::json::parse_json(&mock_s).unwrap();
         let maps = mock_j.get("maps").unwrap().as_arr().unwrap();
         let q02_cfg = crate::wire::parse_match_config(maps[1].get("config").unwrap()).unwrap();
@@ -1932,5 +1969,86 @@ mod tests {
             "120ms single-thread online role alloc took {:.2}ms (>= 160.0ms)",
             ms_120
         );
+    }
+
+    #[test]
+    fn test_allocate_fleet_roles_online_stage2_cache_determinism_and_fallback() {
+        let w = 10i32;
+        let h = 8i32;
+        let n = (w * h) as usize;
+        let mut terrain = vec![0i32; n];
+        terrain[24] = 3;
+        terrain[25] = 3;
+        terrain[35] = 3;
+        terrain[36] = 1;
+        terrain[44] = 2;
+        let is_road: Vec<u8> = terrain.iter().map(|&t| if t == 3 { 1 } else { 0 }).collect();
+        let spot_cells = vec![2i32, 7, 15, 52, 61, 77];
+        let mut cell_spot = vec![-1i32; n];
+        let mut spots = Vec::with_capacity(spot_cells.len());
+        let mut spot_chain = Vec::with_capacity(spot_cells.len());
+        let mut spot_stock = Vec::with_capacity(spot_cells.len());
+        for (i, &pos) in spot_cells.iter().enumerate() {
+            cell_spot[pos as usize] = i as i32;
+            spot_chain.push(i as i32);
+            spot_stock.push(2);
+            spots.push(crate::wire::SpotDef {
+                spot_id: i,
+                pos,
+                brand: i as i32,
+                dense_chain: i as i32,
+                stocks: 2,
+            });
+        }
+        let cfg = MatchConfig {
+            width: w,
+            height: h,
+            num_cells: n,
+            terrain: terrain.clone(),
+            is_road,
+            spots,
+            num_spots: spot_cells.len(),
+            num_chains: spot_cells.len(),
+            chain_ids_sorted: (0..spot_cells.len() as i32).collect(),
+            cell_spot,
+            spot_cell: spot_cells.clone(),
+            spot_chain: spot_chain.clone(),
+            spot_stock,
+            num_agents: 5,
+            agent_starts: vec![11, 18, 33, 50, 68],
+            day_steps: vec![42, 42, 42],
+            day_seconds: vec![5.0, 5.0, 5.0],
+            fuel_limit: 52,
+            players: 8,
+            busy: 2.0,
+            jammed: 4.0,
+            starts_at: 0.0,
+            base_chain_dist: crate::grid::build_base_chain_dist(
+                w,
+                h,
+                &terrain,
+                spot_cells.len(),
+                spot_cells.len(),
+                &spot_cells,
+                &spot_chain,
+            ),
+        };
+
+        let t_exp = Instant::now();
+        let r_exp = allocate_fleet_roles_online(&cfg, t_exp, 4, false);
+        assert!(t_exp.elapsed().as_secs_f64() * 1000.0 < 20.0);
+        assert_eq!(r_exp.len(), 5);
+        assert!(r_exp.iter().all(|&r| r == 0 || r == 1));
+        assert!(r_exp.iter().sum::<i32>() >= 1);
+
+        let r_fast = allocate_fleet_roles_online(&cfg, Instant::now() + Duration::from_secs(2), 4, true);
+        assert_eq!(r_fast.len(), 5);
+        assert!(r_fast.iter().sum::<i32>() >= 1);
+
+        let r_t1 = allocate_fleet_roles_online(&cfg, Instant::now() + Duration::from_secs(5), 1, false);
+        let r_t4 = allocate_fleet_roles_online(&cfg, Instant::now() + Duration::from_secs(5), 4, false);
+        let r_t4_b = allocate_fleet_roles_online(&cfg, Instant::now() + Duration::from_secs(5), 4, false);
+        assert_eq!(r_t1, r_t4);
+        assert_eq!(r_t4, r_t4_b);
     }
 }

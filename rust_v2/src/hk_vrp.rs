@@ -1042,17 +1042,6 @@ fn eval_patrol_hk(
     let mut cache_idx = 0usize;
     let mut cache_key = 0u64;
     if k_spots > 0 && k_spots <= 16 {
-        let mut sorted = [0u16; 16];
-        sorted[..k_spots].copy_from_slice(spots);
-        for i in 1..k_spots {
-            let v = sorted[i];
-            let mut j = i;
-            while j > 0 && sorted[j - 1] > v {
-                sorted[j] = sorted[j - 1];
-                j -= 1;
-            }
-            sorted[j] = v;
-        }
         let mut h = 0x9E37_79B9_7F4A_7C15u64
             ^ ((prob.current_day as u64) << 48)
             ^ ((prob.day_steps as u64) << 32)
@@ -1061,7 +1050,8 @@ fn eval_patrol_hk(
             ^ (((refuel_overhead as u64) & 0xFF) << 12)
             ^ ((start_f as u64) & 0xFFF);
         h = h.wrapping_add((start_c as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
-        for &sp in &sorted[..k_spots] {
+        // Route heuristics and tie-breaking can depend on the input order.
+        for &sp in spots {
             h ^= (sp as u64).wrapping_add(1).wrapping_mul(0x94D0_49BB_1331_11EB);
             h = h.rotate_left(13).wrapping_mul(0xBF58_476D_1CE4_E5B9);
         }
@@ -5924,6 +5914,28 @@ mod tests {
     }
 
     use crate::solver::ScopedEnvVar;
+
+    #[test]
+    fn audit_fix_hk_cache_respects_tour_order() {
+        let spots = [1, 4, 6, 12, 18, 22, 25, 32, 35, 39, 43, 46, 52, 56, 59, 62];
+        let mut cell_spot = [-1; 64];
+        for (spot, &cell) in spots.iter().enumerate() {
+            cell_spot[cell as usize] = spot as i32;
+        }
+        let problem = SolverProblem::from_slices(
+            8, 8, 60, 200, 16, 16, 3, 1, 4, &[0; 64], &[0; 64], &cell_spot,
+            &spots, &(0..16).collect::<Vec<_>>(), &[1; 16], BitMask256::default(),
+            &[0, 0, 0], &[27, 0, 63], &[200; 3], &[BitMask256::default(); 3],
+            &[50; 3], None, 2.0, 4.0, 1, 1,
+        );
+        let mut scratch = HkScratch::new();
+        let first = eval_patrol_hk(&problem, 0, &(0..11).collect::<Vec<_>>(), 0, 0, &mut scratch);
+        let reordered = [9, 5, 6, 2, 7, 0, 3, 10, 8, 1, 4];
+        let cached = eval_patrol_hk(&problem, 0, &reordered, 0, 0, &mut scratch);
+        let fresh = eval_patrol_hk(&problem, 0, &reordered, 0, 0, &mut HkScratch::new());
+        assert_ne!((first.steps, first.fuel), (fresh.steps, fresh.fuel));
+        assert_eq!((cached.steps, cached.fuel), (fresh.steps, fresh.fuel));
+    }
 
     #[test]
     fn test_eval_cache_slot_size_is_64_bytes() {

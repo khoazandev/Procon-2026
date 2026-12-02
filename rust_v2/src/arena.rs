@@ -2829,9 +2829,10 @@ mod tests {
 
     #[test]
     fn test_20_team_arena_shared_traffic_and_ranking() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let raw = std::fs::read_to_string(root.join(".bench/vn/mock_contest_maps.json"))
-            .expect("read mock_contest_maps.json");
+        let raw = std::fs::read_to_string(
+            crate::wire::test_repo_root().join(".bench/vn/mock_contest_maps.json"),
+        )
+        .expect("read mock_contest_maps.json");
         let doc = parse_json(&raw).expect("parse mock_contest_maps.json");
         let maps = doc.get("maps").and_then(|v| v.as_arr()).expect("maps array");
         let q11_entry = maps
