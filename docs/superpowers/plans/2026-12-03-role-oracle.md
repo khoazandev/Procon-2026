@@ -206,3 +206,28 @@ Binary `roleoracle.exe` (`5E70BD3E…`, commit `0ead187`). Phạt tắc đườn
 - Khi vai đã đúng, ×4 không cộng thêm gì mà còn kém ×1 khoảng 2–4. Mức 154 của ×4 trong A/B trước là nhờ ×4 chọn được `PPPPPTP`, không phải nhờ bản thân hệ số phạt.
 - **Quyết định:** bỏ hệ số phạt tắc đường. Đòn bẩy duy nhất là chọn vai. Ba vector 1 tanker tốt nhất cho trung vị 152–155 ở ×1, so với 149 của mặc định.
 - Dao động mỗi vector khá lớn (tới 142–156), nên mọi so sánh vai cần ít nhất 5 lượt.
+
+## Ép vai trên 14 bản đồ còn lại (04/12/2026)
+
+**Bỏ tanker:** cả 14 bản đồ đều mặc định dùng đúng 1 tanker. Đổi tanker đó thành patrol làm điểm sụt mạnh ở mọi bản đồ (ví dụ `semi_m1` 95 → 55, `r1_m4` 42 → 27). Vì vậy `final_m1` là bản đồ duy nhất bộ chia vai chọn 2 tanker.
+
+**Dời vị trí tanker** (2 lượt mỗi vị trí, so với trung vị mặc định 3 lượt):
+
+| Bản đồ | Mặc định | Tốt nhất | Chênh |
+|---|---|---|---|
+| `r1_m1` | `PPPT` 41 | `PTPP`/`PPTP` 41 | 0 |
+| `r1_m2` | `PPPT` 47 | `PPTP` 48 | +1 |
+| `r1_m3` | `TPPP` 43 | `PPPT` 43–44 | 0 |
+| `r1_m4` | `PPPT` 42 | `TPPP` 42 | 0 |
+| `r1_m5` | `TPPP` 40 | `PPPT` 43 / `PTPP` 42–44 | +3 |
+| `r1_m6` | `PPTP` 43 | — | 0 |
+| `semi_m1` | `PPPPT` 95 | `TPPPP` 97 | +2 |
+| `semi_m2` | `PTPPP` 99 | `TPPPP` 99–100 | 0 |
+| `semi_m3` | `TPPPP` 89 | `PPTPP` 93 | +4 |
+| `semi_m4` | `PPPTP` 89 | `PPTPP` 92 | +3 |
+| `repechage_m1` | `PPTP` 55 | — | 0 |
+| `repechage_m2` | `TPPP` 50 | `PPTP` 50 | 0 |
+| `repechage_m3` | `PPTP` 53 | — | 0 |
+| `rehearsal` | `PPPT` 48 | `PTPP`/`PPTP` 49 | +1 |
+
+Cộng thêm `final_m1` (+4), tổng dư địa khoảng `+18` lượt loại trên 15 bản đồ. Bộ chia vai đặt tanker sai chỗ ở khoảng một nửa số bản đồ. Tiếp theo: `docs/superpowers/plans/2026-12-04-solver-role-search.md`.
