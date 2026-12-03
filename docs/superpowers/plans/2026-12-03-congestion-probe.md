@@ -152,3 +152,23 @@ Quy tắc đọc:
 - **`cost_total` ≥ 2 nhưng `cost_self` ≈ 0:** tắc do đối thủ. Hướng tiếp: đo xem solver định tuyến né đường tắc tốt tới đâu, bằng cách so `free` với `real` trên cùng tuyến.
 
 Đối chiếu thêm `real_jam` với `noself_jam` để biết bao nhiêu ô tắc chuyển trạng thái chỉ vì đội 0.
+
+## Kết quả Step 6 (03/12/2026)
+
+Binary `congestion.exe` (`F9BB16DD…`, commit `2bd7749`). Ba lượt `final_m1`: `150`, `149`, `150`. Đối chứng đạt: `real_jam`/`real_cong` và `exec_*` khớp dòng `[final_m1 d=<d>/7]`, `noself_jam ≤ real_jam` ở mọi ngày, không có lần giải nào invalid.
+
+`cost_total / cost_self` theo ngày (`free − exec` / `noself − exec`):
+
+| Lượt | d2 | d3 | d4 | d5 | d6 | d7 | Σ |
+|---|---|---|---|---|---|---|---|
+| r1 | 3/1 | 4/2 | 4/0 | 4/1 | 4/0 | 1/0 | 20/4 |
+| r2 | 4/2 | 3/1 | 5/1 | 4/0 | 3/0 | 1/0 | 20/4 |
+| r3 | 4/2 | 3/0 | 4/0 | 4/1 | 3/0 | 1/0 | 19/3 |
+
+- `cost_total` trung bình `3,3` lượt mỗi ngày, khoảng 20 lượt mỗi trận. Đường không tắc cho 23–25/25 ở mọi ngày. Tắc đường là nút thắt chính của ngày 2–6.
+- `cost_self` trung bình `0,6` lượt mỗi ngày, khoảng 3–4 lượt mỗi trận (khoảng 19% tổng). Phần này dồn vào ngày 2–3. Riêng ngày 2, lượt đứng ngày 1 của đội 0 đẩy `jam` từ 1 lên 9 và `cong` từ 45 lên 68.
+- Phần còn lại, khoảng 16 lượt mỗi trận, do đối thủ gây ra. `free` là trường hợp không đạt được trong thực tế, nên con số này chỉ là cận trên.
+
+**Đối chiếu với hàm mục tiêu:** trong SA (`solver.rs:5556-5606`), một ô bị đẩy sang `jam` bị phạt 8k–420k, trong khi một lượt loại trong ngày được 16M. Như vậy một ô tắc chỉ được tính bằng ≤2,6% một lượt loại. Ngưỡng tắc cũng chỉ tính từ lượt đứng của riêng đội 0 (`flow_base = prev_c / players`), bỏ qua lưu lượng nền của 9 đối thủ. Với `players=10` và `jammed=2`, đội 0 cần tự đứng 20 lượt trên một ô mới làm ô đó chuyển sang `jam`, nên phạt `newly_jammed` hầu như không bao giờ kích hoạt. Đo được thì ngày 2 mất 1–2 lượt loại vì 8 ô `jam` cùng 23 ô `cong` do đội 0 gây ra.
+
+**Quyết định:** tắc đường do chính đội 0 gây ra là đòn bẩy có thật, khoảng 3–4 lượt mỗi trận, tức gần một nửa khoảng cách 149 → 156 tới Akashi. Mô hình phạt hiện tại vừa quá nhẹ, vừa không thấy lưu lượng nền của đối thủ.
