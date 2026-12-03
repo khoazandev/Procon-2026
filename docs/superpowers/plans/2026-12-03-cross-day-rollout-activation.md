@@ -4,7 +4,7 @@
 
 **Goal:** Làm cho cơ chế nhìn trước ngày mai của HEXUDON thực sự chạy và thực sự quyết được kế hoạch trên phòng nhiều đội, đưa trung vị lượt loại `final_m1` từ `149` lên ít nhất `152`.
 
-**Architecture:** Năm thay đổi độc lập trong `rust_v2/src/solver.rs`, mỗi thay đổi sau một biến môi trường opt-in riêng để A/B tách được nguyên nhân. Sáu hàm thuần nhỏ và một enum được trích ra khỏi thân hàm khổng lồ để có chỗ bám cho unit test. Không thêm file, không thêm crate.
+**Architecture:** Năm thay đổi độc lập trong `rust_v2/src/solver.rs`, mỗi thay đổi sau một biến môi trường opt-in riêng để A/B tách được nguyên nhân. Tám hàm thuần nhỏ và một enum được trích ra khỏi thân hàm khổng lồ để có chỗ bám cho unit test. Không thêm file, không thêm crate.
 
 **Tech Stack:** Rust 2021, `std` thuần (không crate ngoài), PowerShell 5.1, cargo `stable-x86_64-pc-windows-gnu` với target `x86_64-pc-windows-gnullvm`, LLVM-MinGW UCRT.
 
@@ -24,6 +24,8 @@ Plan này **chồng một phần** với [plan Giai đoạn 1 + 2](2026-12-02-st
 - Giữ các bất biến: `HK_MAX_K = 13`, `SA_HK_MAX_K = 10`, `VND_HK_MAX_K = 11`, `size_of::<EvalCacheSlot>() == 64`. Không làm phình `SolverProblem`.
 - Không trừ `spot_stock` xuyên ngày. Kho nạp lại đầy `cfg.spot_stock` đầu mỗi ngày theo luật.
 - Mọi phép đo phụ thuộc thời gian chạy qua `hexudon-check timed --wait .bench/agy-research/benchmark.lock`. Một artifact riêng cho mỗi lượt. Thiếu dữ liệu là `PENDING`, không phải pass.
+- **`hexudon-check timed` gỡ mọi biến `HEXUDON_*` khỏi tiến trình con** (`rust_v2/src/bin/hexudon-check.rs`, bản commit dòng 282–284). Đặt `$env:HEXUDON_X` rồi gọi `timed` thẳng thì cờ **không** tới solver và phép đo âm thầm đo cấu hình tắt cờ. `Invoke-HexBench` ở Task 0 tự chuyển các cờ đang bật trong shell qua `launch-with-flags.ps1`, là con của `timed` và tự đặt cờ, rồi ghi bộ cờ vào `<Tag>.json.flags.txt`. Không gọi `timed` trực tiếp khi cần cờ.
+- Dao động đã đo ở `2 s` trên `final_m1`: trung vị `149`, dải `145–150` qua mười lượt. Một lượt đơn lẻ không nói lên gì.
 - Mỗi task một biến môi trường opt-in riêng theo thông lệ `experiment_enabled`, mặc định **tắt**. Chỉ Task 6 mới đổi mặc định, và chỉ khi cổng pass.
 - **Không làm hạng mục tăng tốc.** Spec mục 1.1 đo được `28,5` lần tính toán chỉ đổi `149` thành `150`, nên mục tiêu `1,8x` của Giai đoạn 2 đổi được lượng không đo nổi.
 - **PowerShell 5.1:** không dùng `2>&1` trên native command — nó bọc stderr thành `NativeCommandError` và làm `$?` thành `$false` dù exit code `0`. Ghi stderr ra file. Không dùng `&&`, `||`, toán tử ba ngôi, hay `??`.
@@ -35,23 +37,23 @@ Plan này **chồng một phần** với [plan Giai đoạn 1 + 2](2026-12-02-st
 
 | File | Trách nhiệm trong plan này |
 | --- | --- |
-| `rust_v2/src/solver.rs` | Toàn bộ thay đổi. Trích năm hàm thuần và một enum ở cấp module; sửa 5 khiếm khuyết trong `select_crowd_fast_rollout`; thêm 7 test vào `mod tests` có sẵn (Task 1 một, Task 2 ba, Task 3 một, Task 4 một, Task 5 một). |
+| `rust_v2/src/solver.rs` | Toàn bộ thay đổi. Trích tám hàm thuần và một enum ở cấp module; sửa 5 khiếm khuyết trong `select_crowd_fast_rollout` và lớp bọc `apply_crowd_fast_rollout_stage`; thêm 8 test vào `mod tests` có sẵn (Task 1 một, Task 2 bốn, Task 3 một, Task 4 một, Task 5 một). |
 
 Không tạo file nguồn mới. Kho này đặt test inline trong từng module (`solver.rs` đang có khoảng 150 test như vậy), nên test mới đi vào `mod tests` của `solver.rs` theo đúng thông lệ đó.
 
-Sáu hàm được trích không phải để trang trí. Chúng là điều kiện để test được: quỹ thời gian hiện tính inline trong một `let` dài giữa thân hàm hơn 2000 dòng, và vòng chấm ngày mai hiện không có chỗ bám nào để kiểm riêng từng nhánh thoát.
+Tám hàm được trích không phải để trang trí. Chúng là điều kiện để test được: quỹ thời gian hiện tính inline trong một `let` dài giữa thân hàm hơn 2000 dòng, và vòng chấm ngày mai hiện không có chỗ bám nào để kiểm riêng từng nhánh thoát.
 
 ## Thứ tự task và lý do
 
-Thứ tự **không** theo thứ tự mục trong spec. Khiếm khuyết 2.1 phải đi trước, vì trước khi có quỹ thời gian thì không thay đổi nào khác quan sát được — spec mục 1.3 đo được rollout trả `None` ngay tại `solver.rs:11254`. Khiếm khuyết 2.4 đi sau 2.2 và trước 2.3, vì nhánh hết hạn của nó chỉ thành vấn đề khi trần ứng viên được nâng.
+Thứ tự **không** theo thứ tự mục trong spec. Khiếm khuyết 2.1 đi trước vì Task 4 cần quỹ thời gian để chấm nhiều hơn 2 ứng viên. Nó **không** phải thứ đang tắt rollout: spec mục 1.3 (bản đính chính) đo được rollout đã chạy cả 6 ngày với khoảng `10 ms` mỗi lần. Khiếm khuyết 2.4 đi sau 2.2 và trước 2.3, vì nhánh hết hạn của nó chỉ thành vấn đề khi trần ứng viên được nâng.
 
 Một chỉnh so với spec, phát hiện khi đọc lại mã: nhánh `!next_tr.valid` ở `solver.rs:11408` thực tế hiếm khi chạy, vì `seed_day_fast` sinh kế hoạch rồi `simulate_day_trace` kiểm chính kế hoạch đó, và một kế hoạch chỉ-chờ vẫn hợp lệ. Nên tác động đo được của khiếm khuyết 2.4 nằm ở hai nhánh **hết hạn**; nhánh không hợp lệ là phòng thủ. Task 3 xử lý cả ba nhưng chỉ đặt kỳ vọng điểm cho nhánh hết hạn.
 
 | Task | Khiếm khuyết spec | Biến môi trường | Kỳ vọng điểm |
 | --- | --- | --- | --- |
 | 0 | — | — | Dựng run, dựng lại mốc nền |
-| 1 | 2.1 quỹ thời gian và vị từ dùng chung | `HEXUDON_ROLLOUT_BUDGET` | Bật cơ chế. Một mình có thể chưa đổi điểm. |
-| 2 | 2.2 nới lọc số loại | `HEXUDON_ROLLOUT_RELAX_CHAINS` | Task đổi hành vi chính |
+| 1 | 2.1 quỹ thời gian, quan hệ kéo theo | `HEXUDON_ROLLOUT_BUDGET` | Cấp thời gian cho Task 4. Một mình không đổi điểm. |
+| 2 | 2.2 nới lọc số loại, cả ở bộ chọn lẫn lớp bọc | `HEXUDON_ROLLOUT_RELAX_CHAINS` | Task đổi hành vi chính |
 | 3 | 2.4 thoát sớm không phá kết quả | `HEXUDON_ROLLOUT_KEEP_PARTIAL` | Chỉ unit test. Điểm đo cùng Task 4. |
 | 4 | 2.3 trần ứng viên theo ngân sách | `HEXUDON_ROLLOUT_WIDE` | Cộng hưởng với Task 2 và 3 |
 | 5 | 2.5 kịch bản giao thông thận trọng | `HEXUDON_ROLLOUT_PESSIMISTIC` | Tuỳ chọn, đo riêng |
@@ -90,6 +92,8 @@ New-Item -ItemType Directory -Path $VnDir -Force | Out-Null
 foreach ($f in @('practice_maps.json', 'mock_contest_maps.json')) {
     Copy-Item -LiteralPath (Join-Path $Source ".bench/vn/$f") -Destination $VnDir
 }
+# timed strips HEXUDON_* from its child; Invoke-HexBench forwards flags through this launcher.
+Copy-Item -LiteralPath (Join-Path $Source '.bench/20261203-real-budget/launch-with-flags.ps1') -Destination $RunRoot
 Invoke-Git -C $Worktree status --short
 ```
 
@@ -151,8 +155,18 @@ function Invoke-HexBench {
     )
     $Report = Join-Path $RunRoot "$Tag.json"
     if (Test-Path -LiteralPath $Report) { throw "Report already exists: $Report" }
-    & $Check timed --wait $Lock -- $Exe bench-jp --maps $Map --teams 10 --threads 16 `
-        --budget $Budget --out $Report 1> "$Report.stdout.log" 2> "$Report.stderr.log"
+    # hexudon-check timed strips every HEXUDON_* variable from its child, so a
+    # flag set in this shell never reaches the solver. Forward the flags that are
+    # on through the launcher, which is the timed child and sets them itself.
+    $Flags = @(Get-ChildItem Env: | Where-Object { $_.Name -like 'HEXUDON_*' -and $_.Value -eq '1' } |
+        ForEach-Object { $_.Name } | Sort-Object) -join ','
+    if (-not $Flags) { $Flags = '-' }
+    $Flags | Out-File "$Report.flags.txt" -Encoding utf8
+    $Launcher = Join-Path $RunRoot 'launch-with-flags.ps1'
+    $PsExe = (Get-Process -Id $PID).Path
+    & $Check timed --wait $Lock -- $PsExe -NoProfile -ExecutionPolicy Bypass -File $Launcher $Flags $Exe `
+        bench-jp --maps $Map --teams 10 --threads 16 --budget $Budget --out $Report `
+        1> "$Report.stdout.log" 2> "$Report.stderr.log"
     if ($LASTEXITCODE -ne 0) { throw "bench failed ($LASTEXITCODE): $Tag" }
     if (-not (Test-Path -LiteralPath $Report)) { throw "Missing report: $Tag" }
     (Get-Content "$Report.stdout.log" | Select-String -Pattern "^\s*$Map\s+\|").Line
@@ -177,7 +191,18 @@ foreach ($rep in 1..3) { Invoke-HexBench -Exe (Join-Path $BinDir 'b0.exe') -Map 
 foreach ($rep in 1..3) { Invoke-HexBench -Exe (Join-Path $BinDir 'b0.exe') -Map 'semi_m2' -Tag "b0-semi_m2-r$rep" }
 ```
 
-Kỳ vọng `final_m1`: cột `daily/ceil` đọc `149/175` cả ba lượt, cột `inv` đọc `0`. Đây là mốc ở spec mục 1.1. Nếu lệch quá `±1`, **dừng và báo** — môi trường đo không khớp nên mọi cổng sau sẽ vô nghĩa.
+Kỳ vọng `final_m1`: trung vị cột `daily/ceil` là `149/175`, từng lượt trong dải `145–150` đã đo, cột `inv` đọc `0`. Hash của `b0.exe` build lại khác bản đã nghiệm thu `24372205` vì build không tái lập từng byte; đó không phải lỗi. Dùng chính `b0.exe` này làm mốc A/B, vì ứng viên build cùng toolchain — so cùng loại với cùng loại. Đã đo: `149, 145, 150`, trung vị `149`. Nếu trung vị lệch khỏi `149` quá `1`, **dừng và báo**.
+
+Sau đó chạy đối chứng dương cho đường chuyển cờ. Bắt buộc: nếu cờ không tới solver thì mọi phép đo sau âm thầm đo cấu hình tắt cờ.
+
+```powershell
+$env:HEXUDON_PHASE_TRACE = '1'
+Invoke-HexBench -Exe (Join-Path $BinDir 'b0.exe') -Map 'final_m1' -Tag 'b0-flag-probe'
+Remove-Item Env:\HEXUDON_PHASE_TRACE
+(Get-Content (Join-Path $RunRoot 'b0-flag-probe.json.stderr.log') | Select-String -Pattern '^\[crowd-rollout\]').Count
+```
+
+Kỳ vọng: `6`, một dòng cho mỗi ngày không phải ngày cuối của `final_m1`. `0` nghĩa là cờ không tới solver — dừng và sửa `Invoke-HexBench` trước khi đo gì khác. Đã đo: `6`.
 
 Kỳ vọng `semi_m2`: cột `daily/ceil` quanh `98/108`, `inv` đọc `0`. Ghi lại làm mốc holdout.
 
@@ -214,9 +239,11 @@ git commit -m "chore(stageA): record baseline manifest and bench environment"
 
 ---
 
-### Task 1: Quỹ thời gian rollout và vị từ dùng chung (spec 2.1)
+### Task 1: Quỹ thời gian rollout và quan hệ kéo theo (spec 2.1)
 
-Thực thi dòng 170 của plan `2026-12-02`, cộng ràng buộc vị từ dùng chung. **Không** làm phần `rollout_selected` và chấp nhận Phase-2 của plan đó.
+Thực thi dòng 170 của plan `2026-12-02`, cộng ràng buộc: **có quỹ thì rollout phải chạy**, nhưng rollout vẫn chạy khi không có quỹ — đúng như hành vi cũ. **Không** làm phần `rollout_selected` và chấp nhận Phase-2 của plan đó.
+
+**Nếu đã làm theo bản cũ của task này** (commit `de77772` trở về trước, dùng *cùng* một vị từ ở hai chỗ): bản cũ tắt rollout trong cấu hình mặc định, vì vị từ đó chứa cờ opt-in. Phần chênh cần làm: thêm `crowd_rollout_runs` (Step 3), viết lại `crowd_rollout_eligible` để gọi nó, đổi `use_crowd_rollout` sang `crowd_rollout_runs` (Step 5), và thay test bằng test ở Step 1.
 
 **Files:**
 - Modify: `rust_v2/src/solver.rs` — thêm hai hàm thuần ngay sau `experiment_enabled` (`solver.rs:1426-1428`); sửa biểu thức `lookahead_reserve_ms` tại `solver.rs:9161-9169`; sửa `use_crowd_rollout` tại `solver.rs:9880-9883`.
@@ -226,6 +253,10 @@ Thực thi dòng 170 của plan `2026-12-02`, cộng ràng buộc vị từ dùn
 - Consumes: `fn experiment_enabled(name: &str) -> bool` tại `solver.rs:1426`.
 - Produces:
   ```rust
+  pub(crate) fn crowd_rollout_runs(
+      use_solo_lookahead: bool, is_last_day: bool, players: i32, disabled: bool,
+  ) -> bool
+
   pub(crate) fn crowd_rollout_eligible(
       use_solo_lookahead: bool, is_last_day: bool, players: i32,
       time_budget_ms: f64, disabled: bool, budget_opt_in: bool,
@@ -244,36 +275,31 @@ Thêm vào `mod tests` của `solver.rs`:
 
 ```rust
 #[test]
-fn crowd_rollout_reserve_matches_call_site_predicate() {
-    // (use_solo, is_last, players, budget_ms, disabled, opt_in, expect_eligible)
+fn crowd_rollout_reserve_implies_rollout_runs() {
+    // (use_solo, is_last, players, budget_ms, disabled, opt_in, expect_runs, expect_reserve)
     let cases = [
-        (false, false, 10, 2000.0, false, true, true),
-        (false, false, 10, 2000.0, false, false, false), // opt-in off keeps legacy behaviour
-        (false, false, 10, 2000.0, true, true, false),   // HEXUDON_DISABLE_CROWD_ROLLOUT wins
-        (false, false, 1, 2000.0, false, true, false),   // solo is handled by solo lookahead
-        (false, true, 10, 2000.0, false, true, false),   // last day has no tomorrow
-        (true, false, 10, 2000.0, false, true, false),   // solo lookahead already reserved
-        (false, false, 10, 299.0, false, true, false),   // below the 300 ms floor
+        (false, false, 10, 2000.0, false, true, true, true),
+        // Opt-in off must keep the legacy behaviour: the rollout still runs, unfunded.
+        // The first version of this task broke exactly this case.
+        (false, false, 10, 2000.0, false, false, true, false),
+        (false, false, 10, 299.0, false, true, true, false),  // below the 300 ms floor: runs, unfunded
+        (false, false, 10, 2000.0, true, true, false, false), // HEXUDON_DISABLE_CROWD_ROLLOUT wins
+        (false, false, 1, 2000.0, false, true, false, false), // solo uses solo lookahead
+        (false, true, 10, 2000.0, false, true, false, false), // last day has no tomorrow
+        (true, false, 10, 2000.0, false, true, false, false), // solo lookahead already reserved
     ];
-    for &(solo, last, players, budget, off, opt_in, want) in &cases {
-        assert_eq!(
-            crowd_rollout_eligible(solo, last, players, budget, off, opt_in),
-            want,
-            "eligible mismatch for solo={solo} last={last} players={players} budget={budget}"
-        );
-        // The reserve must be positive exactly when the call site will spend it,
-        // otherwise the milliseconds are withheld from the main search for nothing.
-        assert_eq!(
-            crowd_rollout_reserve_ms(solo, last, players, budget, off, opt_in) > 0.0,
-            want,
-            "reserve/eligible divergence for budget={budget}"
-        );
+    for &(solo, last, players, budget, off, opt_in, want_runs, want_reserve) in &cases {
+        let runs = crowd_rollout_runs(solo, last, players, off);
+        let reserve = crowd_rollout_reserve_ms(solo, last, players, budget, off, opt_in);
+        assert_eq!(runs, want_runs, "runs mismatch: solo={solo} last={last} players={players} off={off}");
+        assert_eq!(reserve > 0.0, want_reserve, "reserve mismatch: budget={budget} opt_in={opt_in}");
+        // Reserved time must never be withheld from a rollout that does not run.
+        assert!(!(reserve > 0.0) || runs, "reserve without a running rollout: budget={budget}");
     }
     // 8% of the budget, clamped to [15, 180].
     assert_eq!(crowd_rollout_reserve_ms(false, false, 10, 2000.0, false, true), 160.0);
     assert_eq!(crowd_rollout_reserve_ms(false, false, 10, 300.0, false, true), 24.0);
     assert_eq!(crowd_rollout_reserve_ms(false, false, 10, 100_000.0, false, true), 180.0);
-    assert_eq!(crowd_rollout_reserve_ms(false, false, 10, 150.0, false, true), 0.0);
 }
 ```
 
@@ -281,18 +307,30 @@ fn crowd_rollout_reserve_matches_call_site_predicate() {
 
 ```powershell
 . .bench/20261203-stageA/env.ps1
-Test-Hex -Filter 'crowd_rollout_reserve_matches_call_site_predicate' -LogName 't1-fail'
+Test-Hex -Filter 'crowd_rollout_reserve_implies_rollout_runs' -LogName 't1-fail'
 ```
 
-Kỳ vọng: `cargo test failed`, log chứa `cannot find function 'crowd_rollout_eligible' in this scope`.
+Kỳ vọng: `cargo test failed`, log chứa `cannot find function 'crowd_rollout_runs' in this scope`.
 
 - [ ] **Step 3: Write minimal implementation**
 
 Thêm ngay sau `experiment_enabled` tại `solver.rs:1428`:
 
 ```rust
-/// The reserve computation and the call site must agree. If they diverge the
-/// reserved milliseconds are withheld from the main search and never spent.
+/// Unchanged legacy condition: whether the crowd rollout runs at all. It runs
+/// without reserved time, as measured in the spec section 1.3.
+#[inline]
+pub(crate) fn crowd_rollout_runs(
+    use_solo_lookahead: bool,
+    is_last_day: bool,
+    players: i32,
+    disabled: bool,
+) -> bool {
+    !disabled && !use_solo_lookahead && !is_last_day && players > 1
+}
+
+/// Whether the rollout also gets reserved time. Strictly narrower than
+/// `crowd_rollout_runs`, so a positive reserve always has a rollout to spend it.
 #[inline]
 pub(crate) fn crowd_rollout_eligible(
     use_solo_lookahead: bool,
@@ -303,11 +341,8 @@ pub(crate) fn crowd_rollout_eligible(
     budget_opt_in: bool,
 ) -> bool {
     budget_opt_in
-        && !disabled
-        && !use_solo_lookahead
-        && !is_last_day
-        && players > 1
         && time_budget_ms >= 300.0
+        && crowd_rollout_runs(use_solo_lookahead, is_last_day, players, disabled)
 }
 
 #[inline]
@@ -337,7 +372,7 @@ pub(crate) fn crowd_rollout_reserve_ms(
 - [ ] **Step 4: Run test to verify it passes**
 
 ```powershell
-Test-Hex -Filter 'crowd_rollout_reserve_matches_call_site_predicate' -LogName 't1-pass'
+Test-Hex -Filter 'crowd_rollout_reserve_implies_rollout_runs' -LogName 't1-pass'
 ```
 
 Kỳ vọng: `test result: ok. 1 passed`.
@@ -367,16 +402,14 @@ Tại `solver.rs:9161`, thay biểu thức `lookahead_reserve_ms`. Giữ nguyên
     };
 ```
 
-Tại `solver.rs:9880-9883`, thay toàn bộ biểu thức `use_crowd_rollout` bằng **cùng** vị từ:
+Tại `solver.rs:9880-9883`, thay biểu thức `use_crowd_rollout` bằng `crowd_rollout_runs`. **Không** dùng `crowd_rollout_eligible` ở đây: vị từ đó chứa cờ opt-in, nên khi cờ tắt nó tắt luôn rollout — mất khoảng một lượt loại và sáu udon trên `final_m1`, theo spec mục 1.3.
 
 ```rust
-    let use_crowd_rollout = crowd_rollout_eligible(
+    let use_crowd_rollout = crowd_rollout_runs(
         use_solo_lookahead,
         prob.is_last_day,
         prob.players,
-        time_budget_ms,
         rollout_disabled,
-        rollout_budget_opt_in,
     );
 ```
 
@@ -392,22 +425,26 @@ Kỳ vọng: `0 failed`, số test bằng Task 0 Step 3 cộng `1`.
 
 ```powershell
 Build-HexCandidate 't1'
-foreach ($rep in 1..2) { Invoke-HexBench -Exe (Join-Path $BinDir 't1.exe') -Map 'final_m1' -Tag "t1-off-final_m1-r$rep" }
+$env:HEXUDON_PHASE_TRACE = '1'
+Invoke-HexBench -Exe (Join-Path $BinDir 't1.exe') -Map 'final_m1' -Tag 't1-off-probe'
+Remove-Item Env:\HEXUDON_PHASE_TRACE
+(Get-Content (Join-Path $RunRoot 't1-off-probe.json.stderr.log') | Select-String -Pattern '^\[crowd-rollout\]').Count
+foreach ($rep in 1..3) { Invoke-HexBench -Exe (Join-Path $BinDir 't1.exe') -Map 'final_m1' -Tag "t1-off-final_m1-r$rep" }
 $env:HEXUDON_ROLLOUT_BUDGET = '1'
 foreach ($rep in 1..3) { Invoke-HexBench -Exe (Join-Path $BinDir 't1.exe') -Map 'final_m1' -Tag "t1-on-final_m1-r$rep" }
 Remove-Item Env:\HEXUDON_ROLLOUT_BUDGET
 ```
 
-Kỳ vọng cờ tắt: `149/175`, giống mốc nền. Đây là bằng chứng thay đổi không làm gì khi chưa bật.
+Kỳ vọng cờ tắt: đếm dòng `[crowd-rollout]` ra `6`, và trung vị `149/175`. Đây là bằng chứng rollout vẫn chạy khi chưa có quỹ, tức thay đổi không làm gì khi chưa bật. Đếm ra `0`, hoặc trung vị về `148`, nghĩa là thay đổi đã tắt rollout mặc định: dừng và sửa Step 5.
 
-Kỳ vọng cờ bật: điểm **có thể chưa tăng**. Task này chỉ cấp thời gian; rollout vẫn bị lọc số loại chặn (Task 2) và trần `2` ứng viên chặn (Task 4). Ghi số làm đối chứng, **không** coi là trượt.
+Kỳ vọng cờ bật: điểm **không đổi**. Task này chỉ cấp thời gian; rollout đã chạy được bằng khoảng `10 ms` sẵn có, và vẫn bị lọc số loại chặn (Task 2) cùng trần `2` ứng viên (Task 4). Ghi số làm đối chứng, **không** coi là trượt.
 
 - [ ] **Step 8: Commit**
 
 ```powershell
 Set-Location -LiteralPath $Worktree
 git add rust_v2/src/solver.rs
-git commit -m "fix(solver): fund the crowd rollout reserve from a shared eligibility predicate"
+git commit -m "fix(solver): fund the crowd rollout reserve only where the rollout runs"
 ```
 
 ---
@@ -415,7 +452,7 @@ git commit -m "fix(solver): fund the crowd rollout reserve from a shared eligibi
 ### Task 2: Nới lọc số loại hôm nay (spec 2.2)
 
 **Files:**
-- Modify: `rust_v2/src/solver.rs:11286-11308` trong `select_crowd_fast_rollout`; thêm hàm thuần ngay trước `fn select_crowd_fast_rollout` (`solver.rs:11242`).
+- Modify: `rust_v2/src/solver.rs:11286-11308` trong `select_crowd_fast_rollout`; cổng nhận trong lớp bọc `apply_crowd_fast_rollout_stage` tại `solver.rs:11187-11202`; thêm hai hàm thuần ngay trước `fn select_crowd_fast_rollout` (`solver.rs:11242`).
 - Test: `rust_v2/src/solver.rs` — `mod tests`.
 
 **Interfaces:**
@@ -428,6 +465,11 @@ git commit -m "fix(solver): fund the crowd rollout reserve from a shared eligibi
   ) -> bool
   ```
   Cả hai tham số chuỗi là `i32` vì `BitMask256::popcount_andnot` tại `grid.rs:148` trả `i32`.
+  ```rust
+  pub(crate) fn rollout_accepts_pick(
+      pick_new: i32, pick_daily: i32, best_new: i32, best_daily: i32, relax: bool,
+  ) -> bool
+  ```
 
 - [ ] **Step 1: Write the failing test**
 
@@ -543,13 +585,70 @@ Tại `solver.rs:11286-11305`, thay khối `best_chain_key` và `top_tier` bằn
 
 Giữ nguyên hai dòng ngay sau đó: `if top_tier.len() < 2 { return None; }` và `top_tier.sort_unstable_by(...)`.
 
+**Sửa luôn cổng nhận ở lớp bọc — thiếu bước này thì cả task là no-op.** `apply_crowd_fast_rollout_stage` tại `solver.rs:11195-11197` chỉ nhận ứng viên rollout đã chọn khi `(cand_new, tr_p.daily_chains) >= (best_new, best_trace.daily_chains)`. Ứng viên kém một lượt loại sẽ được bộ chọn chọn rồi bị vứt ở đây, và mọi phép đo sẽ ra y hệt mốc nền.
+
+Thêm test này vào `mod tests` trước:
+
+```rust
+#[test]
+fn rollout_wrapper_accepts_what_the_selector_admits() {
+    // Legacy behaviour is unchanged: only a tuple no worse than the best passes.
+    assert!(rollout_accepts_pick(0, 20, 0, 20, false));
+    assert!(rollout_accepts_pick(1, 18, 0, 20, false));
+    assert!(!rollout_accepts_pick(0, 19, 0, 20, false));
+    // Relaxed: the one-fewer daily chain the selector admitted must not be dropped here.
+    assert!(rollout_accepts_pick(0, 19, 0, 20, true));
+    assert!(!rollout_accepts_pick(0, 18, 0, 20, true));
+    // Criterion 1 is still never traded away.
+    assert!(!rollout_accepts_pick(0, 21, 1, 20, true));
+}
+```
+
+Chạy `Test-Hex -Filter 'rollout_wrapper_accepts' -LogName 't2-gate-fail'`, kỳ vọng `cannot find function 'rollout_accepts_pick'`. Rồi thêm hàm ngay sau `rollout_candidate_admissible`:
+
+```rust
+/// Acceptance in `apply_crowd_fast_rollout_stage`. Keeps the legacy `>=` tuple
+/// check and additionally accepts exactly what the selector admitted when
+/// relaxed. With `relax == false` this is identical to the old condition,
+/// because `rollout_candidate_admissible` then demands equality.
+#[inline]
+pub(crate) fn rollout_accepts_pick(
+    pick_new: i32,
+    pick_daily: i32,
+    best_new: i32,
+    best_daily: i32,
+    relax: bool,
+) -> bool {
+    (pick_new, pick_daily) >= (best_new, best_daily)
+        || rollout_candidate_admissible(best_new, best_daily, pick_new, pick_daily, relax)
+}
+```
+
+Rồi tại `solver.rs:11195-11197`, thay điều kiện bằng:
+
+```rust
+        let relax_chains = experiment_enabled("HEXUDON_ROLLOUT_RELAX_CHAINS");
+        if tr_p.valid
+            && rollout_accepts_pick(
+                cand_new,
+                tr_p.daily_chains,
+                best_new,
+                best_trace.daily_chains,
+                relax_chains,
+            )
+            && sc_p >= best_score.saturating_sub(35_000_000)
+        {
+```
+
+Giữ điều kiện điểm `sc_p >= best_score - 35_000_000`: một lượt loại hụt hôm nay làm `sc_p` thấp hơn khoảng `16_000_000`, vẫn trong biên, nên nó không chặn giao dịch một-lượt. Chạy `Test-Hex -Filter 'rollout_wrapper_accepts' -LogName 't2-gate-pass'`, kỳ vọng `1 passed`.
+
 - [ ] **Step 6: Run the full suite**
 
 ```powershell
 Test-Hex -LogName 't2-full'
 ```
 
-Kỳ vọng: `0 failed`. Số test tăng `3` so với Task 1.
+Kỳ vọng: `0 failed`. Số test tăng `4` so với Task 1.
 
 - [ ] **Step 7: Đo**
 
@@ -1083,7 +1182,12 @@ Dùng ứng viên tốt nhất từ Task 4 hoặc Task 5. Xen kẽ để triệt
 . .bench/20261203-stageA/env.ps1
 $Cand = Join-Path $BinDir 't4.exe'   # đổi sang t5.exe nếu Task 5 thắng
 $B0 = Join-Path $BinDir 'b0.exe'
-foreach ($rep in 1..3) {
+$env:HEXUDON_PHASE_TRACE = '1'
+Invoke-HexBench -Exe $B0 -Map 'final_m1' -Tag 'gate-flag-probe'
+Remove-Item Env:\HEXUDON_PHASE_TRACE
+# Must print 6. Zero means flags are not reaching the solver; stop here.
+(Get-Content (Join-Path $RunRoot 'gate-flag-probe.json.stderr.log') | Select-String -Pattern '^\[crowd-rollout\]').Count
+foreach ($rep in 1..5) {
     Invoke-HexBench -Exe $B0 -Map 'final_m1' -Tag "gate-b0-final_m1-r$rep"
     $env:HEXUDON_ROLLOUT_BUDGET = '1'
     $env:HEXUDON_ROLLOUT_RELAX_CHAINS = '1'
@@ -1123,7 +1227,7 @@ Remove-Item Env:\HEXUDON_ROLLOUT_BUDGET, Env:\HEXUDON_ROLLOUT_RELAX_CHAINS, Env:
 
 So bằng **tổng hạng**, không phải trung bình đã làm tròn. Thắng phải nghiêm ngặt; hoà là chưa đạt. Thiếu bất kỳ JSON nào là `PENDING`, không phải pass.
 
-Mốc `152` chọn theo dao động đã đo: ba lượt B0 ở `2 s` cho đúng `149` cả ba lần, nên `+3` là tín hiệu vượt hẳn nhiễu. Đích cuối của Chặng A là `156` của Akashi.
+Mốc `152` chọn theo dao động đã đo: mười lượt B0 ở `2 s` cho trung vị `149`, dải `145–150`. Vì có lượt rơi thấp như `145`, cổng dùng trung vị **năm** lượt mỗi nhánh. Đích cuối của Chặng A là `156` của Akashi.
 
 - [ ] **Step 4: Ghi GATE.md**
 

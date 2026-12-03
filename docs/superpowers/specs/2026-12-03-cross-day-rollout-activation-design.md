@@ -4,14 +4,24 @@ Ngày 03/12/2026. Tài liệu này đặc tả Chặng A của lộ trình thu h
 
 Mốc nền là binary đã nghiệm thu `rust_v2/bin/hexudon.exe`, SHA-256 `24372205dfa390e5881e043abf0439816f1ab1d0ee43dc0abf0be8e50ffbf5f1`, tương ứng commit `3fadd28` **không** kèm bộ thay đổi chưa commit trên working tree. Lý do loại bộ thay đổi đó khỏi mốc nền nằm ở mục 1.4.
 
+## Đính chính 03/12/2026
+
+Bản đầu của spec này (commit `56cd333`) có ba khẳng định sai, phát hiện khi thực thi Task 1 của plan. Các mục dưới đã sửa tại chỗ; mục này liệt kê để người đã đọc bản cũ biết cái gì đổi.
+
+1. **Rollout không trơ.** Bản đầu nói tắt rollout không làm điểm giảm. Phép đo đó không hợp lệ: `hexudon-check timed` gỡ mọi biến `HEXUDON_*` khỏi tiến trình con (`rust_v2/src/bin/hexudon-check.rs`, bản commit dòng 282–284), nên cờ tắt rollout chưa bao giờ tới solver. Đo lại có đối chứng dương ở mục 1.3: rollout chạy cả 6 ngày và đóng góp khoảng một lượt loại.
+2. **Quỹ thời gian không phải thứ đang tắt rollout.** Bản đầu suy từ mã rằng `lookahead_reserve_ms = 0` làm rollout chết ngay tại `solver.rs:11254`. Đo được rollout vẫn còn khoảng `10 ms` mỗi ngày. Mục 2.1 đã sửa, kèm một lỗi thiết kế đi theo: đòi hai chỗ dùng *cùng* vị từ sẽ tắt rollout trong cấu hình mặc định.
+3. **Dao động lớn hơn đã nói.** Mười lượt mốc nền ở `2 s` cho trung vị `149`, dải `145–150`, không phải `149` tất định. Cổng đo ở mục 5 chuyển sang năm lượt mỗi nhánh.
+
+Một khiếm khuyết bị bỏ sót được bổ sung ở mục 2.2: cổng nhận ở lớp bọc `apply_crowd_fast_rollout_stage`.
+
 ## Quan hệ với spec Giai đoạn 1 + 2
 
 Tài liệu này **không** đặc tả lại bản vá quỹ thời gian `lookahead_reserve_ms`. Hạng mục đó đã thuộc [mục 2.4 của spec Giai đoạn 1 + 2](2026-12-02-stage1-2-foundation-and-speed-design.md), kể cả công thức dự trữ. Chặng A coi hạng mục đó là **tiền đề**, và bổ sung hai thứ spec đó chưa có:
 
-1. Bằng chứng đo rằng cơ chế nhìn trước ngày mai hiện **trơ hoàn toàn**, chứ không chỉ thiếu thời gian. Spec cũ suy ra lỗi ngân sách từ đọc mã; mục 1.3 dưới đây đo trực tiếp.
-2. Bốn khiếm khuyết còn lại trong `select_crowd_fast_rollout` khiến cơ chế vẫn không quyết được gì **dù có cấp đủ thời gian**. Riêng việc cấp ngân sách theo mục 2.4 là cần nhưng chưa đủ.
+1. Phép đo trực tiếp hành vi của rollout (mục 1.3). Spec cũ suy ra lỗi ngân sách từ đọc mã; phép đo cho thấy rollout vẫn chạy khi quỹ bằng `0`, nên suy luận đó không đứng.
+2. Các khiếm khuyết trong `select_crowd_fast_rollout` và lớp bọc của nó, khiến rollout chỉ là bộ phá hoà giữa 2 ứng viên cùng số loại dù có cấp thời gian. Riêng việc cấp ngân sách theo mục 2.4 không đổi được điều đó.
 
-Phần duy nhất trùng phạm vi với mục 2.4 là yêu cầu dùng chung một vị từ cho cả nơi cấp ngân sách và nơi gọi, nêu ở mục 2.1.
+Phần duy nhất trùng phạm vi với mục 2.4 là quan hệ kéo theo giữa nơi cấp ngân sách và nơi gọi, nêu ở mục 2.1.
 
 ## 1. Bằng chứng
 
@@ -47,16 +57,18 @@ Phân rã theo ngày ở `2 s`, từ `.bench/20261203-real-budget/final_m1-b2-da
 
 Ngày 5 và 6 chiếm `11` trong tổng thiếu `26`. Ngày 7 đạt `24/25`. Nếu ngày 5 và 6 chạy được như ngày 7 thì tổng là `158`, xấp xỉ `159` của Tokyo. Ngày 7 là ngày cuối, nên `is_last_day` vô hiệu toàn bộ số hạng định giá trạng thái cuối ngày.
 
-### 1.3. Cơ chế xuyên ngày hiện trơ hoàn toàn
+### 1.3. Cơ chế xuyên ngày chạy, nhưng chỉ là bộ phá hoà
 
-Đo lại trên `final_m1` với `HEXUDON_DISABLE_CROWD_ROLLOUT=1`, cùng binary, cùng cấu hình, 3 lượt:
+`hexudon-check timed` gỡ mọi biến `HEXUDON_*` khỏi tiến trình con, nên mọi cờ phải đặt **bên trong** tiến trình con. Đo bằng launcher `.bench/20261203-real-budget/launch-with-flags.ps1`, là con của `timed` và tự đặt cờ — cùng mẫu với `.bench/20261203-udon-midwait/run-room.ps1`. Đối chứng dương dùng dòng `[crowd-rollout]` mà `record_and_log_crowd_rollout_stats` (`solver.rs:11447`) in ra mỗi lần rollout được gọi khi bật `HEXUDON_PHASE_TRACE`:
 
-| Cấu hình | Lượt loại | Trung vị | Udon |
-| --- | --- | ---: | ---: |
-| Rollout bật, mặc định | 149, 149, 149 | `149` | 167 |
-| Rollout tắt | 150, 151, 149 | `150` | 162 |
+| Cấu hình | Dòng `[crowd-rollout]` | Lượt loại | Trung vị | Trung vị udon |
+| --- | ---: | --- | ---: | ---: |
+| Mặc định, thêm `HEXUDON_PHASE_TRACE` | 6 | 149 | — | — |
+| Mặc định, thêm `HEXUDON_PHASE_TRACE` và `HEXUDON_DISABLE_CROWD_ROLLOUT` | 0 | 148 | — | — |
+| Mặc định | — | 149, 149, 149 | `149` | `167` |
+| `HEXUDON_DISABLE_CROWD_ROLLOUT` | — | 148, 147, 149 | `148` | `161` |
 
-Tắt cơ chế nhìn trước ngày mai không làm điểm giảm. Vậy điểm `149–150` trên `final_m1` đang được tạo ra bởi một bộ tìm kiếm thuần một ngày.
+Sáu dòng cho sáu ngày không phải ngày cuối, mỗi dòng `completed` tăng dần tới `6/6` và `picked=Some(_)`, mỗi lần `8–11 ms`. Tắt rollout mất khoảng một lượt loại và sáu udon. Nó có ích nhưng nhỏ, đúng như cấu trúc mã dự báo: nó chỉ chọn giữa **2** ứng viên **cùng y hệt** số loại hôm nay (mục 2.2, 2.3), nên không bao giờ đổi được hôm nay lấy ngày mai.
 
 Đặt cạnh hai đội đầu giải, khoảng cách xếp theo đúng mức độ nhìn trước:
 
@@ -64,7 +76,7 @@ Tắt cơ chế nhìn trước ngày mai không làm điểm giảm. Vậy đi�
 | --- | ---: | --- |
 | Tokyo | `159` | Nung đồng thời 3 ngày, tỉ lệ điểm `100:70:49` |
 | Akashi | `156` | Rollout một ngày, so ứng viên bằng `A0 + 0,75·S1 + 0,05·(S0 − A0)` |
-| HEXUDON | `149` | Không có cơ chế nào hoạt động |
+| HEXUDON | `149` | Rollout một ngày, nhưng chỉ phá hoà giữa 2 ứng viên cùng số loại |
 
 Đáng ghi nhận là công thức so sánh của HEXUDON tại `solver.rs:11419` đã là `today_score + 0,85 · next_score`, tức đã cùng dạng và cùng cỡ trọng số với Akashi. Trọng số không phải vấn đề. Vấn đề là bốn chỗ chặn quanh nó, nêu ở mục 2.2 tới 2.5.
 
@@ -81,21 +93,30 @@ Bộ thay đổi này hồi quy trên map quyết định và đổi cả lựa 
 
 ## 2. Năm khiếm khuyết
 
-### 2.1. Ngân sách thời gian, và ràng buộc dùng chung vị từ
+### 2.1. Ngân sách thời gian, và quan hệ kéo theo giữa quỹ và điểm gọi
 
-`solver.rs:9161-9169` chỉ cấp `lookahead_reserve_ms` khác `0` khi `use_solo_lookahead`, mà điều kiện đó đòi `prob.players == 1` tại `solver.rs:9156`. Mọi phòng nhiều đội nhận `0,0`, nên `select_crowd_fast_rollout` gặp `Instant::now() >= deadline` ngay tại `solver.rs:11254` và trả `None` trước khi làm gì. Đây là nguyên nhân trực tiếp của phép đo ở mục 1.3.
+`solver.rs:9161-9169` chỉ cấp `lookahead_reserve_ms` khác `0` khi `use_solo_lookahead`, mà điều kiện đó đòi `prob.players == 1` tại `solver.rs:9156`. Mọi phòng nhiều đội nhận `0,0`. Mục 1.3 đo được rằng điều này **không** tắt rollout — ở `2 s/ngày` nó vẫn còn khoảng `10 ms`, đủ chấm 2 ứng viên. Quỹ thời gian vì vậy không phải thứ đang chặn; nó là điều kiện để mục 2.3 chấm được nhiều hơn 2 ứng viên.
 
-Bản vá quỹ thời gian thuộc mục 2.4 của spec Giai đoạn 1 + 2 và không nhắc lại ở đây. Chặng A thêm **một** ràng buộc mà spec đó chưa nêu: vị từ quyết định cấp ngân sách và vị từ ở điểm gọi `solver.rs:9880-9883` phải là **cùng một** biểu thức, tách ra trước phần cấp ngân sách:
+Bản vá quỹ thời gian thuộc mục 2.4 của spec Giai đoạn 1 + 2. Chặng A thêm một ràng buộc: **có quỹ thì rollout phải chạy**. Đó là quan hệ kéo theo một chiều, không phải đẳng thức. Chiều ngược lại là sai, vì rollout đã chạy được mà không có quỹ. Bản đầu của spec đòi hai chỗ dùng *cùng* một vị từ, và vì vị từ đó chứa cờ opt-in, nó tắt rollout trong cấu hình mặc định — đúng phần đóng góp mà mục 1.3 vừa đo.
+
+Tách thành hai vị từ, cái sau chứa trong cái trước:
 
 ```rust
-let crowd_rollout_eligible = !use_solo_lookahead
-    && !prob.is_last_day
-    && prob.players > 1
-    && time_budget_ms >= 300.0
-    && !experiment_enabled("HEXUDON_DISABLE_CROWD_ROLLOUT");
+// Unchanged legacy condition: whether the crowd rollout runs at all.
+fn crowd_rollout_runs(use_solo_lookahead: bool, is_last_day: bool, players: i32, disabled: bool) -> bool {
+    !disabled && !use_solo_lookahead && !is_last_day && players > 1
+}
+
+// Whether it also gets reserved time. Strictly narrower, so reserve > 0 implies it runs.
+fn crowd_rollout_eligible(use_solo_lookahead: bool, is_last_day: bool, players: i32,
+                          time_budget_ms: f64, disabled: bool, budget_opt_in: bool) -> bool {
+    budget_opt_in
+        && time_budget_ms >= 300.0
+        && crowd_rollout_runs(use_solo_lookahead, is_last_day, players, disabled)
+}
 ```
 
-Đây là ràng buộc bắt buộc, không phải tiện lợi. Nếu ngân sách cấp theo một điều kiện mà điểm gọi dùng điều kiện khác, phần thời gian bị giữ lại rồi không ai dùng, và `rem_pre_polish` ở `solver.rs:9204` mất thời gian mà không đổi lấy gì. Lưu ý `solver.rs:9203` đã kẹp tổng dự trữ bằng `available * 0.54`, nên nhánh mới không thể làm cạn phần tìm kiếm chính.
+Điểm gọi `solver.rs:9880-9883` dùng `crowd_rollout_runs`, giữ đúng hành vi cũ. Biểu thức quỹ dùng `crowd_rollout_eligible`. Nếu quỹ được cấp mà rollout không chạy, phần thời gian đó bị giữ lại rồi không ai dùng và `rem_pre_polish` ở `solver.rs:9204` mất trắng; quan hệ chứa trong bảo đảm điều đó không xảy ra. Lưu ý `solver.rs:9203` đã kẹp tổng dự trữ bằng `available * 0.54`, nên nhánh mới không thể làm cạn phần tìm kiếm chính.
 
 ### 2.2. Lọc cứng theo số loại hôm nay
 
@@ -110,6 +131,8 @@ let k = (
 ```
 
 Hệ quả: rollout chỉ là bộ phá hòa trong nhóm cùng số loại. Nó không thể chọn kế hoạch kém hôm nay để hơn ngày mai, tức không thể thực hiện đúng giao dịch mà ca ngày 3 sang ngày 4 trên `final_m1` cần.
+
+Có một cổng thứ hai cùng ý nghĩa, ở lớp bọc. `apply_crowd_fast_rollout_stage` tại `solver.rs:11195-11197` chỉ nhận ứng viên rollout đã chọn khi `(cand_new, tr_p.daily_chains) >= (best_new, best_trace.daily_chains)`. Nới riêng bộ lọc trong `select_crowd_fast_rollout` mà không sửa cổng này thì ứng viên kém một lượt loại được chọn rồi bị vứt — thay đổi thành no-op âm thầm. Cổng ở lớp bọc phải nhận đúng những gì bộ chọn cho vào, và giữ nguyên hành vi cũ khi chưa nới.
 
 Nới theo hai trục khác nhau, vì hai tiêu chí có tính chất khác nhau:
 
@@ -171,11 +194,12 @@ Ghi chú về thứ tự lấy cực trị, để không lặp lại sai sót d�
 
 Thêm vào `mod tests` của `solver.rs`:
 
-1. `test_crowd_rollout_reserve_matches_call_site_predicate` — với `players > 1`, `!is_last_day`, `time_budget_ms >= 300`, khẳng định `lookahead_reserve_ms > 0`; và khẳng định vị từ cấp ngân sách bằng đúng vị từ ở điểm gọi trên bảng cấu hình gồm ngày cuối, `players == 1`, ngân sách dưới ngưỡng, và cờ tắt.
+1. `crowd_rollout_reserve_implies_rollout_runs` — trên bảng cấu hình gồm ngày cuối, `players == 1`, ngân sách dưới ngưỡng, cờ tắt rollout và cờ opt-in tắt: quỹ dương thì rollout chạy; và khi cờ opt-in tắt, rollout vẫn chạy đúng như hành vi cũ. Vế thứ hai là test hồi quy cho lỗi thiết kế ở bản đầu.
 2. `test_crowd_rollout_keeps_best_when_a_later_preview_is_invalid` — dựng tập ứng viên trong đó ứng viên thứ hai có bản xem trước ngày mai không hợp lệ; khẳng định hàm trả về ứng viên thứ nhất chứ không phải `None`. Đây là ca hồi quy cho mục 2.4 và phải **trượt** trên mốc nền.
 3. `test_crowd_rollout_never_trades_a_match_new_chain` — ứng viên có `new_match_chains` nhỏ hơn bản tốt nhất không bao giờ được chọn, dù điểm ngày mai cao bao nhiêu.
 4. `test_crowd_rollout_needs_two_next_day_chains_to_give_up_one_today` — kiểm tính chất ở mục 2.2, gồm cả giả định `today_score` cùng thang với `score_config_plan`.
 5. `test_crowd_rollout_candidate_count_honors_budget` — trần ứng viên suy ra từ ngân sách, nằm trong `[2, 8]`, và hàm không vượt `lookahead_reserve_ms`.
+6. `rollout_wrapper_accepts_what_the_selector_admits` — cổng nhận ở lớp bọc nhận đúng những gì bộ chọn cho vào khi đã nới, và giữ nguyên hành vi cũ khi chưa nới.
 
 Chạy `cargo test` bằng toolchain trong plan `2026-12-02` và giữ các bất biến đã chốt ở đó: `HK_MAX_K = 13`, `SA_HK_MAX_K = 10`, `VND_HK_MAX_K = 11`, `size_of::<EvalCacheSlot>() == 64`, và không làm phình `SolverProblem`.
 
@@ -183,7 +207,7 @@ Chạy `cargo test` bằng toolchain trong plan `2026-12-02` và giữ các bấ
 
 Chạy dưới khóa `.bench/agy-research/benchmark.lock` qua `hexudon-check timed`, mỗi lượt một artifact riêng.
 
-Cấu hình: `bench-jp --maps <map> --teams 10 --threads 16 --budget 2.0`, ba lượt mỗi nhánh, xen kẽ B0 và ứng viên. Map mục tiêu `final_m1`, map holdout `semi_m2`. Thêm một lượt `--budget 57.0` trên `final_m1` để xác nhận không có đảo chiều theo ngân sách.
+Cấu hình: `bench-jp --maps <map> --teams 10 --threads 16 --budget 2.0`, năm lượt mỗi nhánh, xen kẽ B0 và ứng viên. Mốc B0 là bản build lại từ `3fadd28` bằng cùng toolchain với ứng viên, không phải bản đã nghiệm thu `24372205`: hash khác nhau vì build không tái lập từng byte, trung vị hai bản trùng nhau ở `149`, và so ứng viên với một bản build cùng cách là so cùng loại với cùng loại. Map mục tiêu `final_m1`, map holdout `semi_m2`. Thêm một lượt `--budget 57.0` trên `final_m1` để xác nhận không có đảo chiều theo ngân sách.
 
 Giữ kỷ luật chấm điểm của cổng đối thủ: so bằng **tổng hạng** chứ không phải trung bình đã làm tròn, yêu cầu mọi lượt có `inv = 0`, và thắng phải nghiêm ngặt.
 
@@ -195,9 +219,9 @@ Giữ kỷ luật chấm điểm của cổng đối thủ: so bằng **tổng h
 | Ngày lỗi | `0` trên mọi lượt, mọi map |
 | Đảo chiều ngân sách | Lượt `57 s` không thấp hơn lượt `2 s` quá `2` |
 
-Mốc `152` chọn theo dao động đã đo: ba lượt B0 ở `2 s` cho đúng `149` cả ba, nên `+3` là tín hiệu vượt hẳn nhiễu. Đích cuối của Chặng A là `156` của Akashi, vì đó đúng là cơ chế cho họ `156`.
+Mốc `152` chọn theo dao động đã đo: mười lượt B0 ở `2 s`, gộp bản đã nghiệm thu và bản build lại, cho trung vị `149` và dải `145–150`. Vì có lượt rơi thấp như `145`, cổng dùng trung vị năm lượt chứ không phải ba. Đích cuối của Chặng A là `156` của Akashi.
 
-Mỗi khiếm khuyết trong năm mục ở phần 2 bật tắt bằng biến môi trường riêng theo thông lệ kho, để có đối chứng riêng và quy được nguyên nhân.
+Mỗi khiếm khuyết trong năm mục ở phần 2 bật tắt bằng biến môi trường riêng theo thông lệ kho, để có đối chứng riêng và quy được nguyên nhân. Mọi lượt bật cờ phải đi qua launcher đặt cờ bên trong tiến trình con, vì `hexudon-check timed` gỡ biến `HEXUDON_*`. Mỗi ma trận đo mở đầu bằng một lượt đối chứng dương với `HEXUDON_PHASE_TRACE`, kỳ vọng `6` dòng `[crowd-rollout]` trên `final_m1`; `0` dòng nghĩa là cờ không tới solver và mọi số sau đó vô nghĩa.
 
 ## 6. Lộ trình sau Chặng A
 
