@@ -163,3 +163,22 @@ Quy tắc đọc:
 - **`gain_today` ≈ 0:** chênh của ngày 7 không do ràng buộc cuối ngày, mà do đường xá hoặc số bước của ngày 7. Đối chiếu `day_steps` của `final_m1`.
 
 Ghi kèm `exec_end_fuel` và `greedy_end_fuel` để biết phần dự trữ xăng chiếm bao nhiêu trong phần chênh.
+
+## Kết quả Step 6 (03/12/2026)
+
+Binary `lastday.exe` (`14E52038…`, commit `e2f9a6c`). Ba lượt `final_m1`: `149`, `148`, `148`. Mọi `exec_*` khớp dòng `[final_m1 d=<d>/7]`. Không có lần giải nào invalid.
+
+`gain_today / loss_next / net` theo ngày:
+
+| Lượt | d1 | d2 | d3 | d4 | d5 | d6 | Σnet |
+|---|---|---|---|---|---|---|---|
+| r1 | 0/1/−1 | 0/−1/+1 | +1/1/0 | 0/1/−1 | 0/0/0 | 0/0/0 | −1 |
+| r2 | 0/0/0 | 0/0/0 | 0/0/0 | +1/1/0 | 0/1/−1 | 0/0/0 | −1 |
+| r3 | 0/−1/+1 | 0/−1/+1 | +1/2/−1 | 0/0/0 | 0/2/−2 | 0/1/−1 | −2 |
+
+- `gain_today` trung bình `0,17`. Bỏ ràng buộc cuối ngày gần như không thêm được lượt loại nào trong ngày.
+- `net` trung bình `−0,22` mỗi ngày. Ở ngày 3, chế độ "ngày cuối" tiêu thêm nhiều xăng (tổng xăng cuối ngày `386–486`, so với `546–600` khi giải thật) để lấy +1 lượt, rồi ngày 4 mất lại 1–2 lượt.
+
+**Quyết định:** các ràng buộc cuối ngày không gây thất thoát. Chúng đang làm đúng việc, và ngân sách xăng dự trữ có giá trị.
+
+**Giải thích chênh của ngày 7:** `daySteps` của `final_m1` là `[64,72,80,80,72,64,96]`. Ngày 7 có 96 bước, các ngày khác 64–80, nên chênh của ngày 7 là do số bước. Đối chiếu giữa các ngày cùng 64 bước: ngày 1 (`jam=0`) đạt 22, ngày 6 (`jam` 37–59) chỉ 19–20. Ngày 3–4 có 80 bước nhưng chỉ đạt 20–22/25. Phần thiếu ở ngày 3–6 trùng với lúc tắc đường tăng.
