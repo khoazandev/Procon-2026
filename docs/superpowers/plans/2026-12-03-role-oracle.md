@@ -192,3 +192,17 @@ Binary `roleoracle.exe` (`5E70BD3E…`, commit `0ead187`). Phạt tắc đườn
 **Quyết định:**
 1. Cả hai nguyên nhân đều có: bộ sinh ứng viên bỏ sót vector tốt, và rollout xếp hạng không có giá trị. Sửa riêng bộ sinh ứng viên không đủ.
 2. Vector tốt nhất ở ×1 hơn mặc định khoảng `+4` (153 so với 149). ×4 cùng `PPPPPTP` đã cho 154. Cần đo tổ hợp vai tốt nhất với ×4 trước khi sửa bộ chia vai.
+
+## Tổ hợp vai × phạt tắc đường (04/12/2026)
+
+`roleoracle.exe`, `final_m1`, 5 lượt mỗi ô, chạy xen kẽ.
+
+| Vector | ×1 | trung vị | ×4 | trung vị |
+|---|---|---|---|---|
+| `PPPPPTP` | 156, 153, 144, 155, 154 | **154** | 152, 153, 149, 149, 152 | 152 |
+| `PPTPPPP` | 155, 142, 155, 156, 150 | **155** | 153, 152, 151, 150, 150 | 151 |
+| `TPPPPPP` | 152, 153, 147, 152, 151 | **152** | 150, 141, 152, 142, 153 | 150 |
+
+- Khi vai đã đúng, ×4 không cộng thêm gì mà còn kém ×1 khoảng 2–4. Mức 154 của ×4 trong A/B trước là nhờ ×4 chọn được `PPPPPTP`, không phải nhờ bản thân hệ số phạt.
+- **Quyết định:** bỏ hệ số phạt tắc đường. Đòn bẩy duy nhất là chọn vai. Ba vector 1 tanker tốt nhất cho trung vị 152–155 ở ×1, so với 149 của mặc định.
+- Dao động mỗi vector khá lớn (tới 142–156), nên mọi so sánh vai cần ít nhất 5 lượt.
