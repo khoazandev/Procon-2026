@@ -191,3 +191,25 @@ Ghi cho mỗi bản đồ trung vị số lượt loại của hai nhóm, cùng 
 - `final_m1` vẫn giữ được ít nhất `+2`.
 
 Đạt cả ba thì bước tiếp là sửa mô hình ngưỡng (lưu lượng nền từ `road_state`) và so với hệ số đã chọn. Bản thắng sẽ thành mặc định trong một plan riêng, bản này chưa đổi mặc định.
+
+## Kết quả Step 7a–7b (03/12/2026)
+
+Binary `trafficval.exe` (`4AFD81CA…`, commit `940b9bd`).
+
+**7a — vai:** đạt. `team0`: đối chứng `PTPPPTP`, ×4 `PPPPPTP`, ×4 `DAY_ONLY` `PTPPPTP`. `rivals` giống hệt nhau ở cả ba nhóm (`[0,0,1,1,0,0,0]`), nên cờ không lọt vào đối thủ.
+
+**7b — `final_m1`, 5 lượt mỗi nhóm, chạy xen kẽ:**
+
+| Nhóm | Vai | Lượt | Trung vị |
+|---|---|---|---|
+| đối chứng | `PTPPPTP` | 146, 150, 149, 148, 148 | **148** |
+| ×2 | `PTPPPTP` | 148, 147, 149, 147, 148 | **148** |
+| ×4 | `PPPPPTP` | 155, 152, 154, 155, 151 | **154** |
+| ×8 | `PPTPPPP` | 149, 150, 153, 149, 151 | **150** |
+| ×4 `DAY_ONLY` | `PTPPPTP` | 149, 149, 147, 149, 149 | **149** |
+
+- ×4 `DAY_ONLY` ≈ đối chứng (`+1`, nằm trong nhiễu). ×2, vốn không đổi vai, cũng ≈ đối chứng.
+- **Toàn bộ phần lợi đến từ vector vai `PPPPPTP`**, không đến từ việc định tuyến trong ngày. Riêng phạt tắc đường trong lời giải từng ngày gần như không có tác dụng.
+- Liều chỉ quan trọng ở chỗ nó làm bộ chia vai chọn vector nào: ×4 chọn `PPPPPTP` (154), ×8 chọn `PPTPPPP` (150).
+
+**Quyết định:** dừng 7c. Hệ số phạt tắc đường không phải đòn bẩy. Đòn bẩy là bộ chia vai: nó chọn `PTPPPTP`, trong khi `PPPPPTP` hơn khoảng 6 lượt loại trên `final_m1`. Bước tiếp là đo trực tiếp thứ hạng thật của các vector vai, rồi so với thứ hạng mà bộ chia vai dự đoán.
