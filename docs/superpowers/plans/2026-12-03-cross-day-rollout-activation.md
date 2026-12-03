@@ -674,6 +674,88 @@ git commit -m "feat(solver): let the rollout trade one daily chain today for tom
 
 ---
 
+### Task 2b: Chẩn đoán độ tin của dự báo ngày mai
+
+Thêm sau khi đo Task 2 (commit `8c2e015`): bật quỹ và nới lọc cho `final_m1` trung vị `148` so với `149`, `semi_m2` `96` so với `99`, và phân rã theo ngày không có ngày nào "mất 1, được 2". Task 3–5 mở rộng một tín hiệu chưa được kiểm, nên **dừng ở đây** cho tới khi đo được tín hiệu đó. Task này chỉ thêm log, không đổi hành vi.
+
+**Files:**
+- Modify: `rust_v2/src/solver.rs` — vòng chấm trong `select_crowd_fast_rollout` (khối `best_pick`, khoảng `solver.rs:11358-11426` ở mốc nền; vị trí đã dời sau Task 1–2).
+
+**Interfaces:**
+- Consumes: `experiment_enabled` tại `solver.rs:1426`. Không đổi chữ ký hàm nào.
+- Produces: hai loại dòng stderr, chỉ khi `HEXUDON_PHASE_TRACE=1`:
+  ```
+  [rollout-pred] day=<today_1idx> idx=<orig_idx> today_new=<i32> today_daily=<i32> today_score=<i64> next_daily=<i32> next_new=<i32> next_score=<i64> combined=<i64>
+  [rollout-pick] day=<today_1idx> idx=<orig_idx or none> best_idx=<best_idx>
+  ```
+
+- [ ] **Step 1: Ghi dòng dự báo cho từng ứng viên đã chấm**
+
+Ngay sau dòng `let combined = today_score.saturating_add(...)` trong vòng chấm, thêm:
+
+```rust
+        if experiment_enabled("HEXUDON_PHASE_TRACE") {
+            eprintln!(
+                "[rollout-pred] day={} idx={} today_new={} today_daily={} today_score={} next_daily={} next_new={} next_score={} combined={}",
+                current_day_1idx,
+                orig_idx,
+                tr.daily_chain_mask.popcount_andnot(&prob.match_chain_mask),
+                tr.daily_chains,
+                today_score,
+                next_tr.daily_chains,
+                next_tr.daily_chain_mask.popcount_andnot(&next_chains),
+                next_score,
+                combined,
+            );
+        }
+```
+
+Dùng đúng tên biến đang có trong vòng tại thời điểm đó. Nếu Task 5 chưa làm thì `next_score` là điểm kịch bản cơ sở.
+
+- [ ] **Step 2: Ghi lựa chọn cuối**
+
+Ngay trước dòng trả về `best_pick.map(|(_, idx)| idx)` ở cuối hàm:
+
+```rust
+    if experiment_enabled("HEXUDON_PHASE_TRACE") {
+        eprintln!(
+            "[rollout-pick] day={} idx={} best_idx={}",
+            current_day_1idx,
+            best_pick.as_ref().map_or("none".to_string(), |(_, i)| i.to_string()),
+            best_idx,
+        );
+    }
+```
+
+- [ ] **Step 3: Chạy full suite**
+
+```powershell
+Test-Hex -LogName 't2b-full'
+```
+
+Kỳ vọng: `0 failed`, cùng số test với Task 2. Không thêm test: hai khối trên chỉ in khi bật trace và không đổi giá trị nào.
+
+- [ ] **Step 4: Commit**
+
+```powershell
+Set-Location -LiteralPath $Worktree
+git add rust_v2/src/solver.rs
+git commit -m "chore(solver): trace rollout next-day predictions behind phase trace"
+```
+
+- [ ] **Step 5: Đo (máy benchmark)**
+
+Build `t2b`, chạy ba lượt `final_m1` với `HEXUDON_PHASE_TRACE` và `--verbose-days`, một lần cờ tắt, một lần bật `HEXUDON_ROLLOUT_BUDGET` + `HEXUDON_ROLLOUT_RELAX_CHAINS`. Với mỗi ngày `d` từ 1 tới 6, so `next_daily` của ứng viên được chọn với số lượt loại thực đạt ở ngày `d+1` trong dòng `[final_m1 d=<d+1>/7]`.
+
+Đọc kết quả theo hai con số:
+
+- **Sai số dự báo:** trung bình `|next_daily dự báo − lượt loại thực đạt|` qua các ngày.
+- **Độ tách:** trung bình `|next_daily ứng viên A − next_daily ứng viên B|` trên các ngày có hai ứng viên.
+
+Nếu sai số dự báo lớn hơn độ tách, rollout đang xếp hạng bằng nhiễu, và không mở rộng nó (Task 3–5) cho tới khi sửa được tín hiệu. Khi đó so thêm chiều lệch: dự báo luôn thấp hơn thực đạt nghĩa là bản xem trước Blitz quá yếu (hướng Chặng B); dự báo lệch ngẫu nhiên hai chiều nghĩa là giao thông dự báo sai (hướng Task 1 của plan Giai đoạn 1 + 2).
+
+---
+
 ### Task 3: Thoát sớm không phá kết quả đã có (spec 2.4)
 
 **Files:**
