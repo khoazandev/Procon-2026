@@ -838,7 +838,13 @@ Thêm hằng số cạnh `rollout_candidate_cap`, với giá trị từ Step 5:
 pub(crate) const ROLLOUT_PER_CANDIDATE_MS: f64 = 4.0;
 ```
 
-Thêm tham số `reserve_ms: f64` vào chữ ký `select_crowd_fast_rollout` tại `solver.rs:11242-11252`, ngay trước `threads: usize`. Tại điểm gọi trong `solve_day_matheuristic`, truyền `lookahead_reserve_ms`.
+Tham số `reserve_ms: f64` phải luồn qua **hai** lớp hàm, và có **bốn** chỗ phải sửa. Bỏ sót chỗ thứ tư thì build vỡ ở một test đã có:
+
+1. `solver.rs:11242-11252` — chữ ký `select_crowd_fast_rollout`: thêm `reserve_ms: f64` ngay trước `threads: usize`.
+2. `solver.rs:11153-11169` — chữ ký lớp bọc `apply_crowd_fast_rollout_stage`: thêm `reserve_ms: f64` ngay trước `threads: usize`. Lớp bọc này hiện **không** nhận quỹ thời gian, nên không thể lấy từ đâu khác.
+3. `solver.rs:11171` — thân lớp bọc, truyền `reserve_ms` xuống `select_crowd_fast_rollout` đúng vị trí mới.
+4. `solver.rs:11085-11101` — điểm gọi sản phẩm trong `solve_day_matheuristic`: truyền `lookahead_reserve_ms`. Biến này đã có trong cùng phạm vi, khai báo tại `solver.rs:9161`.
+5. `solver.rs:12772-12788` — **một test đã có** gọi `apply_crowd_fast_rollout_stage` bằng 15 tham số vị trí. Thêm tham số làm test này không biên dịch. Truyền một giá trị dương đủ lớn, ví dụ `180.0`, để test giữ nguyên hành vi đang khẳng định. Chạy `Test-Hex` ngay sau khi sửa chữ ký, trước khi làm tiếp Step 6, để bắt lỗi biên dịch này sớm.
 
 Tại `solver.rs:11311-11332`, thay trần cứng:
 
