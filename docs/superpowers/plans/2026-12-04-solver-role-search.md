@@ -149,3 +149,33 @@ Trong `mod tests` của `arena.rs`:
 3. Đọc `[role-search] chosen=` cho mỗi bản đồ, rồi đối chiếu với vector tốt nhất trong bảng ép vai ngày 04/12.
 
 **Tiêu chí:** tổng trung vị 15 bản đồ tăng ít nhất `+8`, và không bản đồ nào giảm quá 1. Nếu chọn sai trên `final_m1` vì nhiễu, thử ngân sách trận thử 1,0 s trước khi bỏ hướng này.
+
+## Kết quả (04/12/2026)
+
+Commit `9f04098` (Codex sửa mã qua `codex exec`, máy benchmark chạy test và commit). Full suite 151 test, 0 lỗi. `rolesearch.exe` có hash `4AAC1FD5…`. Mỗi bản đồ 2 lượt với `HEXUDON_ROLE_SEARCH=1`.
+
+| Bản đồ | Mặc định (trung vị) | Role search (r1, r2) | Vai chọn | Chênh TB |
+|---|---|---|---|---|
+| `r1_m1` | 41 | 41, 41 | `PPPT` (giữ) | 0 |
+| `r1_m2` | 47 | 48, 48 | `PPTP`/`PPPT` | +1 |
+| `r1_m3` | 43 | 43, 43 | `TPPP` (giữ) | 0 |
+| `r1_m4` | 42 | 42, 42 | `TPPP` | 0 |
+| `r1_m5` | 40 | 40, 40 | `PPTP` | 0 |
+| `r1_m6` | 43 | 43, 43 | giữ | 0 |
+| `semi_m1` | 95 | 92, 99 | `PPTPP` | +0,5 |
+| `semi_m2` | 99 | 99, 100 | `TPPPP` | +0,5 |
+| `semi_m3` | 89 | 93, 94 | `PPTPP` | +4,5 |
+| `semi_m4` | 89 | 89, 92 | `PPPPT`/`PPTPP` | +1,5 |
+| `repechage_m1–m3` | 55 / 50 / 53 | không đổi | giữ | 0 |
+| `rehearsal` | 48 | 48, 49 | `PPTP`/`PTPP` | +0,5 |
+| `final_m1` | 149 | **155, 155** | `PPPPPTP` | **+6** |
+
+- Tổng chênh trung bình khoảng **+14,5 lượt loại trên 15 bản đồ**, đạt tiêu chí `+8`. Không bản đồ nào giảm về trung bình. Có một lượt đơn lẻ giảm (`semi_m1` r1 được 92).
+- `final_m1` đạt 155 ở cả hai lượt, so với Akashi 156.
+- Trận thử chưa tối ưu ở mọi nơi. Ví dụ `r1_m5`: trận thử 0,5 s chấm `PPTP` 44, nhưng trận thật 2,0 s chỉ cho 40, trong khi `PPPT` cho 43 ở thí nghiệm ép vai.
+
+**Chi phí, đây là chặn lớn:** mỗi trận thử tốn khoảng 11 s trên `final_m1` và 2,7–4,6 s trên bản đồ nhỏ. Tổng cộng 8 trận thử trên `final_m1` tốn khoảng 90 s. Trong khi đó đường thi thật (`http_client.rs:1240-1266`) chỉ có cửa sổ chọn vai ≤ 5 s và ngân sách chia vai ≤ 1,65 s. Vì vậy cách này **chưa dùng được khi thi thật**. Hiện nó là bằng chứng về dư địa, đồng thời là thước đo để chấm các bộ chấm vai nhanh.
+
+**Hướng tiếp (cần người dùng chọn):**
+1. Làm bộ chấm vai nhanh chạy trong ~1,5 s, ví dụ rollout dùng `solve_day_matheuristic` ngân sách rất nhỏ, mỗi ứng viên chạy song song. Đánh giá bằng tương quan thứ hạng với điểm trận thử 0,5 s đã log ở đây (`rs-*.json.stderr.log`), trên cả 15 bản đồ.
+2. Trước đó, đo xem vì sao trận thử 0,1 s vẫn tốn khoảng 9 s, tức chi phí cố định nằm ở đâu. Đây là điều kiện để mọi bộ chấm dựa trên solver chạy kịp.
