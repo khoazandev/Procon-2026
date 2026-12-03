@@ -221,3 +221,25 @@ Ba lượt `final_m1` (`--budget 2.0 --teams 10 --threads 16 --verbose-days`) v�
 - Chênh trung bình từ 2 trở lên, và thế cờ được thực thi thường không phải tốt nhất: thế cờ cuối ngày là đòn bẩy. Hướng tiếp: đưa số hạng ngày mai vào vòng tìm kiếm chính.
 - Chênh khoảng 0: thế cờ cuối ngày, trong phạm vi các kế hoạch cùng số lượt loại mà solver sinh ra, không đổi được ngày mai. Hướng tiếp phải tìm ở chỗ khác: vai xe, hoặc tắc đường do chính đội gây ra qua nhiều ngày.
 - Đếm luôn số thế cờ khác nhau mỗi ngày. Nếu thường chỉ có 1, solver gần như không sinh ra thế cờ thay thế, và chính điều đó là phát hiện.
+
+## Kết quả Step 6 (03/12/2026)
+
+Binary `nextday.exe` (`82687887…`, commit `4e401ca`). Ba lượt `final_m1`: `149`, `148`, `148`, nằm trong dải nhiễu của mốc nền. Mỗi ngày đều có 4 thế cờ khác nhau, nên solver có sinh ra thế cờ thay thế.
+
+**Đối chứng dương đạt.** `next_chains` của thế cờ được thực thi khớp đúng số lượt loại thật của ngày `d+1` ở 17/18 ngày. Ngày còn lại (r2, d5→d6) lệch 1.
+
+Độ chênh `max − min` của `next_chains` giữa các thế cờ (ngày 1–6):
+
+| Lượt | d1 | d2 | d3 | d4 | d5 | d6 |
+|---|---|---|---|---|---|---|
+| r1 | 0 | 1 | 0 | 0 | 2 | 1 |
+| r2 | 1 | 0 | 0 | 1 | 1 | 0 |
+| r3 | 0 | 1 | 0 | 0 | 0 | 1 |
+
+- Chênh trung bình `0,5`, thấp hơn ngưỡng 2.
+- Thế cờ được thực thi tốt nhất hoặc hoà ở 15/18 ngày. Ở 3 ngày còn lại (r2: d1, d4, d5) nó kém thế cờ tốt nhất đúng 1 lượt. Ngày có chênh 2 (r1 d5) là ngày thế cờ được thực thi *tốt hơn* các thế cờ thay thế.
+- Lợi tối đa nếu chọn thế cờ hoàn hảo: khoảng +1 lượt mỗi trận, ngang dải nhiễu.
+
+**Quyết định:** trong phạm vi các kế hoạch cùng số lượt loại, thế cờ cuối ngày không phải đòn bẩy. Không đưa số hạng ngày mai vào vòng tìm kiếm chính.
+
+**Manh mối mới:** số lượt loại theo ngày là `22, 21, 21–22, 20–21, 20, 19–20, 23–24`. Ngày 7 không có ngày mai mà vẫn được 23–24 lượt dù `jam` không thấp hơn. Cần kiểm: ở ngày 1–6, solver có đang hy sinh lượt loại hôm nay cho các ràng buộc cuối ngày (dự trữ xăng, vị trí kết thúc) không?
