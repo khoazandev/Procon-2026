@@ -160,7 +160,8 @@ function Invoke-HexBench {
     # on through the launcher, which is the timed child and sets them itself.
     $Flags = @(Get-ChildItem Env: | Where-Object { $_.Name -like 'HEXUDON_*' -and $_.Value -eq '1' } |
         ForEach-Object { $_.Name } | Sort-Object) -join ','
-    if (-not $Flags) { $Flags = '-' }
+    # Not '-': powershell -File binds a bare '-' as an empty-named parameter and fails.
+    if (-not $Flags) { $Flags = 'none' }
     $Flags | Out-File "$Report.flags.txt" -Encoding utf8
     $Launcher = Join-Path $RunRoot 'launch-with-flags.ps1'
     $PsExe = (Get-Process -Id $PID).Path
@@ -640,7 +641,7 @@ Rồi tại `solver.rs:11195-11197`, thay điều kiện bằng:
         {
 ```
 
-Giữ điều kiện điểm `sc_p >= best_score - 35_000_000`: một lượt loại hụt hôm nay làm `sc_p` thấp hơn khoảng `16_000_000`, vẫn trong biên, nên nó không chặn giao dịch một-lượt. Chạy `Test-Hex -Filter 'rollout_wrapper_accepts' -LogName 't2-gate-pass'`, kỳ vọng `1 passed`.
+**Đính chính khi thực thi:** điểm `sc` trong rollout đến từ `canonical_plan_score` → `score_canonical_inner`, tính `daily_c * 100_000_000` (`polish.rs:313-314`), không phải `16_000_000` của hàm mục tiêu SA (`solver.rs:5600`). Một lượt loại hụt làm `sc_p` thấp hơn khoảng `100_000_000`, vượt biên `35_000_000`, nên cả bộ lọc `min_allowed_sc` trong bộ chọn lẫn điều kiện điểm ở lớp bọc sẽ chặn mọi giao dịch một-lượt. Cả hai chỗ phải cộng thêm đúng `100_000_000` vào biên, **chỉ khi** cờ bật và ứng viên kém đúng một lượt loại; khi cờ tắt biên vẫn là `35_000_000`. Bản cài đặt ở commit `c166f4e` của worktree làm việc này qua `rollout_within_score_margin`. Chạy `Test-Hex -Filter 'rollout_wrapper_accepts' -LogName 't2-gate-pass'`, kỳ vọng `1 passed`.
 
 - [ ] **Step 6: Run the full suite**
 
