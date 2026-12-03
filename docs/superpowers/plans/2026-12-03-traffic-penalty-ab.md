@@ -121,3 +121,20 @@ Nếu ×16 tốt hơn ×4, chạy thêm ×64 (bật cả hai cờ) với 5 lư�
 - **Tăng ≥ 2 trên `final_m1` và `semi_m2` không giảm:** trọng số là đòn bẩy. Bước tiếp: sửa mô hình ngưỡng để tính cả lưu lượng nền lấy từ `road_state` hiện tại, rồi bỏ hệ số kinh nghiệm.
 - **Tăng 0–1:** chỉ nhân trọng số là chưa đủ, vì phạt `newly_jammed` hầu như không kích hoạt khi chưa có lưu lượng nền. Bước tiếp: sửa mô hình ngưỡng trước, rồi đo lại.
 - **Giảm:** phạt nặng làm mất lượt loại hôm nay nhiều hơn phần lấy lại được ở ngày sau. Ghi kèm phân rã theo ngày (`--verbose-days`, một lượt cho mỗi nhóm) để xem ngày nào mất.
+
+## Kết quả Step 6 (03/12/2026)
+
+Binary `trafficpen.exe` (`86095234…`, commit `50e4fd3`), ba nhóm chạy xen kẽ. File `.flags.txt` xác nhận cờ đã tới tiến trình solver.
+
+| Nhóm | `final_m1` (5 lượt) | trung vị | `semi_m2` (3 lượt) | trung vị | vector vai `final_m1` |
+|---|---|---|---|---|---|
+| đối chứng | 148, 148, 149, 148, 149 | **148** | 97, 96, 96 | **96** | `PTPPPTP` |
+| ×4 | 152, 151, 152, 154, 152 | **152** | 94, 97, 98 | **97** | `PPPPPTP` |
+| ×16 | 148, 152, 146, 152, 154 | **152** | 100, 98, 96 | **98** | `PPTPPPP` |
+
+- Nhóm đối chứng nằm trong dải nhiễu đã biết.
+- **×4:** `+4` trung vị trên `final_m1`. Cả 5 lượt (151–154) đều cao hơn lượt tốt nhất của đối chứng (149). `semi_m2` không giảm.
+- **×16:** trung vị cũng `+4`, nhưng dao động 146–154. Quá nặng thì không ổn định. Không chạy ×64.
+- **Gây nhiễu kết quả:** hệ số làm đổi cả vector vai (bộ chia vai offline cũng chấm điểm qua hàm mục tiêu). ×4 dùng 6 patrol + 1 tanker thay cho 5 + 2. Phần lợi hiện là tổng của định tuyến cộng đổi vai, chưa tách riêng được.
+
+**Quyết định:** trọng số tắc đường là đòn bẩy (đạt ngưỡng `+2`). ×4 là ứng viên.
