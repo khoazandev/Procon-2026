@@ -754,6 +754,20 @@ Build `t2b`, chạy ba lượt `final_m1` với `HEXUDON_PHASE_TRACE` và `--ver
 
 Nếu sai số dự báo lớn hơn độ tách, rollout đang xếp hạng bằng nhiễu, và không mở rộng nó (Task 3–5) cho tới khi sửa được tín hiệu. Khi đó so thêm chiều lệch: dự báo luôn thấp hơn thực đạt nghĩa là bản xem trước Blitz quá yếu (hướng Chặng B); dự báo lệch ngẫu nhiên hai chiều nghĩa là giao thông dự báo sai (hướng Task 1 của plan Giai đoạn 1 + 2).
 
+- [x] **Kết quả Step 5 (03/12/2026, binary `t2b.exe` SHA-256 `55AC4B5F…`, artifact `.bench/20261203-stageA/t2b-*`).**
+
+| Đại lượng | Cờ tắt (18 ngày) | Quỹ + nới (18 ngày) |
+| --- | ---: | ---: |
+| Ngày rollout đổi khỏi bản tốt nhất | 5 | 3 |
+| Ngày có giao dịch "mất 1 lượt hôm nay" | 0 | **0** |
+| Sai số dự báo trung bình `\|dự báo − thực đạt\|` | 0,89 | 0,89 |
+| Sai số có dấu trung bình | −0,33 | −0,11 |
+| Độ tách trung bình giữa hai ứng viên | 0,72 | 0,33 |
+
+Tách cờ trên `final_m1`, ba lượt mỗi nhánh: chỉ quỹ `149, 148, 150`; chỉ nới `147, 148, 149`; không cờ `149, 151, 150`. Mọi chênh lệch nằm trong dải nhiễu `145–150` của mốc nền.
+
+**Kết luận và quyết định đóng Chặng A.** Phép nới không kích hoạt lần nào. Hai ứng viên rollout đem so gần như trùng nhau về ngày mai, và sai số dự báo lớn hơn khoảng cách giữa chúng, lệch về cả hai phía. Rollout ở dạng này không đổi được điểm, nên Task 3–6 **không** làm. Commit `1e9e819`, `c166f4e`, `fc4fdaa` giữ trên nhánh `stageA/20261203` với mọi cờ mặc định tắt; không phát hành. Việc tiếp theo là Chặng B: tín hiệu trạng thái cuối ngày đi vào vòng SA chính, nơi các thế cờ cuối ngày được sinh ra, thay vì phá hoà giữa hai thế cờ đã có.
+
 ---
 
 ### Task 3: Thoát sớm không phá kết quả đã có (spec 2.4)
