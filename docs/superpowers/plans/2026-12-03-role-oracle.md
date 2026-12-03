@@ -154,3 +154,41 @@ Mọi lượt dùng `roleoracle.exe`, `final_m1`, `--budget 2.0 --teams 10 --thr
   - Vector tốt nhất **không có** trong danh sách ứng viên: bộ sinh ứng viên (`compute_k_median_tanker_sets`, `roles.rs:53`) bỏ sót. Hướng sửa là mở rộng tập ứng viên.
   - Vector tốt nhất **có** trong danh sách nhưng xếp dưới `PTPPPTP`: rollout dự đoán sai. Hướng sửa nằm ở mô hình rollout. Đối chiếu với probe tắc đường: rollout dùng `seed_day_fast` và có mô hình lưu lượng đối thủ riêng (`roles.rs:1645-1668`).
 - Ghi tương quan thứ hạng (Spearman) giữa điểm rollout của 7a và trung vị thật của 7b, trên các vector có ở cả hai.
+
+## Kết quả Step 7 (04/12/2026)
+
+Binary `roleoracle.exe` (`5E70BD3E…`, commit `0ead187`). Phạt tắc đường để mặc định ×1.
+
+**7a — dự đoán của bộ chia vai:** chỉ có điểm `site=1679` chạy, xét 10 ứng viên, đều là vector 1–2 tanker. Vector được chọn là `PTPPPTP`. Lượt chạy cho 149.
+
+**7b vòng 1 (64 vector, mỗi vector 1 lượt):**
+- 0 tanker: 92. Mọi vector 3 tanker: 124–132. Vector 2 tanker tốt nhất: 152 (`TPPPTPP`).
+- Vector 1 tanker phụ thuộc mạnh vào vị trí tanker: `PPPPPTP` 154, `TPPPPPP` 153, `PPTPPPP` 153, `PPPPPPT` 147, `PTPPPPP` 147, `PPPTPPP` 145, `PPPPTPP` 137.
+
+**7b vòng 1–3 (3 lượt):**
+
+| Vector | Lượt | Trung vị |
+|---|---|---|
+| `TPPPPPP` | 153, 150, 153 | 153 |
+| `PPTPPPP` | 153, 151, 158 | 153 |
+| `TPPPTPP` | 152, 152, 151 | 152 |
+| `PPPPPTP` | 154, 150, 151 | 151 |
+| `PPPPPTT` | 150, 152, 151 | 151 |
+| `PPPPTTP` | 151, 150, 150 | 150 |
+| `PPTPTPP` | 150, 151, 150 | 150 |
+| `PPPTPPT` | 150, 150, 149 | 150 |
+| `PTPPPTP` (mặc định) | 149, 148, 150 | 149 |
+| `PPTTPPP` | 149, 149, 146 | 149 |
+| `PPTPPTP` | 149, 145, 148 | 148 |
+
+Đối chứng: `PTPPPTP` ép vai cho 148–150, khớp mặc định. `PPPPPTP` ép vai ở ×1 cho trung vị 151, thấp hơn 154 của ×4 (cùng vector). Có thể phạt tắc đường và vector vai cộng hưởng với nhau. Cần đo riêng.
+
+**So dự đoán với thực tế (10 ứng viên của 7a):** Spearman giữa `daily` của rollout và điểm thật trung bình là `−0.11`, tức không tương quan.
+- `PPPPPTP` bị rollout chấm thấp nhất (152) nhưng thực tế thuộc nhóm đầu.
+- `PPPTPPP` và `PTPPPPP` được chấm 161 (cao nhất) nhưng thực tế chỉ 145–147.
+- Rollout chấm mọi ứng viên trong khoảng 152–161 cho `daily`, trong khi thực tế dao động 137–154.
+- `TPPPPPP` và `TPPPTPP` không có trong danh sách ứng viên.
+
+**Quyết định:**
+1. Cả hai nguyên nhân đều có: bộ sinh ứng viên bỏ sót vector tốt, và rollout xếp hạng không có giá trị. Sửa riêng bộ sinh ứng viên không đủ.
+2. Vector tốt nhất ở ×1 hơn mặc định khoảng `+4` (153 so với 149). ×4 cùng `PPPPPTP` đã cho 154. Cần đo tổ hợp vai tốt nhất với ×4 trước khi sửa bộ chia vai.
