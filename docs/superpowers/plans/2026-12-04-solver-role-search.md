@@ -442,3 +442,31 @@ Arena có cờ mới (worktree `stageA/20261203`): `HEXUDON_ARENA_AKASHI` (`083e
 - `semi_m1` `PTPPP`: 95,8 so với 98,0; `PPPPT`: 96,4 so với 97,8. Vẫn thua khoảng 2, đây là khoảng cách chất lượng solver trên map này.
 
 Hướng tiếp: chọn vai kiểu Akashi (`select` trong `planner.rs`): thử mọi vector một tanker bằng solver ngày thật, chấm ngày 1–2, lấy tốt nhất. Cờ `HEXUDON_ROLE_REAL_SELECT`.
+
+## Role oracle against Akashi C013 (all 15 maps)
+
+Every single-tanker vector forced for HEXUDON (`realsel.exe`), three runs each, with Akashi's
+C013 solver (Kyopronitac/procon37-public, 16 threads, unmodified) driving team 1 and choosing
+its own roles. Mean daily chains; "best" is the best HEXUDON vector in hindsight (biased upward).
+
+| map | best vector | HEX best | C013 | gap |
+|---|---|---|---|---|
+| final_m1 | PPTPPPP | 151.3 | 152.3 | -1.0 |
+| r1_m1 | PPTP | 40.7 | 41.3 | -0.7 |
+| r1_m2 | PPPT | 47.3 | 46.2 | +1.1 |
+| r1_m3 | PTPP | 42.7 | 42.2 | +0.4 |
+| r1_m4 | PPPT | 41.7 | 42.7 | -1.0 |
+| r1_m5 | PTPP | 44.0 | 43.4 | +0.6 |
+| r1_m6 | PTPP | 42.7 | 42.8 | -0.2 |
+| rehearsal | PTPP | 49.0 | 49.0 | 0.0 |
+| repechage_m1 | TPPP | 53.7 | 52.4 | +1.2 |
+| repechage_m2 | TPPP | 49.3 | 50.2 | -0.8 |
+| repechage_m3 | PPTP | 53.0 | 54.2 | -1.2 |
+| semi_m1 | PTPPP | 97.7 | 96.9 | +0.7 |
+| semi_m2 | PPPTP | 97.7 | 97.7 | 0.0 |
+| semi_m3 | TPPPP | 91.7 | 87.1 | +4.6 |
+| semi_m4 | PPPTP | 97.3 | 93.6 | +3.7 |
+
+Even with perfect role choice HEXUDON trails C013 by about one daily chain on final_m1, r1_m1,
+r1_m4, repechage_m2 and repechage_m3. Role selection alone cannot beat C013 everywhere; the
+day solver itself must improve on these maps. Raw rows: `.bench/20261203-stageA/ro-*.json`.
