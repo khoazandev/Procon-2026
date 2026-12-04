@@ -357,3 +357,11 @@ Map lớn tổng **+11,3**. Map nhỏ giữ nguyên.
 Phép kiểm trên `sample_24` và `sample_32` (bản đồ chưa dùng để chọn ngưỡng) không cho thông tin: cả hai đạt trần 90/90 và 120/120 dù bật hay tắt.
 
 So với tham chiếu trên `final_m1`: HEXUDON 154,3, Akashi 156, Tokyo 159.
+
+## Danh mục trọng số xăng theo luồng (2026-12-04)
+
+Commit worktree `d1d604c`, binary `portfolio.exe` `43F900FF…`, cờ `HEXUDON_AKASHI_PORTFOLIO`. Mỗi đảo SA (luồng tìm kiếm song song) dùng một trọng số thiếu xăng trong [160k … 1,44M]; mọi phép so sánh giữa các đảo và lựa chọn cuối cùng đều dùng chung mức 480k.
+
+- Đối chứng tắt cờ trên `final_m1`: 154, 157, 152 (TB 154,3), khớp bản `auto`. Như vậy thay đổi không làm hỏng hành vi mặc định.
+- Bật cờ, so với `auto`: `final_m1` 153,7 (−0,6), `semi_m1` 98 (+0,3), `semi_m2` 98,3 (+1,6), `semi_m3` 91,7 (+3, đổi vai), `semi_m4` 90,7 (−2, đổi vai). Tổng khoảng +2,3, nằm trong nhiễu. Giữ cờ này mặc định tắt.
+- Đối chiếu với đội tốt nhất trong thi thật (`ref#1`): HEXUDON đã vượt ở `semi_m1` (97), `semi_m2` (94), `semi_m3` (84). Còn thua ở `semi_m4` (94) và `final_m1` (159).
