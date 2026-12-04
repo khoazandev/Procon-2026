@@ -420,3 +420,25 @@ Lượt đầu (không ép vai) lẫn nhiễu vì bộ chia vai đổi vector tr
 Tổng chênh −2,9 trên 8 cặp, nằm trong nhiễu (±3–5 mỗi trận). **Kết luận: 迂回給油 dạng "gặp trên đường tanker" không thêm điểm đo được. Giữ cờ mặc định tắt.** Gặp sớm hơn vài bước không đổi được số lượt loại, vì giới hạn nằm ở chỗ khác.
 
 **Phát hiện phụ:** vị trí tanker vẫn là đòn bẩy lớn nhất. Cùng `autoterm`, `semi_m3` `TPPPP` 93,3 so với vai mặc định `PPTPP` 88,7; `semi_m4` `PPPTP` 95,7 so với `PTPPP` 92,7. Nhưng thứ hạng vai đảo giữa các phiên bản solver (role oracle ngày 03/12 đo `semi_m3` `PPTPP` 93 > `TPPPP` 89), nên chưa có luật chọn vai ổn định.
+
+## Đối đầu trực tiếp với solver Akashi (04/12/2026)
+
+Arena có cờ mới (worktree `stageA/20261203`): `HEXUDON_ARENA_AKASHI` (`083e3a7`, solver thế hệ 8 một luồng, `akashi-solver.exe`) và `HEXUDON_ARENA_AKASHI_MT` (`f7ad95f`, C013 `--mode parallel --threads 16`, `akashi-c013.exe`). Cả hai lấy nguyên từ Kyopronitac/procon37-public (upstream `0ed07b4`), không sửa code. Akashi điều khiển đội 1, giải sau đội 0 mỗi ngày (không tranh CPU), cùng ngân sách 2 s/ngày. Cấu hình 10 đội, HEXUDON bản `autoterm`.
+
+**HEXUDON vs C013 16 luồng, 5 trận mỗi map:**
+
+| Map | HEX | C013 | HEX thắng/hòa | Vai HEX | Vai C013 |
+|---|---|---|---|---|---|
+| `final_m1` | 152,4 | 151,6 | 4/0 | `PPTPPPP` | đổi theo trận |
+| `semi_m1` | 95,6 | 97,8 | 0/2 | `PPPTP` | `PTPPP`/`PPPPT` |
+| `semi_m2` | 97,6 | 98,0 | 1/2 | `TPPPP` | `TPPPP` |
+| `semi_m3` | 88,8 | 88,0 | 2/3 | `PPTPP` | `PPTPP` |
+| `semi_m4` | 89,6 | 93,4 | 0/0 | `PTPPP` | `PPPTP` |
+
+(Thế hệ 8 một luồng yếu hơn: HEX thắng `semi_m2`, `semi_m3`, hòa `final_m1`/`semi_m1`, thua `semi_m4` 89,4 so với 94,2.)
+
+**Ép vai giống C013:**
+- `semi_m4` `PPPTP`: HEX 95,8 so với C013 92,6, thắng 5/5. Thua ở `semi_m4` hoàn toàn do bộ chia vai.
+- `semi_m1` `PTPPP`: 95,8 so với 98,0; `PPPPT`: 96,4 so với 97,8. Vẫn thua khoảng 2, đây là khoảng cách chất lượng solver trên map này.
+
+Hướng tiếp: chọn vai kiểu Akashi (`select` trong `planner.rs`): thử mọi vector một tanker bằng solver ngày thật, chấm ngày 1–2, lấy tốt nhất. Cờ `HEXUDON_ROLE_REAL_SELECT`.
