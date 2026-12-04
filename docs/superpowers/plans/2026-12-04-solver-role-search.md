@@ -314,3 +314,25 @@ Commit worktree `9e361c6`, binary `akterm.exe` `1FA7CCA1…`. Cờ `HEXUDON_AKAS
 | Nhỏ 16×16 | `r1_m1` 0, `r1_m2` +0,3, `r1_m3` −3, `r1_m4` +1, `r1_m5` +3, `r1_m6` −0,7, `repechage_m1` −2,7, `repechage_m2` −3,7, `repechage_m3` −0,3, `rehearsal` 0 | −5,1 |
 
 Khớp với nhận xét của người dùng: Akashi mạnh ở map lớn, HEXUDON mạnh ở map vừa và nhỏ. Đề xuất bật Akashi ×3 chỉ khi bản đồ rộng từ 24 ô trở lên. Ngưỡng này chọn sau khi đã xem dữ liệu, nên phải kiểm lại trên bản đồ khác (bộ VN, Q-fixtures) trước khi đưa vào bản thi.
+
+## Cứu xe cạn xăng trước (rescue-first, 2026-12-04)
+
+Commit worktree `6456f34`, binary `rescue.exe` `1E53B6B3…`. Cờ `HEXUDON_RESCUE_FIRST_REBUILD`, lấy ý tưởng từ cơ chế xây lại tuyến quanh xe cạn xăng (low-fuel rebuild) trong `planner.rs:1231–1264` của Akashi. Mỗi ngày tốn thêm khoảng 13 ms. Hạt giống cứu xe được chọn làm lời giải ở 0–3 ngày mỗi trận, tức là hiếm.
+
+5 map lớn ×3, mỗi map chia 4 cấu hình:
+
+| Map | tb (mặc định) | ax3 (Akashi ×3) | rs (cứu xe) | rsax3 (cả hai) |
+|---|---|---|---|---|
+| `final_m1` | 147,7 | 152,7 | 151,3 (vai đổi giữa các lượt) | **155,0** (154, 156, 155) |
+| `semi_m1` | 95,3 | 98,3 | 95,3 | 96,7 |
+| `semi_m2` | 96,3 | 98,0 | 99,0 | 97,7 |
+| `semi_m3` | 89,0 | 89,3 | 92,0 (do vai) | 88,3 |
+| `semi_m4` | 90,3 | 92,3 | 91,7 | 92,7 |
+| Tổng so với tb | — | **+12,0** | +10,7 | +11,8 |
+
+Kết luận:
+- Lợi ích ổn định đến từ Akashi ×3.
+- Cứu xe cộng thêm vào Akashi ×3 không có lợi đo được ở tổng 5 map. Riêng `final_m1` được 155 với độ lệch rất nhỏ.
+- Khi chạy riêng, cờ cứu xe chủ yếu tác động qua việc làm đổi vai, vì bộ chia vai cũng dùng solver.
+
+Giữ cờ này, mặc định tắt.
