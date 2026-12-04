@@ -365,3 +365,24 @@ Commit worktree `d1d604c`, binary `portfolio.exe` `43F900FF…`, cờ `HEXUDON_A
 - Đối chứng tắt cờ trên `final_m1`: 154, 157, 152 (TB 154,3), khớp bản `auto`. Như vậy thay đổi không làm hỏng hành vi mặc định.
 - Bật cờ, so với `auto`: `final_m1` 153,7 (−0,6), `semi_m1` 98 (+0,3), `semi_m2` 98,3 (+1,6), `semi_m3` 91,7 (+3, đổi vai), `semi_m4` 90,7 (−2, đổi vai). Tổng khoảng +2,3, nằm trong nhiễu. Giữ cờ này mặc định tắt.
 - Đối chiếu với đội tốt nhất trong thi thật (`ref#1`): HEXUDON đã vượt ở `semi_m1` (97), `semi_m2` (94), `semi_m3` (84). Còn thua ở `semi_m4` (94) và `final_m1` (159).
+
+## Chọn lời giải theo kết quả ngày mai (2026-12-04)
+
+Commit worktree `45039d3`, binary `ndselect.exe` `D1AFFDE4…`, cờ `HEXUDON_NEXT_DAY_SELECT`, lấy ý tưởng từ `plan_with_rollout` của Akashi.
+- Chỉ chạy trên map lớn. Dành 30% thời gian của ngày để giải thử ngày mai cho lời giải tốt nhất và tối đa 2 lời giải thay thế có trạng thái xăng khác nhau.
+- Chỉ đổi sang lời giải thay thế khi ngày mai được thêm ít nhất 2 lượt loại.
+
+Đối chứng tắt cờ trên `final_m1`: 157, 153, khớp bản `auto`.
+
+| Map | auto | nd | Chênh | Số lần đổi lời giải |
+|---|---|---|---|---|
+| `final_m1` | 154,3 | 154,7 (156, 156, 152) | +0,4 | 0 |
+| `semi_m1` | 97,7 | 95,0 | −2,7 | 1 mỗi trận (ngày 1) |
+| `semi_m2` | 96,7 | 98,0 | +1,3 | 0 |
+| `semi_m3` | 88,7 | 95,3 (cùng vai PPTPP) | **+6,6** | 1 mỗi trận (ngày 1) |
+| `semi_m4` | 92,7 | 92,0 | −0,7 | 1 mỗi trận |
+
+- Tổng +4,9, nhưng phần lớn đến từ `semi_m3`.
+- Hầu như chỉ đổi lời giải ở ngày 1. Có lần đổi được lợi (`semi_m3`), có lần bị hại (`semi_m1`).
+- Trên `final_m1`, cơ chế này không bao giờ đổi lời giải, nên không giúp thu hẹp khoảng cách với Tokyo.
+- Chưa đủ ổn định để bật mặc định. Giữ cờ.
