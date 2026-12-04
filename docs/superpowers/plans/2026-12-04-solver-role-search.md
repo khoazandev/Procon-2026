@@ -397,3 +397,26 @@ Commit worktree `4939976` và `d413bd7`, binary `tkwin.exe` `3F35EEBD…`, cờ 
 - `final_m1` được 154, 153, không đổi. Bớt 25% thời gian của tìm kiếm chính cũng không hại gì, khớp với phép đo ngân sách trước đó.
 
 Kết luận: cách giải mã tuyến xe tuần tra theo một lịch tanker cố định kém hơn về cấu trúc so với bộ giải mã hiện có của HEXUDON. Tìm thêm cũng không bù được. Dừng hướng này, giữ cờ mặc định tắt.
+
+## Kết quả 迂回給油 (detour refuel, 04/12/2026)
+
+Commit `171fe06` (worktree `stageA/20261203`), cờ `HEXUDON_DETOUR_REFUEL`, binary `detour.exe` (`3C8B02E5`). Ý tưởng theo kỹ thuật 「迂回給油」 của đội vô địch Procon 37, tự viết lại (không có source). Khi tiếp xăng giữa ngày, xe tuần tra không đứng chờ ở quán vừa ghé mà có thể đi ra một ô trên đường tanker đang tới (tối đa 24 ô), gặp sớm hơn rồi đi tiếp quán kế. Không khớp khi phát nước đi thì quay về gặp tại quán.
+
+Log `[detour-refuel]` cho thấy cờ hoạt động thật: trên `final_m1`, khoảng 90% lần giải mã có yêu cầu tiếp xăng chọn ô gặp khác quán.
+
+Lượt đầu (không ép vai) lẫn nhiễu vì bộ chia vai đổi vector trên cả 5 map. Đo lại với vai ép, 3 lượt mỗi ô, so với `autoterm`:
+
+| Map | Vai | autoterm | detour | Chênh |
+|---|---|---|---|---|
+| `final_m1` | `PPTPPPP` | 154,3 | 153,3 (147, 156, 157) | −1,0 |
+| `final_m1` | `PTPPPPP` | 150,0 | 147,0 | −3,0 |
+| `semi_m1` | `PPPTP` | 97,7 | 98,3 | +0,6 |
+| `semi_m2` | `TPPPP` | 96,7 | 100,3 | +3,6 |
+| `semi_m3` | `PPTPP` | 88,7 | 87,0 | −1,7 |
+| `semi_m3` | `TPPPP` | 93,3 | 92,7 | −0,6 |
+| `semi_m4` | `PTPPP` | 92,7 | 90,3 | −2,4 |
+| `semi_m4` | `PPPTP` | 95,7 | 97,3 | +1,6 |
+
+Tổng chênh −2,9 trên 8 cặp, nằm trong nhiễu (±3–5 mỗi trận). **Kết luận: 迂回給油 dạng "gặp trên đường tanker" không thêm điểm đo được. Giữ cờ mặc định tắt.** Gặp sớm hơn vài bước không đổi được số lượt loại, vì giới hạn nằm ở chỗ khác.
+
+**Phát hiện phụ:** vị trí tanker vẫn là đòn bẩy lớn nhất. Cùng `autoterm`, `semi_m3` `TPPPP` 93,3 so với vai mặc định `PPTPP` 88,7; `semi_m4` `PPPTP` 95,7 so với `PTPPP` 92,7. Nhưng thứ hạng vai đảo giữa các phiên bản solver (role oracle ngày 03/12 đo `semi_m3` `PPTPP` 93 > `TPPPP` 89), nên chưa có luật chọn vai ổn định.
