@@ -179,3 +179,40 @@ Commit `9f04098` (Codex sửa mã qua `codex exec`, máy benchmark chạy test v
 **Hướng tiếp (cần người dùng chọn):**
 1. Làm bộ chấm vai nhanh chạy trong ~1,5 s, ví dụ rollout dùng `solve_day_matheuristic` ngân sách rất nhỏ, mỗi ứng viên chạy song song. Đánh giá bằng tương quan thứ hạng với điểm trận thử 0,5 s đã log ở đây (`rs-*.json.stderr.log`), trên cả 15 bản đồ.
 2. Trước đó, đo xem vì sao trận thử 0,1 s vẫn tốn khoảng 9 s, tức chi phí cố định nằm ở đâu. Đây là điều kiện để mọi bộ chấm dựa trên solver chạy kịp.
+
+## Kết quả đo chi phí cố định (2026-12-04)
+
+Commit worktree `7835ba8` (cờ `HEXUDON_ARENA_TIMING`, bỏ gọi `allocate_fleet_roles_offline` khi vai đội 0 đã bị ép). Binary `arenatiming.exe` `866C497F…` (chỉ đo) và `skipalloc.exe` `34ADC6A7…`.
+
+**Chi phí cố định là bộ chia vai offline, không phải solver.** Trước khi sửa, mỗi trận thử trên `final_m1` tốn 11,6–14,1 s:
+
+| Phần | Thời gian |
+|---|---|
+| `allocate_fleet_roles_offline` (kết quả bị bỏ vì vai đã ép) | 8,2–10,7 s |
+| Giải đội 0, 7 ngày × ~0,49 s | ~3,4 s |
+| Mô phỏng 9 đội đối thủ | ~10 ms/ngày |
+| `allocate_fleet_roles` cho đối thủ | 2 ms |
+
+Sau khi sửa, mỗi trận thử còn **3,3–3,5 s**, và trận cuối nhanh hơn khoảng 10 s (23,5 s xuống 12,8 s). Cả bước tìm vai còn khoảng 8,7 s (một lần chia vai offline cho `base`) cộng 8 × 3,4 s, tổng khoảng 36 s, trước là khoảng 90 s.
+
+**Phát hiện mới: trận thử nhiễu ngang với khác biệt giữa các vector.** Cùng một vector, điểm trận thử 0,5 s dao động mạnh giữa các lần:
+
+| Vector | Các lần đo daily |
+|---|---|
+| `PPPPTPP` | 131, 157, 148, 145 |
+| `PPPTPPP` | 143, 149, 154, 149 |
+| `PPPPPTP` | 152, 148, 152, 155 |
+
+Các ứng viên chỉ chênh nhau khoảng 145–155, nên một trận thử mỗi ứng viên gần như chọn ngẫu nhiên trong nhóm tốt. Trận thật với vai được chọn:
+
+| Lượt | Vai chọn | Daily |
+|---|---|---|
+| `at` r1 | `PPPPTPP` | **140** |
+| `sa` r1 | `PPPTPPP` | 146 |
+| `sa` r2 | `PPPPPTP` | 152 |
+
+Mặc định được 149. Như vậy mức 155, 155 đo đêm qua có phần may mắn. Role search loại được vector rất kém (ví dụ 0 hoặc 3 tanker), nhưng không chọn đáng tin trong nhóm 1 tanker.
+
+**Hệ quả cho đường thi thật:** ngay cả ở 0,1 s/ngày, một trận thử tốn khoảng 0,7 s, và cần nhiều trận mỗi ứng viên mới vượt được nhiễu. Ngân sách chia vai online ≤ 1,65 s không đủ. Chọn vai bằng trận thử không phải hướng dùng được khi thi.
+
+**Hướng tiếp đề xuất:** sửa lỗi có hệ thống của bộ chia vai thay vì thay nó bằng trận thử. Lỗi rõ nhất là dùng 2 tanker trên `final_m1` (1 tanker tốt hơn khoảng 4–6 lượt theo role oracle). Việc cần làm là tìm vì sao rollout của bộ chia vai đánh giá cao tanker thứ hai. Kiểm bằng nhiều lượt mỗi cấu hình (≥ 3) vì nhiễu trận thật khoảng ±5.
