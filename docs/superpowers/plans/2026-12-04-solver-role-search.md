@@ -470,3 +470,30 @@ its own roles. Mean daily chains; "best" is the best HEXUDON vector in hindsight
 Even with perfect role choice HEXUDON trails C013 by about one daily chain on final_m1, r1_m1,
 r1_m4, repechage_m2 and repechage_m3. Role selection alone cannot beat C013 everywhere; the
 day solver itself must improve on these maps. Raw rows: `.bench/20261203-stageA/ro-*.json`.
+
+## Where the gap to C013 comes from (worktree commit `23d1989`)
+
+- **Same state, same result.** With `HEXUDON_ARENA_AKASHI_SHADOW=1`, a second C013 process solves
+  HEXUDON's own state every day. Over 12 matches on 6 maps the two day solvers produced the same
+  chain count on almost every day (HEXUDON was ahead on final_m1). HEXUDON's day solver is not
+  weaker than C013's.
+- **End state is the gap.** Day 1 is equal (for example r1_m1 9-9), but HEXUDON then loses one chain
+  on day 2 (7 against 8) on r1_m1, r1_m4 and repechage_m3. With `HEXUDON_ARENA_ADOPT_AKASHI_DAY1=1`,
+  team 0 executes C013's day-1 plan and HEXUDON then reaches 8 on day 2. The deficit comes from
+  where the agents end the day, not from the next day's search. More time does not fix it: 10 s per
+  day still gives 7.
+- **Tried, no net gain against C013:**
+  - Akashi terminal on small maps, normal and x3 weight.
+  - `HEXUDON_UDON_LOW` (udons weighted below end state before the last day).
+  - `HEXUDON_NEXT_DAY_SELECT` and `HEXUDON_JOINT_EOD`.
+  - `HEXUDON_NEXT_DAY_SELECT_SMALL` together with the portfolio and the terminal. On 4 small maps it
+    led (186.7 against 185.7), but on all 15 maps it was worse than the oracle baseline (987.7
+    against 999.7). Its candidate pool rarely holds an end state that is better tomorrow.
+- **Role selection is the larger loss.** The default allocator's picks give up 23.7 daily against
+  the oracle over 15 maps (semi_m4 7.3, r1_m5 4.3, semi_m3 4.0). A low-budget self-play proxy (five
+  matches per vector against the arena's default rivals) gave a regret of:
+  - 9.7 at 0.3 s/day with 16 threads, which is too slow for the role window of 5 s or less.
+  - 25.3 with 1 thread.
+  - 24.7 at 0.1 s/day.
+  The best vector depends on the rivals: against C013 it differs from the best against the
+  default rivals. Match noise of about ±3 makes estimates from three runs unreliable.
