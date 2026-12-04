@@ -336,3 +336,24 @@ Kết luận:
 - Khi chạy riêng, cờ cứu xe chủ yếu tác động qua việc làm đổi vai, vì bộ chia vai cũng dùng solver.
 
 Giữ cờ này, mặc định tắt.
+
+## Bật Akashi ×3 mặc định cho map ≥ 24 (2026-12-04)
+
+Commit worktree `0c39d02`, binary `autoterm.exe` `B6C0577C…`. Bật mặc định khi chiều rộng hoặc chiều cao ≥ 24. Cờ tắt khẩn cấp: `HEXUDON_AKASHI_TERMINAL_OFF`.
+
+15 map ×3, không bật cờ nào (`auto`), so với `tb`:
+
+| Map | tb | auto | Chênh |
+|---|---|---|---|
+| `semi_m1` | 95,3 | 97,7 | +2,3 |
+| `semi_m2` | 96,3 | 96,7 | +0,3 |
+| `semi_m3` | 89,0 | 88,7 | −0,3 |
+| `semi_m4` | 90,3 | 92,7 | +2,3 |
+| `final_m1` | 147,7 | **154,3** (153, 153, 157) | +6,7 |
+| 10 map 16×16 | — | không đổi trong nhiễu | +0,7 |
+
+Map lớn tổng **+11,3**. Map nhỏ giữ nguyên.
+
+Phép kiểm trên `sample_24` và `sample_32` (bản đồ chưa dùng để chọn ngưỡng) không cho thông tin: cả hai đạt trần 90/90 và 120/120 dù bật hay tắt.
+
+So với tham chiếu trên `final_m1`: HEXUDON 154,3, Akashi 156, Tokyo 159.
