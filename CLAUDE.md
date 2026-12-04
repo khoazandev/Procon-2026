@@ -58,6 +58,7 @@ The goal is for HEXUDON (`rust_v2/`) to beat the Japanese teams on the Procon 20
   - The day solver is equally strong (shadow test). The gap is the end-of-day state.
   - Formula terminals do not help on 16×16: AKASHI_TERMINAL, X3, CAPPED_FUEL, UDON_LOW, NEXT_DAY_SELECT_SMALL.
 - **Role selection is the biggest loss.** With the default allocator, HEX is −13.0 vs C013. With `HEXUDON_ROLE_REAL_SELECT` it is −9.5, but that takes 8 s and its picks are noisy.
+- **Adopted candidate:** `HEXUDON_JOINT_PARTITION` (worktree `3d8f3d3`), +10 vs base, +7.4 vs C013 over 15 maps x 6. Always include it in new A/Bs.
 - **In flight:**
   - `HEXUDON_TWO_DAY`: real next-day previews over diverse tied end states. Benchmark tag `td1`.
   - `HEXUDON_JOINT3`: Tokyo-style 3-day objective that may trade today's chains for future ones. Code is in the worktree, not yet built.

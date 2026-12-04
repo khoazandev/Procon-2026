@@ -521,3 +521,26 @@ oracle role vectors unless the row says `auto`. Values are HEXUDON minus C013, s
   Tokyo's 3-day annealing ran on 77 threads across 3 machines; with one 16-thread machine the same
   idea does not pay. A second machine dedicated to lookahead would keep today's budget intact.
 - Capped fuel was removed. `TWO_DAY` and `JOINT3` stay in the worktree behind flags, default off.
+
+## Search gap on jammed days and the joint partition operator (worktree `1063267`, `3d8f3d3`)
+
+- Pooling the base runs of four batches (12 matches per map), HEXUDON loses consistently on
+  repechage_m3 (1 win / 11 losses), repechage_m2 (0/11), r1_m1 (1/8, 3 ties), r1_m4 (3/9) and
+  rehearsal (0/7, 5 ties), by about one chain, with a small spread. On repechage_m2 and m3 the
+  loss is on day 3, the day with 12-13 jammed roads.
+- `HEXUDON_GREEDY_DAY` (treat every day as the last) scored -91 against C013 and lost all 42
+  decided matches: the end-of-day terms are essential.
+- Shadow on repechage_m2 day 3: C013 finds 10 chains from HEXUDON's own state, HEXUDON finds 9,
+  even at 10 s/day. Seeded with C013's plan, HEXUDON keeps it, so this is a search gap. C013
+  re-partitions shops between patrols and lets one tanker serve several patrols in sequence with a
+  late rendezvous on the onward leg. HEXUDON fixed the partition first and the tanker timetable
+  second (`.bench/20261203-stageA/src/jam-gap.md`).
+- `HEXUDON_JOINT_PARTITION` searches both together. Witness states reaching C013's count went from
+  1/5 to 4/5. Against C013 on 15 maps x 3 runs, two batches:
+
+| Tag | Base diff | Joint partition diff |
+|---|---:|---:|
+| `jp1` | -8.3 | +7.0 |
+| `jp2` | +2.7 | +7.7 |
+
+  About +10 over base on average. HEXUDON's own total rose from 989-993 to 997-998.
