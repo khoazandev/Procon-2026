@@ -274,3 +274,20 @@ Tổng khoảng **−2,7**. Tắt trộn đổi vai ở 12 trên 15 bản đồ,
 Tăng thời gian lên 10 lần không làm tăng điểm. Cùng với kết quả day oracle (13 seed cho cùng số lượt loại), có thể kết luận **solver không thiếu thời gian, mà bộ toán tử hoặc mô hình của nó có giới hạn.** Muốn đuổi kịp Tokyo/Akashi (156–159) phải tìm ra cấu trúc lời giải mà solver hiện tại không thể sinh ra, không phải tìm kiếm thêm.
 
 **Bước tiếp:** đo xem mỗi ngày các xe tuần tra dùng 64–96 bước vào việc gì: di chuyển, đứng chờ, nằm trong đường đông hay tắc, thu quán. Mục đích là xác định chỗ lãng phí trước khi viết toán tử mới.
+
+## Phạt xăng ×4/×10 (2026-12-04)
+
+Commit worktree `1cc9a8d`, binary `fuelpen.exe` `BA952135…`. Cờ `HEXUDON_FUEL_PEN_X4` và `HEXUDON_FUEL_PEN_X10` nhân các phạt `crit_fuel_cnt`, `zero_fuel` và `stranded_dead` ở cả hai chỗ tính mục tiêu (`polish.rs:329`, `solver.rs:5670`).
+
+Phép đo bước đi (`HEXUDON_STEP_PROBE`, commit `5f46707`) trên `final_m1` mặc định cho thấy xe tuần tra cạn xăng rồi đứng gần như yên nhiều ngày. Ví dụ xe 4 ở ngày 4–7 chỉ đi 3, 3, 3, 0 bước với xăng 10, 6, 2, 2. Tổng bước đi của xe tuần tra giảm từ 238 (ngày 1) xuống 109 (ngày 5). Tanker ngày nào cũng còn đầy xăng.
+
+| Cấu hình | Vai | Daily | TB |
+|---|---|---|---|
+| ×1 ép vai | PPPPPTP | 148, 152, 151 | 150,3 |
+| ×4 | PPPPPTP (tự đổi vai) | 151, 154, 154 | 153 |
+| ×10 | PPTPPPP (tự đổi vai) | 157, 147, 151 | 151,7 |
+
+- Phạt xăng làm đổi vai, giống phạt tắc đường ×4 trước đây. So cùng vai thì ×4 hơn khoảng +2,7, nhưng mới 3 lượt nên chưa chắc.
+- Số ngày-xe đứng yên (dưới 10 bước) không giảm: 7–11, mặc định là 6. Tăng phạt không làm tanker đi cứu xe.
+
+Hướng tiếp: so sánh có hệ thống với solver Akashi (repo công khai `Kyopronitac/procon37-public`). Akashi có chấm xăng cuối ngày theo khoảng cách tới tanker (`terminal_value`), toán tử cứu xe cạn xăng, và lệnh chờ tanker. Theo test của người dùng, Akashi thắng ở map lớn còn HEXUDON thắng ở map trung bình.
