@@ -291,3 +291,26 @@ Phép đo bước đi (`HEXUDON_STEP_PROBE`, commit `5f46707`) trên `final_m1` 
 - Số ngày-xe đứng yên (dưới 10 bước) không giảm: 7–11, mặc định là 6. Tăng phạt không làm tanker đi cứu xe.
 
 Hướng tiếp: so sánh có hệ thống với solver Akashi (repo công khai `Kyopronitac/procon37-public`). Akashi có chấm xăng cuối ngày theo khoảng cách tới tanker (`terminal_value`), toán tử cứu xe cạn xăng, và lệnh chờ tanker. Theo test của người dùng, Akashi thắng ở map lớn còn HEXUDON thắng ở map trung bình.
+
+## Chấm xăng cuối ngày kiểu Akashi (2026-12-04)
+
+Commit worktree `9e361c6`, binary `akterm.exe` `1FA7CCA1…`. Cờ `HEXUDON_AKASHI_TERMINAL` (thêm `_X3` để nhân trọng số thiếu xăng lên 3), lấy ý tưởng từ `terminal_value` trong `planner.rs` của Akashi (`Kyopronitac/procon37-public`). Mỗi xe tuần tra bị phạt theo phần xăng còn thiếu để tới vị trí cuối ngày của tanker, và bị phạt nặng nếu không đủ xăng tới quán khác. Bảng khoảng cách xăng tính một lần cho mỗi bản đồ, mất 47 ms trên 32×32.
+
+`final_m1`, so cùng vai:
+
+| Cấu hình | Vai | Daily | TB |
+|---|---|---|---|
+| ×1 mặc định | PPTPPPP | 151, 151, 150, 150 | 150,5 |
+| Akashi ×3 | PPTPPPP | 156, 157, 153 | 155,3 |
+| ×1 mặc định | PPPPPTP | 148, 152, 151 | 150,3 |
+| Akashi ×3 | PPPPPTP | 143, 151, 147 | 147 |
+| Akashi ×1 | tự chọn / PPPPPTP | 142 ×3 / 143 TB | kém |
+
+**15 bản đồ ×3, Akashi ×3 để tự chọn vai (`ax3`), so với `tb`:**
+
+| Nhóm | Bản đồ (chênh TB) | Tổng |
+|---|---|---|
+| Lớn 24×24, 32×32 | `semi_m1` +3, `semi_m2` +1,7, `semi_m3` +0,3, `semi_m4` +2, `final_m1` +5 (152,7) | **+12, không bản nào giảm** |
+| Nhỏ 16×16 | `r1_m1` 0, `r1_m2` +0,3, `r1_m3` −3, `r1_m4` +1, `r1_m5` +3, `r1_m6` −0,7, `repechage_m1` −2,7, `repechage_m2` −3,7, `repechage_m3` −0,3, `rehearsal` 0 | −5,1 |
+
+Khớp với nhận xét của người dùng: Akashi mạnh ở map lớn, HEXUDON mạnh ở map vừa và nhỏ. Đề xuất bật Akashi ×3 chỉ khi bản đồ rộng từ 24 ô trở lên. Ngưỡng này chọn sau khi đã xem dữ liệu, nên phải kiểm lại trên bản đồ khác (bộ VN, Q-fixtures) trước khi đưa vào bản thi.
