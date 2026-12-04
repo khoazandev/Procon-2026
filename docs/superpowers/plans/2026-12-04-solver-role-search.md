@@ -226,3 +226,37 @@ Commit worktree `4e48768`: `role_rank_key` đổi thành `(unique, daily, -tanke
 - Kết luận: luật hòa không phải đòn bẩy. Lỗi thật nằm ở **rollout xếp sai vị trí tanker**: `PPPPPTP` thực tế 151–154 nhưng bị chấm thấp nhất (152), còn `PPPTPPP`/`PTPPPPP` thực tế 145–147 lại được chấm 161. Luật hòa giữ lại trên nhánh vì không làm hại, nhưng không ghi nhận là cải thiện.
 
 **Hướng tiếp:** tìm vì sao rollout (`roles.rs:1309`, có MC crowd với `players >= 6`) đánh giá sai vị trí tanker. Giả thuyết đầu tiên: rollout giả lập đường đông bằng `p50_stays` trung bình, nên không thấy tắc đường thật quanh từng vị trí tanker. Kiểm tra: so `[role-cand]` của rollout với điểm thật trên các vector đã có ở role oracle, khi bật hoặc tắt `blend_large_crowd`.
+
+## Kết quả rollout tắt trộn đường đông (2026-12-04)
+
+Commit worktree `aa79210`, binary `rolloutprobe.exe` `2256C0CD…`. Thêm ba cờ đo: `HEXUDON_ROLE_ALL_SINGLE` (đưa đủ mọi vị trí 1 tanker vào ứng viên), `HEXUDON_ROLE_NO_BLEND` (tắt trộn mật độ đối thủ từ MC crowd) và `HEXUDON_ROLE_NO_MC`.
+
+**Trên `final_m1`:** rollout ra cùng kết quả ở mọi lượt. Tương quan thứ hạng giữa rollout và trận thật (role oracle) trên 7 vị trí tanker:
+- Rollout mặc định (có trộn): **−0,23**. PPTPPPP, PTPPPPP, PPPTPPP được chấm 161, PPPPTPP 159, trong khi trận thật 137–153.
+- Tắt trộn: **+0,46**. Tắt MC hẳn cho cùng số. Khi tắt trộn, rollout chọn TPPPPPP, được 152, 148, 150 trong trận thật.
+
+**15 bản đồ ×3, `nb` (NO_BLEND + ALL_SINGLE) so với `tb` (luật hòa, không cờ):**
+
+| Bản đồ | tb | nb | Chênh TB |
+|---|---|---|---|
+| `r1_m1` | PPPT 41,41,41 | TPPP 38,38,38 | −3 |
+| `r1_m2` | PPPT 46,46,48 | PPTP 48,48,48 | +1,3 |
+| `r1_m3` | TPPP 43 ×3 | PPTP 43 ×3 | 0 |
+| `r1_m4` | PPPT 42 ×3 | PPTP 41 ×3 | −1 |
+| `r1_m5` | TPPP 40 ×3 | PTPP 42,44,43 | +3 |
+| `r1_m6` | PPTP 43 ×3 | giữ | 0 |
+| `semi_m1` | PPPPT 95,95,96 | PTPPP 92 ×3 | −3,3 |
+| `semi_m2` | PTPPP 97,96,96 | PPPPT 98,94,94 | −1 |
+| `semi_m3` | TPPPP 89 ×3 | PTPPP 91 ×3 | +2 |
+| `semi_m4` | PPPTP 89,93,89 | TPPPP 89,89,90 | −1 |
+| `repechage_m1` | PPTP 55,53,53 | PPPT 53 ×3 | −0,7 |
+| `repechage_m2` | TPPP 50,50,49 | PPPT 49,49,47 | −1,3 |
+| `repechage_m3` | PPTP 53 ×3 | giữ | 0 |
+| `rehearsal` | PPPT 48,49,49 | giữ | 0 |
+| `final_m1` | PPPTPPP 149,148,146 | TPPPPPP 152,148,150 | +2,3 |
+
+Tổng khoảng **−2,7**. Tắt trộn đổi vai ở 12 trên 15 bản đồ, được 4 bản đồ và mất 7. Nó không phải bản sửa chung: trên các bản đồ khác, bước trộn có lúc đúng hơn.
+
+**Kết luận cho nhánh chia vai:** chọn vị trí tanker giữa các vector 1 tanker đáng khoảng ±3 lượt mỗi bản đồ. Cả rollout có trộn lẫn không trộn đều không dự đoán ổn định được điều này. Trận thử thì quá nhiễu và quá chậm cho đường thi. Muốn dùng một luật kết hợp (ví dụ trung bình thứ hạng của hai mode) thì phải kiểm trên bản đồ ngoài 15 bản đồ này, vì chỉ có 15 điểm dữ liệu nên rất dễ khớp quá.
+
+Đề xuất: dừng nhánh chia vai. Giữ luật hòa (`4e48768`) vì không gây hại. Không bật cờ nào trong số này trên đường thi.
