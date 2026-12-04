@@ -497,3 +497,27 @@ day solver itself must improve on these maps. Raw rows: `.bench/20261203-stageA/
   - 24.7 at 0.1 s/day.
   The best vector depends on the rivals: against C013 it differs from the best against the
   default rivals. Match noise of about ±3 makes estimates from three runs unreliable.
+
+## Lookahead and selection experiments against C013 (worktree commit `8023161`)
+
+All runs are interleaved A/B against C013 at 16 threads and 2 s/day, on 15 maps x 3 runs, with the
+oracle role vectors unless the row says `auto`. Values are HEXUDON minus C013, summed over maps.
+
+| Tag | Config | Diff vs C013 | Base in the same batch |
+|---|---|---:|---:|
+| `ab1` | `HEXUDON_CAPPED_FUEL` (0.025 chain per capped fuel unit, from the end-of-day regression) | -2.7 | -0.3 |
+| `ab1` | capped fuel + Akashi terminal x3 | -13.7 | -0.3 |
+| `rs1` | `auto` roles, default allocator | -13.0 | - |
+| `rs1` | `auto` roles, `HEXUDON_ROLE_REAL_SELECT` (8 s, picks vary run to run) | -9.5 | -13.0 |
+| `td1` | `HEXUDON_TWO_DAY` (6 diverse tied end states, real next-day previews, half the day budget) | -8.7 | +4.7 |
+| `j3a` | `HEXUDON_JOINT3` (Tokyo-style J = S0 + 0.7 S1 + 0.49 S2, may trade a chain today) | -14.3 | -5.7 |
+
+- **Noise.** The same base configuration scored -0.3, +4.7 and -5.7 in three batches, so the 15-map
+  sum has a standard deviation of about 5. On final_m1, where `TWO_DAY` is inactive, two identical
+  configurations differed by 5 chains over 3 runs. Per-map differences under about 3 are noise.
+- **Why the lookahead variants lose.** At 2 s/day they take up to half of today's search time, and
+  each preview gets only about 160 ms, so tomorrow's chain estimates are noisy by about 1 chain.
+  Choosing the maximum of noisy estimates picks the luckiest preview, not the best end state.
+  Tokyo's 3-day annealing ran on 77 threads across 3 machines; with one 16-thread machine the same
+  idea does not pay. A second machine dedicated to lookahead would keep today's budget intact.
+- Capped fuel was removed. `TWO_DAY` and `JOINT3` stay in the worktree behind flags, default off.
