@@ -386,3 +386,14 @@ Commit worktree `45039d3`, binary `ndselect.exe` `D1AFFDE4…`, cờ `HEXUDON_NE
 - Hầu như chỉ đổi lời giải ở ngày 1. Có lần đổi được lợi (`semi_m3`), có lần bị hại (`semi_m1`).
 - Trên `final_m1`, cơ chế này không bao giờ đổi lời giải, nên không giúp thu hẹp khoảng cách với Tokyo.
 - Chưa đủ ổn định để bật mặc định. Giữ cờ.
+
+## Lịch tanker tường minh (2026-12-04)
+
+Commit worktree `4939976` và `d413bd7`, binary `tkwin.exe` `3F35EEBD…`, cờ `HEXUDON_TANKER_WINDOWS` (thêm `_BUDGET` để dành 25% thời gian của ngày). Lấy ý tưởng từ biểu diễn của Akashi: tanker có tối đa 4 điểm dừng kèm giờ xuất phát, xe tuần tra chờ tanker rồi đi tiếp.
+
+- Bản đầu tiên chỉ tốn khoảng 6 ms/ngày và không bao giờ được chọn.
+- Cho 25% thời gian: mỗi ngày sinh khoảng 26k–46k ứng viên, trên 90% hợp lệ, nhưng vẫn **không ngày nào được chọn**.
+- Ứng viên tốt nhất có lịch tanker luôn kém lời giải đang dẫn. Daily chênh (itin/incumbent) theo từng ngày: 24/25, 23/23, 20/22, 20/21, 18/20, 17/19, 24/24.
+- `final_m1` được 154, 153, không đổi. Bớt 25% thời gian của tìm kiếm chính cũng không hại gì, khớp với phép đo ngân sách trước đó.
+
+Kết luận: cách giải mã tuyến xe tuần tra theo một lịch tanker cố định kém hơn về cấu trúc so với bộ giải mã hiện có của HEXUDON. Tìm thêm cũng không bù được. Dừng hướng này, giữ cờ mặc định tắt.
