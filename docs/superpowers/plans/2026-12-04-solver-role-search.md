@@ -216,3 +216,13 @@ Mặc định được 149. Như vậy mức 155, 155 đo đêm qua có phần m
 **Hệ quả cho đường thi thật:** ngay cả ở 0,1 s/ngày, một trận thử tốn khoảng 0,7 s, và cần nhiều trận mỗi ứng viên mới vượt được nhiễu. Ngân sách chia vai online ≤ 1,65 s không đủ. Chọn vai bằng trận thử không phải hướng dùng được khi thi.
 
 **Hướng tiếp đề xuất:** sửa lỗi có hệ thống của bộ chia vai thay vì thay nó bằng trận thử. Lỗi rõ nhất là dùng 2 tanker trên `final_m1` (1 tanker tốt hơn khoảng 4–6 lượt theo role oracle). Việc cần làm là tìm vì sao rollout của bộ chia vai đánh giá cao tanker thứ hai. Kiểm bằng nhiều lượt mỗi cấu hình (≥ 3) vì nhiễu trận thật khoảng ±5.
+
+## Kết quả sửa luật hòa của bộ chia vai (2026-12-04)
+
+Commit worktree `4e48768`: `role_rank_key` đổi thành `(unique, daily, -tankers, udons, -idx)`, tức khi daily hòa thì chọn ít tanker trước. Luật này áp dụng cho cả 3 chỗ gọi (772, 1219, 1679), gồm cả đường online. Binary `tiebreak.exe` `3DAE443A…`. Không bật cờ, 15 bản đồ ×3, so với `td-*-default`.
+
+- **Chỉ `final_m1` đổi vai**, từ `PTPPPTP` sang `PPPTPPP`. 14 bản đồ còn lại giữ đúng vector cũ, điểm nằm trong nhiễu.
+- **`final_m1` được 149, 148, 146 (TB 147,7), không hơn mặc định 149.** Kết quả này lẽ ra đoán trước được: role oracle đã đo `PPPTPPP` ≈ 145. Rollout chấm nó 161, cao nhất, nên luật hòa mới chọn đúng một vector 1 tanker kém.
+- Kết luận: luật hòa không phải đòn bẩy. Lỗi thật nằm ở **rollout xếp sai vị trí tanker**: `PPPPPTP` thực tế 151–154 nhưng bị chấm thấp nhất (152), còn `PPPTPPP`/`PTPPPPP` thực tế 145–147 lại được chấm 161. Luật hòa giữ lại trên nhánh vì không làm hại, nhưng không ghi nhận là cải thiện.
+
+**Hướng tiếp:** tìm vì sao rollout (`roles.rs:1309`, có MC crowd với `players >= 6`) đánh giá sai vị trí tanker. Giả thuyết đầu tiên: rollout giả lập đường đông bằng `p50_stays` trung bình, nên không thấy tắc đường thật quanh từng vị trí tanker. Kiểm tra: so `[role-cand]` của rollout với điểm thật trên các vector đã có ở role oracle, khi bật hoặc tắt `blend_large_crowd`.
