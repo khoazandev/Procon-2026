@@ -260,3 +260,17 @@ Tổng khoảng **−2,7**. Tắt trộn đổi vai ở 12 trên 15 bản đồ,
 **Kết luận cho nhánh chia vai:** chọn vị trí tanker giữa các vector 1 tanker đáng khoảng ±3 lượt mỗi bản đồ. Cả rollout có trộn lẫn không trộn đều không dự đoán ổn định được điều này. Trận thử thì quá nhiễu và quá chậm cho đường thi. Muốn dùng một luật kết hợp (ví dụ trung bình thứ hạng của hai mode) thì phải kiểm trên bản đồ ngoài 15 bản đồ này, vì chỉ có 15 điểm dữ liệu nên rất dễ khớp quá.
 
 Đề xuất: dừng nhánh chia vai. Giữ luật hòa (`4e48768`) vì không gây hại. Không bật cờ nào trong số này trên đường thi.
+
+## Phép đo ngân sách solver (2026-12-04)
+
+`tiebreak.exe`, `final_m1`, không cờ, chỉ đổi `--budget` (giây mỗi ngày):
+
+| Ngân sách | Daily | TB |
+|---|---|---|
+| 2 s | 149, 148, 146 | 147,7 |
+| 8 s | 147, 144, 149 | 146,7 |
+| 20 s | 148, 151 | 149,5 |
+
+Tăng thời gian lên 10 lần không làm tăng điểm. Cùng với kết quả day oracle (13 seed cho cùng số lượt loại), có thể kết luận **solver không thiếu thời gian, mà bộ toán tử hoặc mô hình của nó có giới hạn.** Muốn đuổi kịp Tokyo/Akashi (156–159) phải tìm ra cấu trúc lời giải mà solver hiện tại không thể sinh ra, không phải tìm kiếm thêm.
+
+**Bước tiếp:** đo xem mỗi ngày các xe tuần tra dùng 64–96 bước vào việc gì: di chuyển, đứng chờ, nằm trong đường đông hay tắc, thu quán. Mục đích là xác định chỗ lãng phí trước khi viết toán tử mới.
