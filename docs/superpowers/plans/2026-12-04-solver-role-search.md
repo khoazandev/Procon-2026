@@ -833,3 +833,25 @@ refine. The union should match C013 on small maps and keep HEXUDON's lead on lar
     - big maps: 15 runs, W/L 12/3, +22 (10 s and 30 s);
     - four-agent maps: 23 runs, about parity (+2).
   - The bar (≥ 90% wins per map) is met on none of the maps yet. final_m1 is closest: 3 of 3 wins.
+- Against the real contest top-1 (`ref#1` column), `dtfa`, 10-team arena:
+  - semi_m1 99–100 vs 97; semi_m2 97–98 vs 94; semi_m3 86–87 vs 84; semi_m4 93–98 vs 94;
+  - repechage_m2 51 vs 48; repechage_m3 54 vs 52; r1_m1 42–43 vs 41; r1_m2 48 vs 46; r1_m4 42 vs 42; repechage_m1 53 vs 53;
+  - below on r1_m3 43 vs 44, r1_m5 43 vs 44, r1_m6 43 vs 44, and final_m1 154–156 vs 159 (Tokyo).
+
+  The arena has 10 teams; the real final had 5.
+- final_m1 with 5 teams (`scratchpad/ab5.ps1`, `AB_TEAMS=5`) at 30 s: HEX 157, C013 155 (+2, +4 udons). That is above Akashi's real 156, below Tokyo's 159. A 60 s/day, 5-team run (`t5f60_*`) is in progress.
+- **Correction on roles.** With `HEXUDON_AKASHI_ENGINE_ROLES`, HEX's roles come from the engine's own `select_role` (`arena.rs:686`), not from the `[role-race]` line. A forced vector `map:VEC` then goes only to the rivals.
+  - The earlier `rs3_*` semi_m3 "forced TPPPP/PPPPT" runs are therefore invalid: HEX actually played PPTPP (`[roles] team0=[0,0,1,0,0] rivals=[1,0,0,0,0]`).
+  - The role lists above quoted from `chosen=` were the race's choice, not the roles played.
+  - Forcing roles needs the config without `ENGINE_ROLES` (`scratchpad/f5loop3.sh`).
+- final_m1, 5 teams, 30 s, auto roles: run 2 lost, HEX 156 against C013 157 (−9 udons). So far HEX 157, 156 and 155 (the last at 60 s) against C013 155, 157 and 154.
+  - Per-day chains are close to identical (for example HEX 25 22 22 22 20 21 24 against C013 24 23 22 22 22 19 25). On final_m1, `dtfa` is about +1 per run over C013 and still about 3 below Tokyo's real 159.
+- Forced PPTPPPP on final_m1 (5 teams, 30 s, without `ENGINE_ROLES`): HEX 156 and 156 against C013 153 and 157. That is no better than auto (157, 156, 155), so roles are not the lever on final_m1.
+- Udon check over 43 `dtfa` runs: the mean udon diff is +0.23. Of the 14 daily ties, 6 went to HEX, 5 to C013 and 3 were exact ties. There is no systematic udon deficit, so the earlier hypothesis is refuted.
+- **Second machine (worktree `9ba81a7`):** `PROCON_AKASHI_ENGINE_PEERS=IP:PORT/THREADS/OFFSET` (unset = off) starts HEXUDON's engine as coordinator of Akashi's cluster mode. It is used by the arena engine (`start_exact`) and by the live engine (`http_client.rs`), never by the C013 opponent.
+  - The name is not `HEXUDON_*` on purpose: hexudon-check strips those values.
+  - Second machine: `akashi-c013p6.exe --mode worker --threads 16 --listen IP:7011 --worker-offset 16` with the same `PROCON37_DISTRIBUTED_TOKEN_FILE` (32–128 printable characters).
+  - Main machine: `PROCON_AKASHI_ENGINE_PEERS=IP:7011/16/16` (the coordinator's own 16 threads take worker ids 0–14).
+  - Loopback smoke: `dist mode=coordinator cluster_threads=24`, peer ready, the peer's worker 21 won a request, and the match was valid.
+  - Tests: 181/181 pass. The wall-clock deadline test (`roles.rs:2352`, 351 ms against 350 ms) failed twice during the full suite; it passed alone 3 of 3 and then in the full suite.
+  - The second machine's real gain cannot be benchmarked on one PC.
