@@ -544,3 +544,292 @@ oracle role vectors unless the row says `auto`. Values are HEXUDON minus C013, s
 | `jp2` | +2.7 | +7.7 |
 
   About +10 over base on average. HEXUDON's own total rose from 989-993 to 997-998.
+
+### Third batch and add-ons (`jp3`, worktree `bb865ce`)
+
+| Config | HEX | C013 | Diff | W/L |
+|---|---:|---:|---:|---:|
+| Joint partition | 992.0 | 992.0 | +0.0 | 13/22 |
+| + `JOINT_RETAIN_PATROL` | 991.3 | 990.0 | +1.3 | 13/21 |
+| + `AKASHI_TERMINAL` | 989.7 | 992.7 | -3.0 | 13/22 |
+
+- Over three batches the joint partition averages +4.9 against C013, but HEXUDON loses more matches
+  than it wins (13/22): it loses small maps by about a chain and wins semi_m3/semi_m4 by 2-6.
+  Neither add-on helps beyond noise; both stay off.
+- C013's own role choices differ from our oracle vectors on the maps HEXUDON loses: r1_m1 PPPT
+  (21/21 runs; ours PPTP), r1_m6 PPPT (ours PTPP), r1_m3 PPTP (ours PTPP), repechage_m3 PTPP
+  (ours PPTP). The oracle vectors were measured before the joint partition, so they are being
+  re-swept with it on (tag `rs1`).
+- Role re-sweep with the joint partition (`rs1`, 10 four-agent maps x 4 single-tanker vectors x 3
+  runs): the best vector beats the current oracle vector by at most 0.3-0.7 chains (repechage_m1
+  PPPT 53.0 vs TPPP 52.3, repechage_m2 PPTP 50.0 vs 49.7), which is within noise. On r1_m1 every
+  vector scores 39.3-40.7 against C013's 41-42. The remaining loss is not the role choice.
+- Next probe (`b4x`): HEXUDON at 4 s/day against C013 at 2 s/day, as a stand-in for HEXUDON using
+  the second contest machine. If double compute does not close the small-map gap, it is structural.
+- `b4x` was meant to be HEXUDON 4 s vs C013 2 s, but `hexudon-check timed` strips `HEXUDON_*`
+  variables, so C013 also ran at 4 s. The accidental result: **at 4 s each, C013 998.3 vs HEXUDON
+  990.7 (-7.7, W/L 7/23)**. C013 gains about +6 from double time; HEXUDON gains nothing (990.7 vs
+  992-998 at 2 s). HEXUDON's search plateaus while C013's keeps improving. The variable is now
+  `PROCON_AKASHI_BUDGET_MS`; the intended run is tag `b4y`.
+- `b4y` (HEXUDON 4 s vs C013 2 s, joint partition): HEXUDON 991.0 vs C013 991.7, -0.7, W/L 14/18.
+  Doubling HEXUDON's search time gains nothing, so a second machine running the same search is
+  useless. C013's gain at 4 s matches its `plan_with_rollout`, which needs at least 3.5 s.
+- Since extra search time is free, the second machine should evaluate tomorrow instead. The 2 s
+  lost to previews was why `TWO_DAY` and `JOINT3` failed. Tag `la4` reruns both at 4 s (2 s today
+  + 2 s lookahead) against C013 at 2 s, as a model of the two-machine setup.
+- `la4` (4 s = 2 s today + 2 s lookahead, vs C013 at 2 s): `TWO_DAY` -4.0 (W/L 11/19), `JOINT3`
+  -14.3 (9/25). Both still lose with free lookahead time. The `[two-day]` logs show why: about six
+  sequential previews of about 300 ms each, through `solve_day_core` only, which predict 7-8
+  next-day chains where the real solver gets 8-9. The preview is too weak to rank end states.
+- C013's rollout (`plan_with_rollout`, active at 3.5 s or more, which is why it gains at 4 s)
+  instead plans tomorrow with its full planner under two traffic scenarios and scores
+  today + 0.75 x worst tomorrow. Each of its 16 workers has a different reserve weight, so the
+  candidates differ. `HEXUDON_TWO_DAY_FULL` (Codex, in progress) reimplements that idea: parallel
+  full-pipeline previews of 4 candidates, a pessimistic second scenario, and the same selection.
+
+## Full-planner rollout, `HEXUDON_TWO_DAY_FULL` (worktree `81adcce`)
+
+- Four end states (the incumbent, two tied alternatives, and the best one that gives up a chain
+  today) are previewed in parallel with the full day planner, under the forecast and a pessimistic
+  traffic scenario. The pick maximizes 4 x today + 3 x worst tomorrow (Akashi C013's rollout).
+- `tdf1` (HEXUDON 4 s, C013 2 s, 15 maps x 3): **HEXUDON 998.0**, against 991.0 without the
+  rollout at the same 4 s (`b4y`). C013 scored 996.7 in this batch, so the difference is +1.3
+  (W/L 12/24). The gain is on large maps (final_m1 +3.7, semi_m3 +5.3); small maps still trail.
+- The previews are now accurate. For the incumbent, the preview matched the realized next day in
+  91 of 198 days, was 1 over in 70 and 1 under in 14. The rollout switched end states on 31 of
+  198 days.
+- Replication in progress (`tdf2`): rollout, plain 4 s, and rollout + Akashi portfolio for
+  candidate diversity.
+- `tdf2` (2 runs per map): rollout 993.0 (-4.5), plain 4 s 992.5 (-3.5), rollout + Akashi
+  portfolio 991.5 (-3.0). The 998 in `tdf1` was noise; the rollout alone gains nothing overall.
+- Day-2 witnesses (`d2w`, same roles as C013). HEXUDON's day 1 is deterministic.
+  - repechage_m3 PTPP: the rollout picked a candidate forecast at 12. Day 2 went from 10 to 11-12,
+    and the map from 52 to 53-55.
+  - r1_m1 PPPT: day 1 always ends with a patrol at 4 fuel and the tanker far away, and day 2 always
+    gets 7, against C013's 8. C013's day-1 end states park the tanker next to the patrols. All four
+    rollout candidates were near-copies of the incumbent (forecast tomorrow 8, 8, 6, 8).
+- The rollout fixes end states only when a better candidate exists. Next,
+  `HEXUDON_TWO_DAY_DIVERSE` (Codex) re-solves today under alternative tanker-shortfall terminals,
+  as C013's reserve-weight portfolio does, to feed the rollout varied candidates.
+- `tdd1` (2 runs per map): rollout **999.5 vs C013 994.5 (+5.0)**; rollout + `TWO_DAY_DIVERSE`
+  991.5 vs 998.0 (-6.5). The reserve-weight re-solves never produced a C013-like r1_m1 end state
+  (best: patrol at 21 with 5 fuel, against C013's 11-17), and they cut the preview time. DIVERSE is
+  rejected. Pooled over `tdf1`, `tdf2` and `tdd1`, the rollout is about +0.6 against C013, with
+  HEXUDON totals of 998, 993 and 999.5.
+
+## Solver audit and traffic forecast (user's Codex, worktree `.bench/20261203-audit`)
+
+- `AUDIT.md`: no scoring, simulator, role-index or day-index bug. Given C013's day-1 r1_m1 plan,
+  HEXUDON's scorer ranks it above its own and keeps it, so the gap comes from candidate generation.
+  The internal simulator matched the arena on all 15 checked days.
+- `FORECAST.md`: HEXUDON's next-day road forecast is right on only 37% of road cells, worse than
+  carrying today's status (56%). `HEXUDON_FORECAST_V2` (own stays plus 0.75 x busy x players x
+  (1 + today's status)) reaches 59%, and under-forecasts fall from 39% to 27%. Even so, no
+  previewed plan replays exactly on the realized roads, so previews only rank end states.
+- V2 was ported into stageA (`solver/road_forecast.rs`; 173 + 6 tests pass). Tag `tdv1` compares the
+  rollout with and without it.
+- `tdv1` (2 runs per map): rollout **1001.5 vs C013 996.5 (+5.0)**; rollout + `FORECAST_V2` 997.5 vs
+  990.5 (+7.0). V2 shows no clear gain on HEXUDON's own total, so it stays off (code kept,
+  `104d1f6`). Over four batches the rollout averages about +1.7 against C013 at 2 s, with HEXUDON
+  totals of 998, 993, 999.5 and 1001.5.
+- Tick trace on r1_m1 PPPT day 1 (`HEXUDON_ARENA_TICK_DUMP`): C013's tanker escorts patrol 2 for
+  7 ticks at 40 fuel, so it ends at 17 fuel. HEXUDON escorts patrol 1 instead and refuels patrol 2
+  only once, at tick 11, so it ends at 4. HEXUDON has the escort move; it allocates the tanker
+  differently. In this run C013 also scored 7 on day 2.
+- Next (`eq4`): equal time, HEXUDON rollout at 4 s against C013 at 4 s, where C013's own rollout
+  is active.
+- **`eq4`, equal time (both at 4 s): HEXUDON rollout 999.0 vs C013 1006.3, -7.3, W/L 8/28.**
+  C013 gains about +12 from 2 s to 4 s; HEXUDON's rollout gains about +6. The earlier +1.7 relied
+  on C013 getting half the time. At equal time C013 is still ahead.
+- The likely difference is in the rollout's structure. C013 runs 16 independent workers, each
+  planning the whole day single-threaded with its own reserve weight and then previewing tomorrow
+  with its own full planner. That gives 16 genuinely different candidates, each with a full-strength
+  preview. HEXUDON's rollout has 4 candidates, mostly near-copies of one 16-thread search. Next
+  check (`th2`): if HEXUDON at 2 threads is nearly as strong as at 16, an 8 x 2-thread portfolio
+  of independent solves plus previews is affordable.
+- `th2` (HEXUDON at 2 threads, 2 s, vs C013 at 2 s): HEXUDON 985.0 vs 991.5. Against about 995 at
+  16 threads, most of the loss is on final_m1 (-6); 16x16 maps lose little. A portfolio of
+  independent small-thread solves is therefore affordable on small maps.
+  `HEXUDON_PORTFOLIO_ROLLOUT` (Codex, in progress) implements C013's structure: W independent
+  full-day solves with distinct seeds and reserve weights, each previewed tomorrow, picked by
+  4 x today + 3 x worst tomorrow. It applies to maps with at most 16 shops.
+- `pfr1`, stopped at half (4 s vs C013 4 s, 1 run per map): rollout 995.5 vs 999.5;
+  rollout + `PORTFOLIO_ROLLOUT` 989.0 vs 1005.0 (semi maps -4, -4, -7). Rejected.
+
+## C013 structure and the dual-engine plan
+
+Read for ideas only; Akashi's code has no license.
+- **Representation.** The tanker follows 4 stops, each with a departure time. Each patrol is a
+  token list: visit a shop, or meet the tanker at stop k on its arrival or before its departure.
+  Each leg can use alternative path modes.
+- **Decoder.** A patrol is refuelled whenever it shares a cell with the tanker, so escorts emerge
+  on their own. A patrol short of fuel waits for the tanker. Per-patrol decodes are memoised.
+- **Search.** Simulated annealing with about 12 reheating cycles, millions of moves: insert,
+  remove, replace, swap, reverse, move segments or tails between 2-3 patrols, move or retime stops,
+  and insert a meeting where the patrol is at time t.
+- **Objective.** 1500 x chains + 20 x udons - 0.12 x completion time, plus the reserve and
+  mobility terminal.
+
+The audit showed HEXUDON's scorer prefers C013-style end states but HEXUDON never generates them.
+`HEXUDON_HUB_ENGINE` (Codex, in progress) is a from-scratch reimplementation of these ideas. It runs
+beside HEXUDON's solve each day and feeds strict-valid plans into HEXUDON's final candidate
+selection (and the rollout shortlist). HEXUDON's scorer picks, and polish and joint partition can
+refine. The union should match C013 on small maps and keep HEXUDON's lead on large ones.
+
+### Full Akashi repository (cloned to `.bench/akashi-full/repo`, about 228k lines; read for ideas only)
+
+- Contest solvers, per `solver/docs/algorithm.md`: C013 for 16x16 games and D0
+  (`solver/distributed`) otherwise. Their `planner.rs` files differ by about 80 statements.
+  Candidates c006-c012, c014, c015 and the GPU c009 were not adopted.
+- Parts of the solver not covered above:
+  - Rebuilds alongside SA: partial destroy-and-repair of 1-2 patrols; a beam (width 32, depth 20)
+    that rebuilds 1-2 routes from empty; a rebuild that serves low-fuel patrols first; and a fleet
+    beam that fixes the tanker schedule, generates 96-wide per-patrol route sets and picks the
+    combination with a beam of width 192.
+  - Six path modes as edge costs: 100t+3f, 100t+100f, 10t+100f, and shop-preferring variants.
+    Every passable cell is a candidate stop on small maps.
+  - Traffic forecast: 0.5 x own stays + 0.05 x a rival shortest-path-tree estimate + 0.25 x the
+    observed status prior.
+  - Cross-PC elite sharing every 500 ms.
+- **Contest conditions:** 60 s per day, with answers streamed at seconds 5-57, about 55 s of
+  search on 77 threads. Our 2-4 s, 16-thread benchmarks understate C013's time scaling, so
+  candidates must now also be checked at 10 s per day.
+
+### 2026-12-05: HUB_ENGINE (worktree ea33d69) and full Akashi survey
+
+- `AKASHI-SURVEY.md` (worktree) surveys the whole Akashi repo. Top gaps: coverage repair, endpoint frontiers, a parallel real role race (C013 races every single-tanker vector with day 1 + day 2 previews), a demand-driven tanker schedule, and reversed warm starts.
+- `HEXUDON_HUB_ENGINE` is a C013-style second planner on half the threads, with strict-replayed finalists fed into HEX ranking. Idea from Akashi C013, written from scratch.
+- A/B `hub1` (15 maps × 3, both at 2 s, oracle roles): tdf +5.0 vs C013 (1000.7 vs 995.7); tdf+hub −2.7 (995.7 vs 998.3). Rejected at 2 s, since giving half the threads to the hub weakens HEX's own search. May be retried at 10 s.
+- Next: `HEXUDON_ROLE_RACE`, a parallel single-tanker role race in 4.5 s targeting the −13 auto-role loss.
+
+### 2026-12-05: role race and the C013 engine inside HEX
+
+- `race1` (auto roles, 15 maps × 3, vs C013 at 2 s): base −7.7, `HEXUDON_ROLE_RACE` −3.7. The race helped semi_m4 (+8) and r1_m3 (+5), but its picks flipped between runs on 4-agent maps (race scores within a few udons).
+- `HEXUDON_ROLE_RACE_MARGIN` (worktree `53f608f`) keeps the allocator pick unless the race leads by ≥1 daily chain (day1 + 0.75 × day2). Over `marg1`, margin +1.7 vs base −2.0. The gains came from the maps where the pick changed (semi_m4 +11, r1_m5 +4). On final_m1, base +6.3 vs marg −1.0 with identical roles, which is noise.
+- The user allowed porting Akashi's code. `HEXUDON_AKASHI_ENGINE` runs C013 (procon37-public) as team 0's day planner on single-tanker days. `_HYBRID` gives C013 70% of the day, and HEX ranks and refines its plan in the remaining 30%. `_ROLES` takes C013's role selection.
+- Smoke on r1_m1 PPTP: the C013 engine also gets 8 on day 1 versus C013 PPPT's 9. The oracle roles are oracle for HEX's solver, not for C013's. A/B `eng1` (auto + engine roles) is running.
+- `eng1` (auto + engine roles, 15 maps × 3): pure engine −6.7 (≈0 on the 10 four-agent maps, which is a mirror; it loses on the big maps where HEX is stronger). Hybrid −10.7 (splitting the time hurts both).
+- C013+ is the same C013 source rebuilt with fat LTO, one codegen unit and native CPU. `plus1` (10 four-agent maps × 3, C013+ engine vs C013): +0.7, W/L 9/7, so it stays at parity. On these maps both engines reach 39–55 of a ceiling of 50/60; neither does better per day.
+- Running `best1`: the C013+ engine on ≤4-agent maps, and HEX (tdf + role race margin) on the big maps.
+- `best1` (C013+ engine on ≤4-agent maps, HEX tdf + role race margin on the others; 15 × 3): −1.0 vs C013, W/L 10/20. semi_m4 +4.0 and semi_m3 +1.3; the 4-agent maps are 0 to −2.
+- Found in C013's source: `plan_with_rollout` only previews tomorrow when the worker limit is ≥3500 ms, so at our 2 s benchmark C013 never previews. This explains why C013 gains so much with more time.
+- C013++ (`.bench/akashi-c013plus`, env knobs `PROCON_C013_ROLLOUT_MIN_MS`, `PROCON_C013_FIRST_PCT` and `PROCON_C013_ROLLOUT_LEFT_MS`; defaults unchanged). `pp1` with rollout at 2 s (1500/60/500): −1.3, W/L 10/11, no gain. On the 4-agent maps both C013 builds are saturated at 2 s.
+- Next: `t10` at 10 s/day on both sides (HEX marg and best, 15 × 1).
+- `t10` (10 s/day on both sides, 15 × 1, auto roles): `marg` −5.0 (W/L 4/4; final_m1 −5, r1_m1 −3, r1_m3 −2); `best` −1.0 (W/L 3/6; final_m1, r1_m6, semi_m1 and semi_m2 at −2; semi_m3 +4, semi_m4 +3). HEX alone gains less from extra time than C013, whose tomorrow rollout starts at 10 s. With the C013+ engine on the 4-agent maps HEX holds parity. The remaining loss is on the big maps, where the engine is off.
+- Next: the engine on all maps at 10 s (drop `_SMALL`), on the five 5–7-agent maps × 2.
+- `t10big` and `t10s` (10 s/day, 5 big maps, run map by map with early stop): `eall` (engine on all maps, i.e. `best` without `_SMALL`) round 1 +2 (final_m1 −1, semi_m1 +2, semi_m2 +1, semi_m3 +1, semi_m4 −1) and round 2 +8 (final_m1 +6, semi_m1 −5, semi_m2 +3, semi_m3 0, semi_m4 +4). Total +10 over 10 matches, W/L 6/3. `best` was −5 in round 1. On semi_m1 the roles were the same in both rounds (PPPTP), so its +2/−5 swing is noise. Estimated full 15 maps at 10 s: about +3 per run (the 4-agent maps were −2 in `t10`). `eall` is the new lead config.
+- Next: improve on the 4-agent maps, where the engine mirrors C013, with the hybrid at 10 s (C013+ 70%, HEX refine 30%). Early stop on r1_m6, repechage_m2, repechage_m3, r1_m1, r1_m3.
+- Hybrid at 10 s on 4-agent maps (map by map with early stop): 0, +2, +1, −1, −1, +1, −3, total −1 over 7 maps. That is parity, so it stopped.
+- C013++ 3-day rollout (`PROCON_C013_THREE_DAY=1`, `PROCON_C013_FIRST_PCT=50`; Tokyo KOSEN weights 100:70:49; binary `bin/akashi-c013p3.exe`). The fix that made it run every day: replay tomorrow's plan under its forecast traffic (`play_day_with_traffic`). Without it, 95% of the previews failed with fuel or day-end errors. `t10p3` (4-agent maps, 10 s): r1_m4 0, r1_m6 +1, repechage_m2 0, repechage_m3 0, cumulative +1. The user paused the run after 4 maps; resume with repechage_m3's successors (r1_m1, r1_m3, r1_m2, r1_m5, rehearsal, repechage_m1, BASE=1).
+- `t10p3` continued (the user was gaming, so noisier): r1_m1 −1, r1_m3 +1, r1_m2 +2, r1_m5 0, rehearsal 0. Over 9 four-agent maps the cumulative is +3, with only one map lost. repechage_m1 has not run (paused on user request). Next: 3-day on the 5 big maps (`eall` + p3 engine) vs the `eall` baseline of +10.
+- Code only (the user was gaming, no benchmarks):
+  - Worktree `7923233` adds `HEXUDON_LIVE_ENGINE`: the C013 engine also plays live matches. It picks the roles inside the role window, plans single-tanker days with the full soft budget, keeps HEX's seed as the first submission, falls back to HEX on strict-replay failure, and drops the engine after an engine error. Tests: the akashi and http_client tests pass. The flag is off by default.
+  - Worktree `35727fa` adds `PROCON_AKASHI_SELECT_MS`, which caps both C013 role searches to a live-like window.
+  - C013++ knobs (`bin/akashi-c013p4.exe`): `PROCON_C013_W1/W2` (3-day weights), `PROCON_C013_P1_PCT` (tomorrow's share of the preview time), `PROCON_C013_THREE_ROBUST` (both traffic scenarios for tomorrow, worst counts), `PROCON_C013_SELECT_THREE` (3-day role selection), `PROCON_C013_SELECT_ROLLOUT_MIN_MS`, `PROCON_C013_SELECT_FIRST_PCT`. Fix: the day+2 preview now counts tomorrow's brands as already collected.
+  - Pending measurement: `scratchpad/variants.sh` runs p3, robust, sel3, whi, wlo, p1hi and two, each map by map with early stop, at 10 s and select 4.5 s.
+- Code only, round 2 (still no build; the source needs `bin/akashi-c013p5.exe`):
+  - Valuation bug found in Akashi's C013 rollout. On day 0, today's raw value omits the 100000 first-time-brand bonus, but tomorrow's value includes it. Deferring each brand to tomorrow therefore scored +75000 (+70000 with 3-day). The rollout favoured today-plans that collect fewer brands, which loses daily brands: a brand collected today counts again as a daily brand tomorrow. Stocks are per team and reset daily (`engine.rs` `play_day`), so the opponent cannot take them. `PROCON_C013_DAY0_BRAND=1` counts day 0's brands in today's value. The C013 opponent keeps the bug.
+  - `PROCON_C013_SELECT_BRAND=1`: role selection scores first-time brands across the rollout days. Before, it masked them (`seen_brands=MAX`), so roles ignored whether the unique brands were reachable, even though unique brands are the first score criterion.
+  - Tuning knobs:
+    - `PROCON_C013_TF_OWN/TF_OTHER/TF_PRIOR`: traffic forecast weights, defaults 0.5/0.05/0.25.
+    - `PROCON_C013_RESERVE_SCALE`: worker reserve weights.
+    - `PROCON_C013_TEMP_MUL`: worker temperatures.
+    - `PROCON_C013_W_LAST`: 2-day weight, default 0.75.
+  - All knobs default to the old behaviour.
+  - `scratchpad/variants.sh` is now a tournament: every surviving variant plays the same map, then the next map, and drops when its cumulative goes negative. There are 16 variants: d0b, selb, selb3, p3, robust, sel3, whi, wlo, p1hi, tfo, tfown, rs6, tm8, wl7, two_d0b, two.
+  - Review findings:
+    - In 3-day mode, a worker whose day+2 preview failed fell back to the 2-day value (0.75 × canonical1). That is a different scale from 0.7 × raw1 + 0.49 × v2, so the pick across workers mixed scales. `PROCON_C013_THREE_STRICT=1` scores a failed day+2 as 0 (variant `strict`).
+    - The score is lexicographic (unique, daily_sum, udons; `arena.rs`). The tie-break is the summed time of each day's last valid answer (QA A56).
+    - C013's `coverage_guard` (≥20 s) and `fleet_pool` (≥10 s per call) never run at 10 s/day. At 60 s/day the contest uses them, so the 10 s benchmark does not cover that path.
+    - Live engine: if HEX's plan is executed instead of the engine's, the engine replays a waiting plan, so its `seen_brands` misses that day's brands. That is rare: it happens only on submission failure.
+- Traffic forecast research (code only):
+  - The real road status is per-team flow: all teams' stays over the last two days divided by the number of teams (`sim.rs` `compute_road_state`).
+  - C013 forecasts it as 0.5 × our own two-day stays + 0.05 × a diffuse opponent tree + 0.25 × a prior from the observed status. In a mirror match the opponent drives routes like ours, so the true flow is close to our own two-day stays and the forecast runs low.
+  - `PROCON_C013_TF_AUTO=1` scores 8 weight sets (`TF_GRID`, Akashi's first). For each, it checks how well yesterday's inputs predict today's observed roads. Errors are summed over days, and the best set is used. Log line: `p0 tf_auto`.
+  - New variants: `tfa` (auto) and `tfm` (mirror: own stays only, weight 1.0).
+  - Rejected without code: the answer-time tie-break (QA A56). Winning a tie would mean submitting early and giving up search time. Exact score ties are rare.
+  - Arena context: `bench-jp --teams 10` runs HEX (team 0), C013 (team 1) and 8 crowd teams. The crowd plans with `seed_day_fast` (Blitz, Balanced and Eco styles in turn) and serves only as traffic. Road flow = all 10 teams' two-day stays / 10. The real final_m1 match had 5 teams. C013's fixed 0.5 own weight suits neither a 1v1 nor a crowd, so `TF_GRID` now has 12 entries, from 1v1-mirror weights (1.0 own) down to crowd weights (0.1 own, 0.5 prior). The calibration picks among them each day.
+- Unique brands never decide a match. Across 2466 logged HEX-vs-C013 matches the two teams' unique counts were always equal, and HEX missed a full set in only 3 of 4361 arena rows (all on semi_m3). The ranking therefore comes down to daily_sum, which is what `abagg.py` already compares.
+  - Consequence: the 100000 first-time-brand terms in the rollout only move brands between days. Akashi's version rewards deferral by 75000 per brand. `DAY0_BRAND` turns that into a 25000-per-brand reward for collecting early, still a bias.
+  - `PROCON_C013_ROLLOUT_NEUTRAL=1` previews with `seen_brands=MAX`, the way Akashi's role previews already do, so the preview values count only daily brands, udons and terminal state. Today's real search keeps the bonus as a safety net. Variants `neu` (3-day) and `two_neu` (2-day) run first in the tournament.
+  - `SELECT_BRAND` is probably harmful for the same reason. It stays as a variant only so the tournament can confirm that.
+- Measurement bug: `abagg.py` compared daily brands only, but the ranking breaks daily ties by udons. In mirror matches the daily sums often tie: 5 of p3's 9 maps tied. `abagg.py` now adds udon diff / 1000 to `diff` (never outweighing one daily brand) and counts W/L on (daily, udons). Backup: `abagg.py.bak`.
+  - Rescored p3 (`t10p3`, 9 four-agent maps): W/L/T = 3/3/3, not the "+3" reported earlier. repechage_m2 (−3 udons) and r1_m5 (−1 udon) were losses. Udons over the 9 maps: −11.
+  - Udons were short across the board: hybrid −28, `best` −40, `marg` −91 at `t10` (15 maps), `eall` −4 on the big maps. When daily brands tie, the udon shortfall decides.
+  - `PROCON_C013_UDON_W` (default 20; tomorrow's preview uses 60%) sets the udon value at all 8 sites: evaluator, beam, fleet pool, bounds and raw. It is cached in a `OnceLock` for the inner loops. New variants: `two_u30` (2-day, udon 30), `u30` (3-day, udon 30) and `f67` (3-day with C013's 67% of the time for today, because the 50% split may cost udons).
+- Arena engine fix (worktree, not built): `plan_day` sent `previousAccepted=true` every day. In HYBRID mode HEX refines the engine's plan, so the engine replayed a plan that never ran and got its brands and stays wrong. The arena now sends whether the executed plan equals the engine's plan. `eall` is unchanged: delegation succeeded on 865 of 865 days.
+- Tournament round 1 (`tv_*`, `bin/akashi-c013p5.exe`, 10 s/day, select 4.5 s, one match per map; a variant drops when its cumulative diff, daily brands plus udon tie-break, turns negative):
+
+  | Variant | Dropped at | Cumulative |
+  |---|---|---|
+  | `u30` | r1_m4 | −0.002 |
+  | `f67` | r1_m4 | −1.994 |
+  | `strict` | r1_m4 | −1.003 |
+  | `two_u30` | r1_m6 | −0.004 |
+  | `neu` | repechage_m2 | −1.001 |
+  | `two_neu` | r1_m3 | −0.996 |
+  | `tfa` | repechage_m1 | −0.007 |
+
+  - `tfa` was +3 after the first map. Its calibration picked the weights (0.25, 0.05, 0.25) and made 134 errors against Akashi's 164.
+  - Survivor `d0b` (3-day + `DAY0_BRAND`): +4.010 over all 15 maps, W/L/T 6/5/4. Four-agent maps +1.018. Big maps: final_m1 +7, semi_m1 −1, semi_m2 −0.002, semi_m3 −4, semi_m4 +1. Single runs, so the noise is large.
+- Round 2 (`t2_*`, `bin/akashi-c013p6.exe`, which adds a finer `TF_GRID`): 8 variants built on `d0b` (d0b, dtfa, drob, dwhi, dwlo, dsel3, drs6, two_d0b). Script: `scratchpad/variants2.sh` with `PFX=t2`.
+- Round 2 result (`t2_*`, p6): survivor **`dtfa`** (3-day + `DAY0_BRAND` + `TF_AUTO`) at **+11.017 over 15 maps, W/L/T 12/2/1**.
+  - Per map: r1_m4 +2, r1_m6 +0.001, repechage_m2 −1, repechage_m3 +1, r1_m1 −0.009, r1_m3 +0.001, r1_m2 +1, r1_m5 +1, rehearsal 0, repechage_m1 +0.001, final_m1 +2, semi_m1 +1, semi_m2 +3, semi_m3 +1, semi_m4 +0.003.
+  - Dropped, with the map that dropped them:
+
+    | Variant | Map | Cumulative |
+    |---|---|---|
+    | `d0b` | r1_m4 | −0.001 |
+    | `dwlo` | r1_m4 | |
+    | `dsel3` | r1_m4 | −2 |
+    | `drs6` | repechage_m2 | |
+    | `drob` | r1_m1 | |
+    | `dwhi` | final_m1 | −3 on that map |
+    | `two_d0b` | final_m1 | −4 on that map |
+
+  - The 2-day variants and the day-weight changes collapse on the big maps.
+  - Noise: `d0b` won r1_m4 by +2 in round 1 but lost it on udons in round 2, and single-run elimination can drop a good variant. `dtfa` therefore needs a confirmation pass.
+- Round 3 (`t3_*`, `scratchpad/variants3.sh`): `dtfa` re-run (confirmation) plus 7 variants on it: FIRST_PCT 60 and 40, UDON_W 25, TEMP_MUL 0.8 and 1.2, RESERVE_SCALE 1.3, P1_PCT 60.
+- Round 3 (`t3_*`): all 8 dropped. r1_m4 dropped 5 of them: the `dtfa` re-run −1, `df60` −3, `df40` −0.001, `dtm12` −1, `drs13` −1. `du25` dropped at r1_m2. `dtm8` reached final_m1 at +2.996 and lost −7 there. `dp160` lost −1 on final_m1 (final cumulative −0.008).
+  - Noise dominates single runs. On final_m1 HEX always picks PPTPPPP, but C013's own role choice varies (PTPPPPP, TPPPPPP, PPPPPTP, PPTPPPP, PPPPTPP) and its daily ranges 149–157. Across runs, HEX's final_m1 diff was +7, +2, −3, −4, −7.
+  - One run per map cannot separate knob tweaks worth ±1. The knob tweaks (temperature, reserve, P1 share, udon weight, first share) are shelved. `dtfa` stays the lead. It gets a confirmation pass (`c1_*`, big maps first), and its evidence is pooled across runs.
+- Pooled `dtfa` evidence (rounds 2 and 3 plus the `c1_*` confirmation pass, 31 runs): **+16.0 total, W/L/T 19/10/2**.
+  - Big maps, 10 runs: +13.0, W/L 7/3. final_m1 +2 and +3; semi_m1 +1 and +3; semi_m2 +3 and +2; semi_m3 +1 and −2; semi_m4 +0.003 and −0.006.
+  - Four-agent maps, 21 runs: +3.0, W/L/T 12/7/2. That is close to parity, as expected for a mirror of C013.
+  - 5 of the 10 losses were on udons alone, with daily brands tied: r1_m1 twice, r1_m3, repechage_m3, semi_m4.
+- Round 4 (`t4_*`, `bin/akashi-c013p7.exe`): `PROCON_C013_FUTURE_QUANT=Q` rounds each worker's preview term (tomorrow plus day+2) to multiples of Q before the pool compares workers.
+  - Hypothesis: the previews carry noise worth thousands of points and swamp today's udon differences (20 each), so the pool picks the luckiest preview rather than the best today. With quantization, workers whose futures agree to within about one brand are ranked by today's brands, then udons.
+  - Variants `dq15` (Q=1500) and `dq30` (Q=3000), both built on `dtfa`. Maps run in this order: the udon-loss maps first (r1_m1, r1_m3, repechage_m3), then the rest. Backup: `.bench/planner.rs.bak-pre-quant`.
+- Round 4 result: rejected. `dq30` lost −1 daily brand on r1_m1. `dq15` won r1_m1 by +3 udons, then lost −2 on r1_m3. Quantizing the previews loses tomorrow's information faster than it recovers today's udons. The code was removed by restoring `planner.rs` from `.bench/planner.rs.bak-pre-quant`; `bin/akashi-c013p7.exe` is unused.
+- Daily ceiling check (`c1_dtfa_*`): the four-agent maps reach 84–98% of brands × days (r1_m4 84%, rehearsal 98%) and semi_m3 only 79.6%, so they are not saturated. Role choice under the engine: HEX and C013 agree on 7 of 15 maps. The 03/12 oracle vectors were measured for HEX's own solver, not for the engine (entry above), so mismatches with them are not evidence of an error.
+- semi_m3 tanker position under `dtfa` (`rs3_*`, one run each):
+
+  | Roles | HEX | C013 | Diff |
+  |---|---|---|---|
+  | TPPPP (forced) | 89 | 89 | −1 udon |
+  | PPPPT (forced) | 88 | 87 | +1 |
+  | PPTPP (auto) | 86, 87 | 88, 86 | −2, +1 |
+
+  - The role race scores PPPPT highest (175244 against 175176), but `ROLE_RACE_MARGIN` keeps PPTPP. Suggestive only, since C013 itself ranges 86–89 on this map.
+- 30 s/day check (`s30_*`, `scratchpad/variants30.sh`): `dtfa` against C013 on the big maps, to see whether the 3-day edge holds as the budget moves toward the contest's 60 s.
+- **30 s/day, big maps (`s30_*`): `dtfa` won all 5**, total +9.0.
+
+  | Map | HEX | C013 | Diff | Udons |
+  |---|---|---|---|---|
+  | final_m1 | 156 | 154 | +2 | −3 |
+  | semi_m3 | 87 | 85 | +2 | |
+  | semi_m1 | 100 | 96 | +4 | |
+  | semi_m2 | 97 | 97 | 0 | +1 |
+  | semi_m4 | 98 | 97 | +1 | |
+
+  - With more time, the 3-day edge holds or grows: at 10 s the big maps averaged +1.3 per run, at 30 s +1.8.
+  - semi_m3 at 30 s won with the auto roles (PPTPP).
+  - Next: the four-agent maps at 30 s (`s30b.out`).
+- 30 s/day, four-agent maps (`s30_*`, early stop): r1_m1 tie (42/58 for both); r1_m3 −1 (43 against 44), which stopped the run.
+  - On r1_m1 and r1_m3 both teams land on 41–44 of 50 with the same roles in nearly every run, at 10 s and at 30 s. The C013 planner family has converged there, and the outcome is noise.
+  - Beating C013 consistently on the four-agent maps needs a structurally different plan generator, not more knobs or more time.
+- **Status, 2026-12-06 06:00.** Ship candidate: engine `dtfa`, `bin/akashi-c013p6.exe` with `PROCON_C013_THREE_DAY=1 PROCON_C013_FIRST_PCT=50 PROCON_C013_DAY0_BRAND=1 PROCON_C013_TF_AUTO=1` under the `eall` HEX flags.
+  - Evidence against C013:
+    - big maps: 15 runs, W/L 12/3, +22 (10 s and 30 s);
+    - four-agent maps: 23 runs, about parity (+2).
+  - The bar (≥ 90% wins per map) is met on none of the maps yet. final_m1 is closest: 3 of 3 wins.

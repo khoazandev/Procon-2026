@@ -20,7 +20,7 @@ The goal is for HEXUDON (`rust_v2/`) to beat the Japanese teams on the Procon 20
 - No new crates. Do not modify `env.ps1` or `launch-with-flags.ps1`. Do not modify or bypass hooks.
 - Every new behaviour goes behind a `HEXUDON_*` flag, default off, until a benchmark proves it.
 - Never build or test while a benchmark runs: CPU contention invalidates the numbers. This applies to Codex too.
-- Akashi's code has no license. Reimplement ideas only, never copy code. Credit Akashi and Tokyo in commits and docs.
+- Akashi's code (procon37-public, a past contest) may be copied and ported for this internal research (user decision 2026-12-05). Keep it unpublished; credit Akashi and Tokyo in module docs, commits and docs.
 - Commits end with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. Never commit secrets.
 - On Windows, leave no orphan processes behind: kill only processes this research started. Never touch system services or settings.
 - PowerShell 5.1: no `&&`/`||`, and no `2>&1` on native commands.
@@ -52,17 +52,22 @@ The goal is for HEXUDON (`rust_v2/`) to beat the Japanese teams on the Procon 20
 6. Rejected ideas get one line in the plan doc saying why. Remove their code.
 7. Give the user a short Vietnamese status update every turn: what was done, the result, and what comes next.
 
-## State as of 2026-12-05
+## State as of 2026-12-05 (evening)
 
-- **HEX vs C013 with oracle roles:** −0.3 over 15 maps (993.3 vs 993.7), i.e. parity. HEX trails by about 1 chain on small maps, on day 2.
-  - The day solver is equally strong (shadow test). The gap is the end-of-day state.
-  - Formula terminals do not help on 16×16: AKASHI_TERMINAL, X3, CAPPED_FUEL, UDON_LOW, NEXT_DAY_SELECT_SMALL.
-- **Role selection is the biggest loss.** With the default allocator, HEX is −13.0 vs C013. With `HEXUDON_ROLE_REAL_SELECT` it is −9.5, but that takes 8 s and its picks are noisy.
-- **Adopted candidate:** `HEXUDON_JOINT_PARTITION` (worktree `3d8f3d3`), +10 vs base, +7.4 vs C013 over 15 maps x 6. Always include it in new A/Bs.
-- **In flight:**
-  - `HEXUDON_TWO_DAY`: real next-day previews over diverse tied end states. Benchmark tag `td1`.
-  - `HEXUDON_JOINT3`: Tokyo-style 3-day objective that may trade today's chains for future ones. Code is in the worktree, not yet built.
-- **Next ideas:**
-  - Make role selection deterministic and fit it into 5 s, using the second machine.
-  - Run multi-day annealing on the second machine.
-  - Reduce run-to-run variance.
+- **Benchmark at 10 s/day, not 2 s.** C013 only previews tomorrow when its limit is ≥3.5 s, so 2 s underrates it. The contest gives 60 s/day.
+- **Lead config `eall`:** `HEXUDON_JOINT_PARTITION, TWO_DAY_FULL, ROLE_RACE, ROLE_RACE_MARGIN, AKASHI_ENGINE, AKASHI_ENGINE_ROLES` with `PROCON_AKASHI_ENGINE_EXE=bin/akashi-c013plus.exe`. This is the C013 planner (ported from Akashi) running as HEX's day planner on single-tanker days.
+  - 5 big maps × 2 at 10 s: +10 vs C013.
+  - 4-agent maps: about parity, because it is a mirror of C013.
+- **HEX alone at 10 s:** −5 over 15 maps. It gains less from extra time than C013.
+- **In flight:** C013++ in `.bench/akashi-c013plus/solver/planner.rs` (backups `.bench/planner.rs.bak-*`).
+  - The 3-day rollout (`PROCON_C013_THREE_DAY=1`, `PROCON_C013_FIRST_PCT=50`, Tokyo weights 100:70:49) was +3 in daily brands over 9 four-agent maps, but only W/L/T 3/3/3 once ties are broken by udons, as the official ranking does (`abagg.py` now does this).
+  - New knobs, all off by default:
+    - `DAY0_BRAND`: fixes Akashi's day-0 brand-deferral bias.
+    - `SELECT_BRAND`: first-time brands count in role selection.
+    - `THREE_STRICT`: one value scale across workers.
+    - `TF_AUTO`: traffic forecast weights calibrated each day against the observed roads.
+    - Tuning knobs `TF_*`, `RESERVE_SCALE`, `TEMP_MUL` and `W_LAST`.
+  - The source passes a rustfmt syntax check but has not been compiled. Build it as `bin/akashi-c013p5.exe`, then run the 19-variant tournament `scratchpad/variants.sh` (each map in turn; a variant drops when its cumulative diff turns negative).
+- **Lead engine (2026-12-06): `dtfa`** = `bin/akashi-c013p6.exe` with `PROCON_C013_THREE_DAY=1 PROCON_C013_FIRST_PCT=50 PROCON_C013_DAY0_BRAND=1 PROCON_C013_TF_AUTO=1`. Pooled against C013: big maps W/L 12/3 at +22 over 15 runs (10 s and 30 s; 5 of 5 at 30 s); four-agent maps about parity, since both converge to the same 41–44/50. Rejected tweaks: FIRST_PCT 40/60/67, UDON_W 25/30, TEMP_MUL, RESERVE_SCALE, P1_PCT, W1/W2, ROBUST, STRICT, SELECT_THREE, NEUTRAL, FUTURE_QUANT; all within single-run noise. Tournament scripts: `scratchpad/variants{,2,3}.sh` (`PFX` sets the tag).
+- **Rejected:** `HUB_ENGINE` (half the threads), the engine hybrid at 2 s and 10 s, and C013++ rollout at 2 s.
+- **Test method (user request):** run map by map at 10 s with `scratchpad/seq.sh` (`BASE`, `P`, `MAPS`, `CFG`, `ENGINE` env). Stop as soon as the cumulative diff vs C013 is negative.
