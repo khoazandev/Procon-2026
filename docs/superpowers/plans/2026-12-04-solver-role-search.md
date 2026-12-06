@@ -855,3 +855,334 @@ refine. The union should match C013 on small maps and keep HEXUDON's lead on lar
   - Loopback smoke: `dist mode=coordinator cluster_threads=24`, peer ready, the peer's worker 21 won a request, and the match was valid.
   - Tests: 181/181 pass. The wall-clock deadline test (`roles.rs:2352`, 351 ms against 350 ms) failed twice during the full suite; it passed alone 3 of 3 and then in the full suite.
   - The second machine's real gain cannot be benchmarked on one PC.
+- **Joint two-day annealing (round 5, `t5_*`, `bin/akashi-c013p8.exe`).** C013 already contains Akashi's coupled two-day search. With `future_weight` > 0, `plan_inner` anneals `[today, tomorrow]` and scores `horizon = today + w·tomorrow` (Tokyo KOSEN's core idea).
+  - Production disables it: `PROCON37_G007_FUTURE_WEIGHT` defaults to 0, and `plan()` passes `allow_archive=false`, so the endpoint archive and the coverage guard never run either.
+  - Akashi's only recorded test of it was confounded (gen 7: "lost 9 of 10 ... changed more than one setting").
+  - New knob `PROCON_C013_JOINT_W=w` (default 0) sets `future_weight` only around today's `plan_inner`. Role selection and rollout previews stay single-day, because selection disables its rollout when w > 0.
+  - Variants on top of `dtfa`: `dj35`, `dj70`, `dj100`. Backup: `.bench/planner.rs.bak-pre-joint`.
+- **Cross-review with Antigravity (2026-12-06, `.bench/crossresearch/`).** Its audit was confirmed in code. Findings:
+  - JOINT_W as first wired disabled the beam and fleet rescues, `fleet_pool` and cross-elite (all gated on `next_steps==0`). It also mixed the 1-day and 2-day exchange scales, and left `canonical_value` without `terminal_value`.
+  - Round 5 stopped: `dj35` scored +0.002 on r1_m4 and +5 on final_m1; `dj70` and `dj100` dropped on r1_m4.
+  - `FIRST_PCT=50` also cut the penultimate day, where no 3-day preview runs. Fixed in `p9`, which keeps 67% there (`PROCON_C013_FIRST_PCT_TWO`).
+  - **Compiler-flag asymmetry.** Our engine was built with fat LTO and `target-cpu=native`; the opponent `akashi-c013.exe` was the stock Dec 4 build. The opponent is now the same pristine C013 source with identical flags (`akashi-c013plus.exe` copied over `akashi-c013.exe`; stock kept as `akashi-c013-stock.exe`).
+  - **Fair rerun (`fb9`, `dtfa`/p9 vs same-flags C013, 5 big maps):** −5, W/L 1/4. With `f9` final_m1 at −3 added, it is 2/4. **The earlier big-map lead (12/3) was mostly the build asymmetry, so speed matters.**
+- **Fast graph (`p10`).** `Graph::new` took about 1.2 s per plan call on final_m1, about 0.5 s on semi_m1. Every worker rebuilds it on every plan call, including preview days, so it consumed roughly 20–35% of a 10 s day.
+  - Paths now store (len, time, fuel) and walk cells along per-(mode, target) shortest-path trees (`Graph::cells`), instead of about 660k `Vec<usize>` per build. The paths are identical, checked by the new test `tree_walk_paths_match_their_length_time_and_fuel` and the existing engine-vs-game tests.
+  - Median graph_ms in the log fell to about 0.3 s; that median mixes both engines' lines.
+  - Fair `g10` (`dtfa`/p10): final_m1 +1, semi_m1 −0.002, semi_m3 −0.992, semi_m2 −0.998, so −0.99 over 4 maps. That is near parity, up from p9's −5 over 5 maps.
+- **Round 6 (`t11_*`, p11 = p10 + Antigravity patches `PROCON_C013_MB_REBUILD` and the corrected `PROCON_C013_JOINT_W`).** Variants: `base0` (plain C013 with the fast graph), `dtfa`, `mb`, `mb0`, `dj35`, `mbj`.
+  - **Round 6 result, with the same-flags opponent:**
+    - On r1_m4: `dtfa` −1.994, `mb` −0.004 and `mbj` −2.002 dropped; `base0` +0.002, `mb0` 0.000 and `dj35` 0.000 survived.
+    - On final_m1: `base0` −3.003 and `mb0` −1.014 dropped.
+    - **`dj35` (`dtfa` + corrected `JOINT_W=0.35`) survived all 15 maps: +20.991, W/L 10/1 with 4 ties.** Its only loss was repechage_m2 at −0.008, udons only.
+    - Per map: final_m1 +5, r1_m1 +1, semi_m3 +1, r1_m3 0, semi_m1 +5, r1_m6 +2, semi_m2 +2, semi_m4 0, r1_m2 +0.002, r1_m5 +2, repechage_m3 +1, rehearsal 0, repechage_m1 +2.
+    - These are selection runs. Confirmation `c11` (an independent 15-map run) is running.
+  - Antigravity's correct joint wiring:
+    - today-only operators (beam and fleet rescues, `fleet_pool`, cross-elite) run through a `with_today` scope and are re-scored against the horizon;
+    - elite exchange uses one scale;
+    - `canonical_value` is today-only;
+    - `next_graph` uses the TF forecast instead of `status.max(1)`;
+    - the memo key is partitioned for the joint mode.
+  - **Confirmation `c11`** (`dj35`, independent 15 × 1, same-flags opponent): +2.961, W/L 8/7, udons −39.
+    - Per map: r1_m1 +2, r1_m3 +3, repechage_m1 +1, semi_m1 +1, r1_m2 −1, r1_m6 −2, repechage_m3 −1, and the rest daily ties.
+    - **The selection round's +21 was mostly winner's curse.** Pooled over 30 runs it is +24 (+0.8/map), W/L 18/8.
+    - The udon deficit is consistent: the joint SA spends 46% of its moves on tomorrow, so it extracts fewer udons today.
+- **p12 = p11 + Antigravity speed patch + `PROCON_C013_JOINT_ADAPT`.**
+  - Speed changes:
+    - `SupplierTrace.last_visit` for O(1) refuel checks;
+    - a 24 B `MemoEntry` with a per-car L1 front cache;
+    - `SmallRoute` (beam depth ≤ 20) in `beam_car` and `fleet_pool`;
+    - `FastMap` instead of SipHash;
+    - the dead `evaluate` when `d==0` removed.
+  - `JOINT_ADAPT` scales w by board size, ×1.5 on the penultimate day and per reserve group (group 0 at w = 0); capped at `W_LAST`.
+  - All 21 unit tests pass.
+  - Round 7 (`t12_*`): `dj35`, `da35`, `dj50`, `da50`.
+  - **Round 7 (selection, p12):**
+    - `dj50` dropped on r1_m6 at −1.997.
+    - `dj35` dropped on final_m1 at −4.999 (cumulative −1.999).
+    - **`da35` (`dj35` + `JOINT_ADAPT`) finished +19.991, W/L 10/3 with 2 ties.** Per map: r1_m6 +0.002, r1_m2 +2, repechage_m3 −1, final_m1 +4, semi_m1 +5, r1_m1 +1, semi_m3 +4, r1_m4 +3, semi_m2 −1, r1_m3 0, r1_m5 +1, semi_m4 −1, repechage_m2 +2, rehearsal 0, repechage_m1 +1.
+    - `da50` finished +8.991.
+    - Confirmation `c12` (`da35`, independent 15 × 1) is running.
+  - **Confirmation `c12`** (`da35`/p12, independent 15 × 1): **−8.994, W/L 8/7**. The selection round's +20 collapsed again.
+    - Confirmation-only totals: `dj35` +3 and `da35` −9. **No proven edge from the joint annealer yet.**
+    - Lesson: single-run drop-on-loss selection is dominated by noise. A 15-map sum has an SD of about 8 daily, so a winner picked over many variants is mostly luck.
+- **p13 = p12 + Antigravity `PROCON_C013_POLISH_PCT`** (a guarded today-only udon polish at the end of `plan_inner`) **+ `PROCON_C013_BARRIER_K`.**
+  - `BARRIER_K` is a two-stage rollout. Stage 1: all workers plan day 0. Stage 2: the top-K distinct day-0 plans each get 15/K independent rollouts, and the plan with the highest mean wins. This replaces the max over 15 single noisy rollouts.
+  - The smoke run logs `p0 barrier day=… k=3/3`.
+  - The flaky `expired_results_cannot_be_used_for_later_request` (a 5 ms timing test in `pool.rs`) passes on rerun.
+  - Running paired interleaved A/B `p13_*` without early stop: `ctl` (`da35`) vs `bkp` (`BARRIER_K=3`, `POLISH_PCT=15`).
+  - **Paired runs on final_m1, semi_m1, r1_m1 and semi_m3** (1 run each, same-flags opponent):
+
+    | Variant | final_m1 | semi_m1 | r1_m1 | semi_m3 | Total |
+    |---|---|---|---|---|---|
+    | `ctl` (`da35`) | −1 | +2 | +1 | +6 | **+8** |
+    | `bk3` (`BARRIER_K=3`) | +2 | +0.003 | +1 | +5 | **+8** |
+    | `pol` (`POLISH_PCT=15`) | −2 | +0.001 | +1 | +4 | **+3** |
+    | `bkp` (both) | −1 | 0 | −1 | −3 | **−5** |
+
+    - `bkp` was stopped after 4 maps. Its −5 is likely noise too, since `bk3` and `pol` alone are both positive.
+    - Rough pooling of every fair run of a joint config (about 95 runs): about +0.6/map vs C013. Fair `dtfa` runs: about −0.8/map. **Joint ≈ +1.4/map over `dtfa`; real but small against a per-run SD of about 2.5.**
+  - `bk3` is the lead candidate: the joint annealer plus less winner's curse in worker selection. Its run on the other 11 maps is in progress (`c13_*`).
+  - **`bk3` over all 15 maps:** **+11.0, W/L 10/4 with 1 tie.** The 11 maps not used to pick it gave +3.0.
+- **Antigravity variance analysis** (`agy-reply-07.md`, 12 final_m1 runs):
+  - **Scores and spread.** HEX 153.9 ± 2.4, C013 154.7 ± 2.8, paired diff −0.75 ± 3.25. About 75% of the variance is the solver's own; shared traffic explains about 25% (corr +0.25).
+  - **Roles are not the driver.** Within-role spread is larger than between-role spread.
+  - **End-of-day collector fuel predicts next-day chains** (r 0.67–0.89).
+  - **Where we lose.** The deficit concentrates on d2 and d7, right after the days HEX drains more fuel (d1, d6).
+  - **The worst run (−6)** started from a day-1 plan picked by a +2,562-pt `next2` rollout fluke.
+  - **Rollout noise.** One plan's rollout SD is 318–1,919 pts (0.7–4 brands). The max over 15 single rollouts made HEX give up 1–2 sure today brands on 13 of 60 rollout days.
+- **p14 = p13 + `PROCON_C013_BARRIER_ROBUST=λ`.**
+  - Stage 1 shortlist with group diversity.
+  - Stage 2 uses common random numbers per replicate, with matched cool temperatures.
+  - Parallel traffic-stress replicates: nominal, sticky, and escalated.
+  - Selection by `mean − λ·sd`.
+  - All 21 tests pass. `c14_*`: `bkr` (`da35` + `BARRIER_K=3` + `ROBUST=0.5`) over 15 maps.
+  - **`bkr` stopped after 5 maps:** final_m1 −1, semi_m1 +0.004, r1_m1 +2, semi_m3 +1, r1_m4 −2, total 0. `bk3` had +10 on the same maps. **ROBUST=0.5 rejected.**
+- **p15 = p14 + `PROCON_C013_JOINT_TERM=x`.** In joint mode, today's end-of-day fuel is also valued at x × C013's `terminal_value`, following the Antigravity finding that joint runs drain end-of-day fuel.
+  - Test `c15_*`: `bk3` + `JOINT_TERM=0.5`, compared map by map against `bk3`'s run (`vsref.sh`). It stops when the cumulative paired difference falls below −4.
+  - **`c15` (`JOINT_TERM=0.5`) stopped after 4 maps:** final_m1 +5, semi_m1 −2, r1_m1 −0.004, semi_m3 −4. Cumulative vs `bk3`: −9. **Rejected.**
+- **Direct speed probe.** The ignored test `bench_plan_iterations` runs one single-thread day-0 plan on final_m1 for 3 s, with the tanker at index 2; the Problem JSON is converted from `official/jp/maps/final_m1.json`. Results, 3 reps each:
+
+  | Build | SA iterations | graph_ms |
+  |---|---|---|
+  | p9 | about 930k | about 590 |
+  | p11 (fast graph) | about 1.11M (+19%) | about 185 |
+  | p15 (+ Antigravity speed patch) | about 1.15M (+3%) | about 200 |
+
+  - The Antigravity hot-loop patch gives little per SA iteration. The beam and `fleet_pool` parts are not measured here.
+- **`big3`:** `bk3` (p15, `JOINT_TERM` off) vs C013, 15 maps × 3 runs, an unselected estimate of where we stand.
+- **`big3`: unselected estimate of `bk3` against the same-flags C013** (p15, 15 maps × 3 runs, 10 s/day). Per-map means sum to HEX 1002.0 vs C013 1005.0, a diff of **−3.0**, udons −10. W/L 11/29.
+  - **Daily brands:** W/L 9/18, with 18 ties out of 45.
+  - **Udons decide the ties, and HEX lost most of them:** 11 lost against 2 won.
+  - **So `bk3`'s selection-run +11 was winner's curse.** With the same flags, HEX-as-C013++ is at parity with C013 or slightly below. None of the knob work (joint, barrier, 3-day, `TF_AUTO`, day-0 brand) shows a real edge.
+- **Antigravity reply 08** (`agy-reply-08.md`): SA hot-path breakdown and a structural idea.
+  - **`fleet_pool` never runs at 10 s/day.** Verified: it is gated on `limit>=10000` (`planner.rs:1698`), and the worker limit is 9940 ms or less. It does run at the contest's 60 s.
+  - **Estimated 2× SA speedup** from four cuts:
+    - an O(1) leg fast path when a leg does not cross the tanker's blocks;
+    - incremental per-car evaluation;
+    - a prefix-cached ruin-and-reinsert;
+    - a small direct-mapped memo.
+  - **Proposed: a demand-driven coupled tanker LNS**, which rebuilds the tanker schedule together with the collector routes.
+- **p16 = p15 + `PROCON_C013_POOL_MIN_MS`** (default 10000). Test `c16_*`: `bk3` + `POOL_MIN_MS=3000` against the `big3` per-map means (`vsbig.sh`).
+  - **`c16` (`POOL_MIN_MS=3000`) stopped after 2 maps:** final_m1 −2, semi_m1 −2, so −4 against the `big3` means. `fleet_pool` did fire: 360 calls, 29 of them gained, the best by +1520 points. **Rejected.**
+- **Speed oracle (`s20_*`):** plain p16, no knobs, at a 20 s/day budget against C013 at 10 s. It ran 2.5–3× the SA iterations.
+  - Per map: final_m1 +6, semi_m1 0, semi_m2 −1, semi_m3 −1, semi_m4 −3, r1_m1 0, r1_m4 0, repechage_m1 0. **Total +1 over 8 maps.**
+  - **Compute is not a lever at 10 s/day.** The per-run spread (SD about 3 on the big maps) swamps it, so the SA speed-up work (`FASTLEG`, an exact fast-leg walk with an equivalence test) was not benchmarked and its code was removed.
+- **Plan against realized brands** (`big3`, 243 HEX days; plan ≈ round(engine score mod 1e5 / 1500)): 69% equal, mean −0.06, almost all within ±1. The day model matches the arena. The loss is not a forecast or model error.
+- **`u60`: `bk3` + `UDON_W=60` on the 10 four-agent maps, 1 run each.** Diffs vs C013: +2, +1, −1, 0, −1, +1, 0, +1, −1, 0, so +2.0 in total and +5.7 over the `big3` means on these maps. Single runs, not confirmed. Antigravity found no udon change in these runs.
+- **Antigravity reply 09** (`agy-reply-09.md`):
+  - **No spot competition between teams:** stocks reset per team.
+  - **Shared traffic moves both teams together.**
+  - **60–75% of the end-of-match spread** is the end-of-day state random walk: positions and fuel meeting unforecast next-day traffic.
+  - **The tied-match udon loss comes from `bk3`'s joint workers and the `K=3` shortlist.** Plain C013 at 20 s shows no udon deficit.
+  - **Its verdict: ≥90% paired wins against a C013 mirror on one machine is not reachable.** σ is about 1.1, 1.7 and 2.7 on 16×16, 24×24 and 32×32 maps. It puts a realistic target at 58–68% wins.
+- **p17 = p16 + `PROCON_C013_UDON_POLISH=ms`.**
+  - What it does: after each worker's search, it re-routes single collectors (path-mode swaps, extra shop insertions) on the chosen plan.
+  - It accepts a change only when udons strictly rise, every brand is kept, and, before the last day, every car keeps its end cell and at least its end fuel.
+  - It logs `g007 udon_polish gain=`.
+  - Test `up_*`: plain engine + `UDON_POLISH=25` against C013, 15 maps.
+  - **`UDON_POLISH` was a no-op.** It found 0 udon gain on all 225 calls in r1_m1, including the last day: single-collector re-routes are already local optima after SA. Code removed. The tied-match udon loss sits in the choice among workers, not in the plan polish.
+- **Plain-engine baseline (`up_*`):** p17 with no knobs (polish never fired) against C013, 1 run per map.
+  - Four-agent maps: −3.0. Big maps: +5 (final_m1 +3, semi_m1 +1, semi_m2 0, semi_m3 +1, semi_m4 0).
+  - **Total +2.0.** At parity, as a mirror should be.
+- **`pu_*`:** interleaved plain against plain + `UDON_W=60` on the 10 four-agent maps, 2 reps, to check `u60`.
+  - **`pu_*` reps 1–2** (20 matches per config):
+
+    | Config | Daily | W/L | Ties | Udon W/L in ties | Udon sum in ties |
+    |---|---|---|---|---|---|
+    | plain | +1 | 8/7 | 13 | 4/4 | −6 |
+    | `UDON_W=60` | 0 | 11/5 | 11 | 6/1 | +13 |
+
+    - Daily brands are unchanged. The tied-match udons move as predicted, but the sample is small.
+    - Reps 3–4 add `UDON_W=100`.
+
+## 2026-12-06 evening — pivot to contest readiness (project-owner directive)
+
+- **`pu_*` stopped after reps 1–2**, on Antigravity's audit (`agy-advisor-24.md`).
+  - The raw HEX scores show **`UDON_W=60` is null**: −1 daily brand and −2 udons over 20 paired matches.
+  - The tied-match "+13" came from C013 rolling 7 fewer udons in the `u6` matches. Rejected.
+- **Directive** (`.bench/crossresearch/USER-DIRECTIVE-2026-12-06-pivot.md`):
+  - No more multi-hour 10 s/day single-knob sweeps.
+  - **Priority 1:** verify 60 s/day, the VN 255-step maps and the 2-PC cluster.
+  - **Priority 2:** structural changes only, screened fast: solo or head-to-head runs, parallel `--threads 4` jobs, and offline hard-day snapshots.
+- **Priority-1 safety patches**, from Antigravity's audit (`agy-advisor-23.md`), applied and built by the Antigravity CLI with owner approval:
+  - **Worktree `b35a267`:**
+    - Fractional or out-of-range map fields are normalised before they reach the engine.
+    - The `select` kill slack is now 3 s, with a 15 s cap on long selection windows.
+    - A 0-brand engine fallback can no longer overwrite an accepted plan.
+    - Test-Hex 187/187. New `bin/dayv.exe`.
+  - **C013++ p18:**
+    - The `select_role` day-1 rollout guard on big boards.
+    - Busy pool workers are re-dispatched instead of starving the next request.
+    - The peer connect timeout is now 200 ms.
+    - 21/21 tests. New `bin/akashi-c013p18.exe`.
+- **Runner:** `.bench/p1/run.sh`. `j60`: plain p18 against C013 at 60 s/day on r1_m1, semi_m1 and final_m1.
+- **`j60` (p18 plain against C013, 60 s/day, 10 teams, 1 run each):**
+
+  | Map | HEX | C013 |
+  |---|---|---|
+  | final_m1 | 160 / 169 udons | 158 / 165 |
+  | r1_m1 | 42 / 56 | 41 / 61 |
+  | semi_m1 | 95 / 101 | 98 / 112 |
+
+  - 0 invalid days and no panics.
+  - **`fleet_pool` runs at 60 s:** 3,330 calls, 3,329 of them `complete=true`, and 624 (19%) with a gain.
+  - final_m1 160 is above Tokyo's real 159, but that was a 5-team final, so the two are not directly comparable.
+- **`vn30`:** bench-vn practice Q1..Q5 at 30 s/day.
+- **`vn30` (bench-vn practice Q1..Q5, 30 s/day, solo):** 0 invalid days and no panics. HEX is arena #1 on every map.
+
+  | Map | Daily / 320 | Udons | Captured top-1 (daily / udons) |
+  |---|---|---|---|
+  | Q1 | 313 | 361 | 306 / 381 |
+  | Q2 | 320 | 517 | 320 / 509 |
+  | Q3 | 320 | 487 | 320 / 470 |
+  | Q4 | 320 | 400 | 318 / 412 |
+  | Q5 | 320 | 420 | 320 / 432 |
+
+  - **Real-leaderboard rank:** #1 on Q1–Q4. On Q5 HEX is #2: the top team has the same 320 daily and more udons (432 against 420).
+  - **The VN lever is udons.** Daily brands are at the ceiling, so the next VN gain is udons on full-chain days. Antigravity's route-length cap hypothesis (18/20/24) is a candidate.
+- **`lb`:** loopback 2-PC cluster. A p18 worker daemon (`--worker-offset 15`) and the coordinator share this host. final_m1 at 60 s/day.
+- **`lb` (loopback 2-PC, final_m1, 60 s/day):** the cluster path works.
+  - All 8 requests reached the peer and the worker daemon completed 15/15 on each. The remote worker 26 supplied the chosen plan at least once (`remote_results=1/1`).
+  - 0 invalid days and no panics. The worker logged a clean disconnect at the end.
+  - Score: 157 against C013's 158. Not a quality measure, because 32 search threads shared 16 hardware threads.
+  - **Priority 1 is green:** 60 s/day, VN 255-step and cluster all pass.
+- **Antigravity reply 10** (`agy-reply-10.md`):
+  - **`bench-vn` runs HEX's own standalone solver, not the C013 engine.** The practice maps Q1..Q5 have only 64–112 steps per day.
+  - **The real VN 255-step maps are run by `bench-mock`** (`mock_contest_maps.json`, which uses the engine). On those maps, collector tours can reach 25–32 spots, and the 18/20/24 route caps bind on 30–46 of 74 days.
+  - **On JP at 60 s, fixed-hub `fleet_pool` is saturated.** Only 0.56% of main-day calls gain ≥100 points, and 66% of the calls are exact duplicates run by paired workers.
+  - **The 1–2 brand day gaps are tanker-hub basin lock-in.** All 15 workers collapse onto one `hubs[0]`.
+  - Its Priority-2 proposal: **dedup `fleet_pool` and co-search tanker hubs with it.**
+  - Hard-day snapshots written to `.bench/crossresearch/hard-day-snapshots/`.
+- **p19 = p18 + 2 patches** (22/22 tests):
+  - `agy-advisor-patch-p18-select-rollout-fix.diff`: the `select_role` day-1 guard goes back to 700 ms. The 1800 ms guard skipped the semi_m1 role rollout, which cost −3 in `j60`.
+  - `agy-patch-p2-route-cap.diff`: `MAX_ROUTE_LEN=40` replaces the 18/20/24 caps, with a 255-step test.
+- **`mk*`:** bench-mock VN Q01 and Q02 at 30 s/day, p18 against p19.
+- **`mk*` (bench-mock, VN 255-step, 20 teams, 30 s/day; HEX udons / C013 udons; daily 200/200 for both):**
+
+  | Map | p18 | p19 |
+  |---|---|---|
+  | Q01 | 673 / 667 | 682 / 620 |
+  | Q02 | 740 / 703 | 735 / 732 |
+
+  - 0 invalid days and no panics, so the VN 255-step part of Priority 1 is green.
+  - Raw p19 − p18: +9 udons on Q01 and −5 on Q02, which is noise-level.
+  - On VN, daily brands sit at the ceiling and only udons separate the teams. HEX leads C013 on all four.
+- **The route cap of 40 is reverted to 24** (Antigravity reply 11 autopsy).
+  - p18 already collected 91 of 96 udons on 228-step days, because legs sweep intermediate shops.
+  - In p19, beam prefixes bounced hub tokens out to 40 layers, which cost 17–19% of SA iterations with no udon gain.
+- **p20 = p19 with `MAX_ROUTE_LEN=24`**, plus two Antigravity patches (22/22 tests, 3 ignored):
+  - `agy-patch-p2-hubco.diff`: `PROCON_C013_HUBCO=1` adds coupled tanker-hub relocation and dedups `fleet_pool`.
+  - `agy-patch-microbench.diff`: the ignored test `bench_hard_day_snapshot`.
+- **Offline microbench** (`.bench/p1/micro.sh`): 17 hard-day snapshots × 2 seeds × HUBCO 0/1, 8 s single-thread each.
+  - **`micro.out`** (seeds 0–1, 32 snapshot-seed pairs, HUBCO 1 − 0): **+1 brand and +6 udons, W/L 7/2.**
+    - The 8 JP four-agent hard days are identical with HUBCO on or off.
+    - The gains come from VN udons (+1 or +2 on the Q02–Q05 day-1 snapshots) and from final_m1 day 1 (+1 brand on seed 0).
+    - Seeds 2–5 are running (`micro2.out`).
+  - **6 seeds (96 pairs), HUBCO 1 − 0:** +2 brands and +6 udons, W/L 20/12.
+    - JP snapshots: +2 brands and −2 udons, W/L 5/2.
+    - VN snapshots: +8 udons, W/L 15/10.
+    - A small positive, below the hoped-for +1 brand per map.
+  - **`hub60`:** p20 + HUBCO against C013 at 60 s/day on final_m1 and semi_m1, as a safety and timing check. Compare it with `j60` (p18).
+  - **`hub60` results:** 0 invalid days, no panics.
+    - final_m1: HEX 158 / 173 against C013 160 / 173.
+    - semi_m1: HEX 99 / 110 against C013 99 / 110, an exact tie. The roles were now TPPPP, so the select fix worked; `j60` had lost −3 there.
+    - At parity, as expected. HUBCO stays opt-in until more matches are run.
+- **Antigravity reply 12** (`agy-reply-12.md`, with the exact bound prover `jp4_exact_bounds.py`):
+  - **7 of the 8 JP four-agent hard days have 0 brand headroom for any legal planner.** p20 already reaches the exact single-tanker bound.
+  - **The losses are locked in at step 0**, by the jam state and by the previous day's end positions and fuel.
+  - **Only snapshot 02 (r1_m1 d5) has +1 possible.** p20 reaches it on 3 of 12 seeds, and HUBCO reaches it on some seeds.
+  - **Conclusion:** single-day search on these maps is at the ceiling. The remaining JP four-agent lever is the day-boundary state, the previous day's end-of-day fuel and position. Priority 2 targets VN udons and the big JP maps.
+- **Velocity protocol** (`USER-DIRECTIVE-2026-12-06-speedup.md`):
+  - Thin-LTO screening builds.
+  - A parallel direct-binary microbench (`.bench/p1/pmicro.sh`, `xargs -P 8`).
+  - Read `agy-advisor-NN.md` before spawning a new agy CLI.
+- **p21 = p20 + `agy-advisor-patch-p20-hubco-v2.diff`:** HUBCO v2 adds route repair after a hub move, a dual context, and the hub-bounce fix in the beam. 24/24 tests.
+- **Worktree:** `agy-advisor-patch-p2-snapshot-dump.diff` (`PROCON_AKASHI_DUMP_FILE`) applied, built as `bin/dayv-dump.exe`.
+  - A 4 s, 4-thread capture pass of final_m1, semi_m1, VN Q01 and VN Q18 gave 26 mid-match snapshots in `.bench/p1/snaps/`.
+  - In these snapshots `seenBrands` is approximated as all brands.
+- **`pm21`:** p21 HUBCO 0 against 1 on those 26 snapshots × 3 seeds, 8 s each.
+  - **`pm21` (78 snapshot-seed pairs, HUBCO 1 − 0):** +2 brands and +9 udons, W/L 21/18.
+
+    | Snapshots | Brands | Udons | W/L |
+    |---|---|---|---|
+    | final_m1 | +1 | +10 | 8/5 |
+    | semi_m1 | +1 | −2 | 2/4 |
+    | Q01 | 0 | +2 | 9/6 |
+    | Q18 | 0 | −1 | 2/3 |
+
+    - 0 panics.
+    - **Noise-level, so it fails the "clear gain" gate.** HUBCO v2 is not promoted to a 60 s run.
+- **Antigravity advisor 34** (exact bounds on the 11 dumped big-map days):
+  - **Every big-map day would reach the infinite-fuel ceiling with no refuel if the collectors started at full fuel.**
+  - Day-boundary fuel drain costs +3 brands on final_m1 and +2 on semi_m1, even against a perfect tanker.
+  - **Cause:** `terminal_value` values end-of-day fuel weakly. Its patch adds `PROCON_C013_EOD_CLIFF` (a per-car readiness curve plus a multi-car serialization penalty) and the `bench_two_day_pair` microbench.
+- **p22 = p21 + eod-cliff** (25/25 tests). Two-day pair screen (`.bench/p1/pair.sh`, 12 consecutive day pairs):
+
+  | Setting | Pairs | Brands, day d | Brands, day d+1 | Udons | W/L |
+  |---|---|---|---|---|---|
+  | `EOD_CLIFF=1` | 36 | −3 | 0 | −9 | 14/20 |
+  | `EOD_CLIFF=0.5` | 72 | +3 | +10 | −45 | 32/28 |
+
+  - `EOD_CLIFF=1` is rejected: final_m1 W/L 3/12.
+  - **`EOD_CLIFF=0.5` by map:** semi_m1 +2 / +8 brands with W/L 13/8; final_m1 +1 / +2 brands but −30 udons with W/L 13/15; VN neutral.
+- **20 s/day arena check, p22 against C013 (1 run each):**
+
+  | Map | `EOD_CLIFF=0` | `EOD_CLIFF=0.5` |
+  |---|---|---|
+  | semi_m1 | 97 / 112 | 101 / 114 |
+  | final_m1 | 159 / 173 | 155 / 167 |
+
+  - C013 scored 97 / 102 on semi_m1 and 159 / 171 on final_m1.
+  - This matches the pair screen: the knob helps semi_m1 (4 collectors) and hurts final_m1 (6 collectors). It is not adopted globally.
+  - Next: find what separates the two maps, such as fleet size or tanker reach, and avoid overfitting to one map.
+- **p23 = p22 + `agy-advisor-patch-p22-eod-cliff-v2.diff`** (fleet-normalized curve, unbiased select, pool diversity). 25/25 tests; the `expired_results` timing test is flaky under load.
+  - **Pair screen, 72 pairs, 6 seeds:**
+
+    | Setting | Brands, day d | Brands, day d+1 | Udons | W/L |
+    |---|---|---|---|---|
+    | `EOD_CLIFF=0.5` | −6 | −7 | +4 | 28/37 |
+    | `EOD_CLIFF=1.0` | −7 | 0 | +13 | 32/31 |
+
+  - **Rejected:** v2 loses the semi_m1 gain and still hurts final_m1. The v1 semi_m1 signal itself may be partly noise.
+- **Antigravity advisor 36: the noise floor.**
+  - An A/A run, the same code with cliff=0 in p22 and p23, drifted +18 JP brands over 54 pairs, about 1.07 brands of noise per pair.
+  - The cause is 8 s wall-clock throughput jitter under `xargs -P 8`.
+  - **All HUBCO and EOD_CLIFF results fall inside that band, so single-solver heuristic tuning is stopped.**
+- **Pivot to the real 2-PC cluster:**
+  - `bin/akashi-c013p23port.exe` (fat LTO, `x86-64-v3`, EOD_CLIFF and HUBCO off) copied to PC2 `D:\Procon_2\lan\cluster\`.
+  - pc2-claude was asked to start a 15-thread worker on 192.168.31.164:39370.
+- **2026-12-07, 1-PC baseline at 60 s/day (`p23port`, 16 threads):**
+  - semi_m1: 98 / 110, real #1.
+  - final_m1: 155 / 164, real #3 of 5. Tokyo scored 159 / 171.
+- **2-PC smoke, semi_m1 at 10 s/day** (PC2 worker 192.168.31.164:39370, 15 threads, offset 15):
+  - Peer ready; every request completed 14/14 remote workers.
+  - HEX 100 / 109.
+- **Next: `pc2j60`,** final_m1 and semi_m1 at 60 s/day on 2 PCs.
+- **`pc2j60`, 2 PCs at 60 s/day, 29 workers:**
+  - final_m1: **163 / 172, real #1 of 5.** This is above Tokyo's 159 / 171 and +8 over the 1-PC run of 155.
+  - semi_m1: 98 / 111, #1.
+  - Every request completed all 14 remote workers; 0 invalid days.
+  - This is one run. Interleaved 1-PC and 2-PC repeats follow (`rep60`).
+- **`rep60`, interleaved 1-PC and 2-PC repeats at 60 s/day (3 runs each, including `pc2j60`):**
+
+  | Map | 1-PC daily | 1-PC average | 2-PC daily | 2-PC average |
+  |---|---|---|---|---|
+  | final_m1 | 155, 156, 153 | 154.7 | 163, 157, 156 | **158.7** |
+  | semi_m1 | 98, 101, 96 | 98.3 | 98, 98, 98 | 98.0 |
+
+  - On final_m1 the second PC adds about +4 brands and more udons (172, 176, 180 against 164, 168, 166). That is about level with Tokyo's 159.
+  - semi_m1 is unchanged.
+- **Worktree change (uncommitted):** `HEXUDON_CROSS_ELITE=1` passes `--cross-elite on` to the cluster coordinator (`arena/akashi.rs`). Built as `bin/dayv-ce.exe`.
+- **`ce60`, 2-PC with `--cross-elite on`, 60 s/day:**
+  - final_m1: 155 / 171 and 155 / 167, both real #3. That is below the 2-PC average of 158.7 without cross-elite.
+  - semi_m1: 102 / 111.
+  - Elites did flow: about 110 published and 4 improved per request.
+  - **Rejected** for final_m1, the main target. The `HEXUDON_CROSS_ELITE` code was removed.
+- **`w16`, 2-PC with a 16-thread PC2 worker (`/16/15`, 30 workers), 60 s/day, final_m1:**
+  - Both runs scored 159 / 173, real #1 of 5. That ties Tokyo's 159 on brands and beats it on udons (173 against 171).
+  - **2-PC final_m1 over 5 runs:** 163, 157, 156, 159, 159, mean 158.8. The 1-PC mean is 154.7.
+  - **`w16` runs 3–4:** 153 / 164 (real #3) and 158 / 172 (real #2).
+  - **2-PC final_m1 over 7 runs:** 163, 157, 156, 159, 159, 153, 158, **mean 157.9**. Against the 1-PC mean of 154.7 that is +3.2.
+  - It reaches Tokyo's 159 or better in 3 of 7 runs and reaches Akashi's 156 in 6 of 7.
+- **Next:** the zero-bias Day0 valuation and low-fuel midpoint targets (Antigravity advisor 37, p24), tested on the 2-PC setup. Then VN on 2 PCs.
