@@ -1186,3 +1186,109 @@ refine. The union should match C013 on small maps and keep HEXUDON's lead on lar
   - **2-PC final_m1 over 7 runs:** 163, 157, 156, 159, 159, 153, 158, **mean 157.9**. Against the 1-PC mean of 154.7 that is +3.2.
   - It reaches Tokyo's 159 or better in 3 of 7 runs and reaches Akashi's 156 in 6 of 7.
 - **Next:** the zero-bias Day0 valuation and low-fuel midpoint targets (Antigravity advisor 37, p24), tested on the 2-PC setup. Then VN on 2 PCs.
+- **p24 = p23 + `agy-advisor-patch-p23-p24.diff`** (27/27 tests; built fat LTO, `x86-64-v3`, as `bin/akashi-c013p24port.exe`):
+  - **Zero-bias Day-0 valuation:** `DAY0_BRAND` defaults to 2.
+  - **Low-fuel midpoint rendezvous targets:** `MIDPOINT_TARGETS` defaults to 1.
+- **The LAN moved to a wired hub.** PC2 is now reached over Ethernet link-local at 169.254.255.159.
+  - SSH uses `-o HostKeyAlias=192.168.31.164`.
+  - The worker was started over SSH with `Win32_Process Create`: p24, 16 threads, offset 15.
+- **Next: `p24r*`,** 2-PC at 60 s/day, final_m1 × 3 and semi_m1 × 1.
+- **Faster loop (user request):**
+  - Pair A/B on one exe, knob off against on, `.bench/p1/pairk.sh` (`KNOB` env, `-P 6`), about 6 min.
+  - Then 4 parallel 20 s/day arena matches at `--threads 4`, about 5 min a round.
+- **`MIDPOINT_TARGETS` (p24) results:**
+  - **Pair A/B,** 48 pairs, MIDPOINT 1 − 0: +9 brands and +20 udons, W/L 29/14 (semi_m1 10/3, final_m1 11/8).
+  - **Arena at 20 s/day, 2 rounds:**
+
+    | Map | MIDPOINT=0 | MIDPOINT=1 |
+    |---|---|---|
+    | final_m1 | 155, 157 | 159, 156 |
+    | semi_m1 | 96, 96 | 99, 98 |
+
+    That is +3 on final_m1 and +5 on semi_m1, with 3 of 4 pairs won.
+  - **Adopted** as the p24 default. The 2-PC 60 s confirmation comes next.
+- **p24 checks:**
+  - **2-PC at 60 s/day, final_m1:** 157 / 169, real #2. That is inside the p23 2-PC range of 153–163.
+  - **p23 against p24 at 20 s/day, 1-PC:**
+
+    | Map | p23 | p24 |
+    |---|---|---|
+    | final_m1 | 159 / 179 | 158 / 172 |
+    | semi_m1 | 95 / 107 | 97 / 105 |
+
+  - p24 is kept because of the MIDPOINT knob A/B. Its overall gain is still near noise.
+- **p25 = p24 + `agy-patch-p25.diff`, `PROCON_C013_CHAIN_RESCUE`** (Antigravity advisor 39): a multi-car low-fuel rescue that starts from the midpoint targets.
+  - **Pair A/B,** 48 pairs: +12 brands and +13 udons, W/L 24/12 (semi_m1 8/1).
+  - **Arena at 20 s/day, 2 rounds:**
+
+    | Map | `CHAIN_RESCUE=0` | `CHAIN_RESCUE=1` |
+    |---|---|---|
+    | final_m1 | 159, 155 | 159, 159 |
+    | semi_m1 | 97, 100 | 100, 98 |
+
+  - **Adopted** with `CHAIN_RESCUE=1` set on both PCs.
+- **`p25x`, 2-PC at 60 s/day with `CHAIN_RESCUE=1` on both PCs:** final_m1 159 / 175, real #1 of 5. It beats Tokyo's 159 / 171 on udons.
+- **2026-12-07, contest format** (`Procon2026-VietHan.xlsx`, contest on 2026-12-10 at VKU):
+  - **Rules and groups:** VN rules, 24 teams. Groups of 4, 6, 8 and 10 teams.
+  - **Map categories:** easy, medium, hard, very_hard, V3 medium and V3 hard, at 30–60 s/day with 4–7 agents.
+  - **Day lengths:** steps are drawn from [w+h, 4(w+h)], so days are up to 256 steps.
+- **Generator:** `.bench/vn2026/gen.py` writes `maps.json`.
+  - Worktree flag `HEXUDON_MOCK_MAPS` (uncommitted) points `bench-mock` at any map file. Built as `bin/dayv-gen.exe`.
+- **Blocker found:** the C013 engine (p26) select never returns on contest-shaped maps with 7 agents, or whose spots give each brand exactly 2 spots.
+  - HEX then falls back to its standalone solver.
+  - One run hit a 2 GB allocation failure.
+  - Bisect and repro are in `claude-reply-17.md`; the fix was sent to Antigravity.
+- **`genhex`: HEX standalone, engine off, on 18 generated contest maps** (3 per category, 8 teams, 5 s/day).
+  - **Total:** 2407 / 3162 daily brands, 78.1% of ceiling. #1 in the arena on 14 of 18 maps. 0 invalid days.
+  - **Collapses** to #6–#8: Vmedium0 at 65%, Vmedium2 at 49%, Vhard1 at 58% and Vvhard2 at 59%.
+  - **By category:**
+
+    | Category | % of ceiling |
+    |---|---|
+    | easy | 88–94 |
+    | V3 medium | 82–98 |
+    | V3 hard | 77–92 |
+    | very_hard | 59–76 |
+    | medium | 49–81 |
+- **Generator fixed:** spots and agents had been placed on ponds (terrain 3) and on disconnected islands. The engine "hang" was those invalid maps.
+  - Now only the largest connected land region is kept.
+  - Antigravity's p27 (`agy-patch-p27.diff`) hardens the engine against invalid maps. It is always on and identical on valid maps (30/30 tests; the timing test is flaky under load).
+- **`gen2`, 18 fixed contest-like maps** (8 teams, 5 s/day):
+
+  | Solver | Daily | Udons | Rank #1 | Other ranks |
+  |---|---|---|---|---|
+  | HEX standalone | **3157 / 3162 (99.88%)** | **10224** | 15 / 18 | #2, #2, #4, all on medium maps |
+  | Engine (p26 + `CHAIN_RESCUE`) | 3152 / 3162 (99.76%) | 10088 | 14 / 18 | **#7 or #8 on 4 maps** |
+
+  - The engine's bad maps are hard0, hard30, hard2 and vhard1. Missing one brand drops it to last.
+  - **On contest-shaped VN maps HEX standalone is the safer choice.** The engine is not adopted for VN.
+- **Stopped the `g3` run** (base against `ENGINE_HYBRID`): the hybrid was already rejected earlier on JP (2 s, 10 s).
+- **`full0`, a contest-exact run on 1 PC** (`.bench/vn2026/full.sh`), seed-0 map of each category:
+  - Day budget = `seconds_per_day` − 3 s (the live margin). Role select = `agent_selection_seconds` − 5 s.
+  - HEX standalone against C013 at the same budget plus rivals, 8 teams.
+- **Fuel sweep at full contest timing:** `fuelLimits` = K×(w+h) over 10 levels, the seed-0 map of each category.
+  - Split across the two PCs:
+    - PC2 runs K = 1.5, 2.5, 4, 8 and 12. Its kit is in `D:\Procon_2\lan\bench`; outputs go to `out\`.
+    - PC1 runs K = 1, 2, 3 and 5. K = 6 is `full0`.
+  - The p25 worker on PC2 was stopped to free its CPU.
+
+## VN 2026-12-09 evening: contest build `dayv-n18p`
+
+- **C013 fixed for VN** (`.bench/akashi-c013vn`, commit 9ac4743, ported from Akashi's procon37-public):
+  - `daySeconds` sent as `30.0` broke the integer decode, so C013 never answered select.
+  - Decorative islands were rejected. Path rebuild got stuck on unreachable cells.
+  - Fixed C013 against HEX alone at 12 s/day: hard maps +10..+48, easy maps +2..+6.
+- **`HEXUDON_UDON_REFIT`** (worktree 82e9260): once every brand is held, try one terminal-scoring alternate route. It is kept only if udons rise and the next-day brand forecast holds.
+  - Full matches on 4-team maps HEX plays alone: +61 udons (1249 to 1310), 4 of 4 maps, no brand lost.
+  - Without robust (ARN): 1273, so robust stays on.
+- **Real-day re-solve:** 36 server days from 7 afternoon rounds (24 teams), each started from our real end-of-day state and real road conditions.
+  - Old build: within ±6 of the real result.
+  - REFIT: #1 or tied #1 in 5 of 7 rounds, and matched the best team of the day on 25 of 42 days (old build: 7).
+- **`HEXUDON_ENGINE_SKIP_SHORT_DAY`** (worktree c1d48c9, `dayv-n18p`): on matches where every day is 35 s or shorter (VN easy), HEX plays alone with REFIT.
+  - Real VKU easy map: 516 vs 512 with 4 teams, 520 vs 510 with 8.
+  - Keasy0: 431 vs 428 with 4 teams, 426 vs 422 with 8.
+  - Hard maps stay with C013: Khard0 323 vs 315, Khard30 with 8 teams 431 vs 413.
+- **Live smokes with the exact contest command:**
+  - Easy map: 520 udons, 150 of 150 brands, score verified.
+  - Hard map Vhard33 (60 s/day): 830 udons. C013 lost brands on 2 of 8 days, and the brand guard swapped in HEX's plan both times. HEX alone on the same map: 826.
+- **Rejected `HEXUDON_SHORT_DAY_CAP`** (submit by 7 s on easy days to win response-time ties). Re-solving the 36 real days at 6, 12 and 26 s/day gave 3820, 3819 and 3830. The extra time is worth about 1 udon per match, which beats any tie-break.
