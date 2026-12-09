@@ -1308,3 +1308,12 @@ refine. The union should match C013 on small maps and keep HEXUDON's lead on lar
   - Hard Vhard33: 834 udons. The 1-PC engine scored 830 and HEX alone 826. C013 lost no brand-day; on one PC it lost 2 and the guard rescued them.
   - Easy VKUe4: 522 udons (1-PC 520).
 - **New contest command:** `run-match.ps1 -GameId <id> -ClusterBind 0.0.0.0:9737 -Peer 172.26.7.240:39370/16/15 -SelectMs 9000`, with engine default `akashi-c013vn2`.
+- **Contest driver `.bench/vn2026/auto-contest.ps1`** (2026-12-09 23:45). Type a match id; the script resolves its game, waits for the selection window, plays it with `run-match.ps1` (2-PC command) and prompts for the next id. It needs the LAN only, no Wi-Fi.
+  - It lists only matches that include team 13. Parsing was checked on the saved VKU manager data.
+  - It probes machine 2 before each match and drops `-Peer` if the probe fails.
+  - If the solver dies mid-match, it relaunches while the match runs (at most 5 times). A run left after the match ends is killed 90 s later.
+  - Local tests:
+    - Early entry: joined with 29 of 30 s of selection left, 522 udons.
+    - Killed after day 2: relaunched, the server recorded all 6 days, 519 udons.
+    - Machine 2 down with `-Peer` still given (before the probe existed): C013 had no roles and an empty day-1 plan, the guard used HEX, then C013 ran on machine 1. 829 udons with every brand.
+    - Full 2-PC rehearsal through the script: 827 udons with every brand.
