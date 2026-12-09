@@ -1292,3 +1292,19 @@ refine. The union should match C013 on small maps and keep HEXUDON's lead on lar
   - Easy map: 520 udons, 150 of 150 brands, score verified.
   - Hard map Vhard33 (60 s/day): 830 udons. C013 lost brands on 2 of 8 days, and the brand guard swapped in HEX's plan both times. HEX alone on the same map: 826.
 - **Rejected `HEXUDON_SHORT_DAY_CAP`** (submit by 7 s on easy days to win response-time ties). Re-solving the 36 real days at 6, 12 and 26 s/day gave 3820, 3819 and 3830. The extra time is worth about 1 udon per match, which beats any tie-break.
+
+## VN 2026-12-09 night: two-machine setup for the contest
+
+- **Codex read-only audit** of the contest path (`.bench/vn2026/codex-audit/REPORT-stdout.md`):
+  - The solver routing is correct for 4, 8 and 10 teams.
+  - The risks it found (HTTP 429 and timeouts, clock skew, a short selection window) are handled operationally: logger off, NTP within 0.5 s, start the launcher when the selection window opens. No code change the night before.
+- **C013 cluster mode was unusable on VN-style maps.** Akashi's validator required spots and agent starts on plain land, so the coordinator died at select and HEX played alone.
+  - `.bench/akashi-c013vn` commit 94cd2e1 accepts any non-pond cell. Built as `bin/akashi-c013vn2.exe`, 28 tests pass.
+  - Parallel mode never validated, so single-PC behaviour is unchanged.
+- **C013 on two PCs (32 threads) against one PC**, 12 s/day, 6 hard and medium3 maps × 2 reps:
+  - +105 udons in total. Khard30p 515 vs 441 and 517 vs 489.
+  - The 1-PC engine lost 3 brand-days once; the 2-PC engine lost none.
+- **Live smoke with the new contest command** (PC2 runs `pc2-workers.cmd`: a C013 worker at Normal priority and a HEX worker at BelowNormal):
+  - Hard Vhard33: 834 udons. The 1-PC engine scored 830 and HEX alone 826. C013 lost no brand-day; on one PC it lost 2 and the guard rescued them.
+  - Easy VKUe4: 522 udons (1-PC 520).
+- **New contest command:** `run-match.ps1 -GameId <id> -ClusterBind 0.0.0.0:9737 -Peer 172.26.7.240:39370/16/15 -SelectMs 9000`, with engine default `akashi-c013vn2`.
