@@ -760,11 +760,29 @@ impl DayRepresentation {
         road_state: &[i32],
         prev_road_stays: Option<&[i32]>,
         spot_stocks: &[i32],
+        match_collected_chains: &BitMask256,
+        agent_types: &[i32],
+        agent_cells: &[i32],
+        current_day_1idx: i32,
+        crowd_hist: Option<&CrowdStateHistory>,
+    ) -> Box<Self> {
+        Self::build_with_thread_limit(
+            cfg, road_state, prev_road_stays, spot_stocks, match_collected_chains,
+            agent_types, agent_cells, current_day_1idx, crowd_hist, usize::MAX,
+        )
+    }
+
+    pub(crate) fn build_with_thread_limit(
+        cfg: &MatchConfig,
+        road_state: &[i32],
+        prev_road_stays: Option<&[i32]>,
+        spot_stocks: &[i32],
         _match_collected_chains: &BitMask256,
         _agent_types: &[i32],
         agent_cells: &[i32],
         current_day_1idx: i32,
         crowd_hist: Option<&CrowdStateHistory>,
+        worker_limit: usize,
     ) -> Box<Self> {
         let num_cells = cfg.num_cells.min(MAX_CELLS);
         let grid = GridInfo::new(cfg.width, cfg.height, &cfg.terrain, road_state);
@@ -1194,7 +1212,7 @@ impl DayRepresentation {
             hw_t.clamp(2, 4).min(num_nodes)
         } else {
             hw_t.clamp(2, 16).min(num_nodes)
-        };
+        }.min(worker_limit);
 
         struct NodeRowOut {
             row_arcs: Vec<[MacroArc; MAX_PARETO_K]>,

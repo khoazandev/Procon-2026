@@ -42,6 +42,9 @@ pub struct PlayArgs {
     pub budget_sec: f64,
     pub threads: usize,
     pub cluster_bind: Option<String>,
+    pub engine: Option<PathBuf>,
+    pub engine_select_ms: Option<f64>,
+    pub poll_min_ms: Option<u64>,
     pub verbose: bool,
 }
 
@@ -122,6 +125,7 @@ pub enum CliCommand {
     Serve(ServeArgs),
     SelfPlay(SelfPlayArgs),
     Diagnose(DiagnoseArgs),
+    SolveState { path: PathBuf, budget_sec: f64, threads: usize, seeds: usize },
     Worker(WorkerArgs),
     BenchMock(BenchSuiteArgs),
     BenchVn(BenchSuiteArgs),
@@ -313,6 +317,9 @@ fn parse_play_args(tokens: &[String]) -> Result<CliCommand, String> {
     let mut budget_sec = 2.0f64;
     let mut threads = 0usize;
     let mut cluster_bind: Option<String> = None;
+    let mut engine: Option<PathBuf> = None;
+    let mut engine_select_ms: Option<f64> = None;
+    let mut poll_min_ms: Option<u64> = None;
     let mut verbose = false;
 
     let mut i = 0usize;
@@ -361,6 +368,24 @@ fn parse_play_args(tokens: &[String]) -> Result<CliCommand, String> {
                 }
                 cluster_bind = Some(b.to_string());
             }
+            "--engine" => {
+                let e = next_val(tokens, &mut i, "--engine")?;
+                if e.trim().is_empty() {
+                    return Err("flag '--engine' must not be empty".to_string());
+                }
+                engine = Some(PathBuf::from(e));
+            }
+            "--engine-select-ms" => {
+                engine_select_ms = Some(parse_f64_flag(
+                    next_val(tokens, &mut i, "--engine-select-ms")?,
+                    "--engine-select-ms",
+                )?);
+            }
+            "--poll-min-ms" => {
+                poll_min_ms = Some(
+                    parse_usize_flag(next_val(tokens, &mut i, "--poll-min-ms")?, "--poll-min-ms")? as u64,
+                );
+            }
             "--verbose" => {
                 verbose = true;
             }
@@ -385,6 +410,9 @@ fn parse_play_args(tokens: &[String]) -> Result<CliCommand, String> {
         budget_sec,
         threads,
         cluster_bind,
+        engine,
+        engine_select_ms,
+        poll_min_ms,
         verbose,
     }))
 }
@@ -588,6 +616,36 @@ fn parse_diagnose_args(tokens: &[String]) -> Result<CliCommand, String> {
     Ok(CliCommand::Diagnose(a))
 }
 
+fn parse_solve_state_args(tokens: &[String]) -> Result<CliCommand, String> {
+    let Some(path) = tokens.first() else {
+        return Err("solve-state requires a state JSON path".into());
+    };
+    if matches!(path.as_str(), "--help" | "-h") {
+        return Ok(CliCommand::Help);
+    }
+    if path.starts_with("--") {
+        return Err("solve-state requires a state JSON path before its options".into());
+    }
+    let mut budget_sec = 2.0;
+    let mut threads = 0;
+    let mut seeds = 1;
+    let mut i = 1;
+    while i < tokens.len() {
+        let flag = tokens[i].as_str();
+        match flag {
+            "--budget" => budget_sec = parse_f64_flag(next_val(tokens, &mut i, flag)?, flag)?,
+            "--threads" => threads = parse_usize_flag(next_val(tokens, &mut i, flag)?, flag)?,
+            "--seeds" => seeds = parse_usize_flag(next_val(tokens, &mut i, flag)?, flag)?,
+            _ => return Err(format!("unknown option '{flag}' for 'solve-state'")),
+        }
+        i += 1;
+    }
+    if seeds == 0 {
+        return Err("--seeds must be positive".into());
+    }
+    Ok(CliCommand::SolveState { path: PathBuf::from(path), budget_sec, threads, seeds })
+}
+
 pub fn parse_cli_args<I, S>(args: I) -> Result<CliCommand, String>
 where
     I: IntoIterator<Item = S>,
@@ -610,6 +668,7 @@ where
         "serve" => parse_serve_args(rest),
         "selfplay" => parse_selfplay_args(rest),
         "diagnose" => parse_diagnose_args(rest),
+        "solve-state" => parse_solve_state_args(rest),
         "worker" => parse_worker_args(rest),
         "bench-mock" => match parse_bench_args(rest, ".bench/mock_contest.json", None, false, false)? {
             Some(b) => Ok(CliCommand::BenchMock(b)),
@@ -649,6 +708,7 @@ SUBCOMMANDS:
   serve        Local match server (VN + JP API) with in-process bots, for offline testing
   selfplay     Multi-process self-play arena (N child 'play' clients vs local deadline server)
   diagnose     Classify every lost chain-day (UNREACHABLE_STEPS / UNREACHABLE_FUEL / REACHABLE_MISSED)
+  solve-state  Solve one captured arena day
   worker       Run PC 2 Core i5 LAN Cluster Worker & Day d+1 Oracle (zero HTTP calls)
   bench-mock   Run 20-team parallel shared-traffic arena on VN Mock Contest maps (8 maps)
   bench-vn     Run solo VN Practice benchmark against captured VN leaderboard (5 maps: Q1..Q5)
@@ -662,6 +722,7 @@ VN CREDENTIALS (each: flag > env > account file, default .secrets/vn_account.txt
 PLAY OPTIONS:
   hexudon play [--server vn|jp] [--question Q1 | --game-id <ID>] [--mode live|practice|competitive]
                [--margin 3.0] [--budget 2.0] [--threads 0] [--cluster-bind <IP:PORT>] [--verbose]
+               [--engine <EXE>] [--engine-select-ms 9000] [--poll-min-ms 220]
   hexudon play --server jp --url <URL> --token <TOK> ...
 
 GAMES / PRACTICE OPTIONS:
@@ -681,6 +742,7 @@ SELFPLAY OPTIONS:
 
 DIAGNOSE OPTIONS:
   hexudon diagnose [--map final_m1] [--budget 2.0] [--teams 10] [--threads 0] [--out .bench/diagnose_<map>.json]
+  hexudon solve-state <state.json> [--budget 2.0] [--threads 0] [--seeds 1]
 
 WORKER OPTIONS:
   hexudon worker --connect <IP:PORT> [--threads 0]
@@ -697,7 +759,7 @@ BENCHMARK OPTIONS:
 
 fn detect_repo_root() -> PathBuf {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    if cwd.join("official/jp/maps").exists() || cwd.join(".bench/vn").exists() {
+    if cwd.join("official/jp/maps").exists() || cwd.join("official/vn/maps").exists() {
         return cwd;
     }
     if cwd
@@ -712,7 +774,7 @@ fn detect_repo_root() -> PathBuf {
     }
     if let Ok(exe) = std::env::current_exe() {
         for anc in exe.ancestors() {
-            if anc.join("official/jp/maps").exists() || anc.join(".bench/vn").exists() {
+            if anc.join("official/jp/maps").exists() || anc.join("official/vn/maps").exists() {
                 return anc.to_path_buf();
             }
         }
@@ -812,6 +874,16 @@ fn print_live_report(tag: &str, rep: &hexudon_v2::http_client::LiveMatchReport) 
 }
 
 fn run_play(args: PlayArgs) -> Result<(), String> {
+    // Before any thread starts: the engine and its timing knobs are read from the environment.
+    if let Some(p) = &args.engine {
+        std::env::set_var("HEXUDON_LIVE_ENGINE_EXE", p);
+    }
+    if let Some(ms) = args.engine_select_ms {
+        std::env::set_var("HEXUDON_ENGINE_SELECT_MS", ms.to_string());
+    }
+    if let Some(ms) = args.poll_min_ms {
+        std::env::set_var("HEXUDON_DAY_POLL_MIN_MS", ms.to_string());
+    }
     let threads = resolve_threads(args.threads);
     let commander = if let Some(ref bind_addr) = args.cluster_bind {
         Some(hexudon_v2::cluster::ClusterCommander::bind(bind_addr)?)
@@ -919,7 +991,7 @@ fn run_games(auth: AuthArgs) -> Result<(), String> {
 
 /// Captured leaderboard top-1 `(chains, daily, udons)` keyed by question id.
 fn load_practice_top1(root: &Path) -> HashMap<String, (i64, i64, i64)> {
-    let Ok(text) = std::fs::read_to_string(root.join(".bench/vn/practice_maps.json")) else {
+    let Ok(text) = std::fs::read_to_string(root.join("official/vn/maps/practice_maps.json")) else {
         return HashMap::new();
     };
     let Ok(doc) = parse_json(&text) else { return HashMap::new() };
@@ -1110,24 +1182,6 @@ fn compare_selfplay_pair(baseline: &JsonVal, candidate: &JsonVal) -> Option<(&'s
     }, "cumulative_response_time"))
 }
 
-const PAIRED_BASELINE_STRIP_ENVS: &[&str] = &[
-    "HEXUDON_MIDDAY_BEAM",
-    "HEXUDON_JOINT_EOD",
-    "HEXUDON_ARCHIVE_TAIL",
-    "HEXUDON_SHADOW_REJECT",
-    "HEXUDON_FIX_COL_SPLIT",
-    "HEXUDON_FIX_Q4_TIGHT76",
-    "HEXUDON_FIX_CORNER_SPAN",
-    "HEXUDON_FIX_SOLO_ALL",
-    "HEXUDON_CAND_OUTLIER_PARK",
-    "HEXUDON_CAND_HK_JAM_GUARD",
-    "HEXUDON_CAND_SINGLE_OV_SPLIT",
-    "HEXUDON_VN_COMBO",
-    "HEXUDON_DISABLE_CROWD_ROLLOUT",
-    "HEXUDON_DISABLE_VN_COMBO",
-    "HEXUDON_ONLINE_FAST_ROLES",
-];
-
 fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
     use hexudon_v2::server::{find_bench_map, spawn_server, LocalMatch, ServeOptions};
     use std::process::{Child, Command, Output, Stdio};
@@ -1228,11 +1282,6 @@ fn run_selfplay(a: SelfPlayArgs) -> Result<(), String> {
         ])
         .stdout(Stdio::from(std::fs::File::create(&stdout).map_err(|e| format!("{}: {}", stdout.display(), e))?))
         .stderr(Stdio::from(std::fs::File::create(&stderr).map_err(|e| format!("{}: {}", stderr.display(), e))?));
-        if pair.is_some() && cname != "candidate" {
-            for &flag in PAIRED_BASELINE_STRIP_ENVS {
-                cmd.env_remove(flag);
-            }
-        }
         if a.server == ServerKind::Vn {
             cmd.args(["--game-id", &game_id]);
         }
@@ -1579,6 +1628,9 @@ fn run_cli() -> Result<(), String> {
         CliCommand::PracticeAll(a) => run_practice_all(a),
         CliCommand::Serve(a) => run_serve(a),
         CliCommand::SelfPlay(a) => run_selfplay(a),
+        CliCommand::SolveState { path, budget_sec, threads, seeds } => {
+            hexudon_v2::arena::solve_saved_state(&path, budget_sec, threads, seeds)
+        }
         CliCommand::Diagnose(a) => {
             let root = detect_repo_root();
             let cfg_json = hexudon_v2::server::find_bench_map(&root, &a.map)?;
@@ -1699,348 +1751,5 @@ fn main() {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn selfplay_accepts_paired_clients_and_protocol() {
-        assert!(parse_cli_args([
-            "hexudon", "selfplay", "--clients", "2", "--server", "jp",
-            "--baseline-exe", "old.exe", "--candidate-exe", "new.exe", "--swap-slots",
-        ]).is_ok());
-        assert!(parse_cli_args(["hexudon", "selfplay", "--baseline-exe", "old.exe"]).is_err());
-        assert!(parse_cli_args(["hexudon", "selfplay", "--candidate-exe", "new.exe"]).is_err());
-        for req in [
-            "HEXUDON_FIX_COL_SPLIT",
-            "HEXUDON_FIX_Q4_TIGHT76",
-            "HEXUDON_FIX_CORNER_SPAN",
-            "HEXUDON_FIX_SOLO_ALL",
-            "HEXUDON_CAND_OUTLIER_PARK",
-            "HEXUDON_CAND_HK_JAM_GUARD",
-            "HEXUDON_CAND_SINGLE_OV_SPLIT",
-            "HEXUDON_VN_COMBO",
-            "HEXUDON_DISABLE_CROWD_ROLLOUT",
-            "HEXUDON_DISABLE_VN_COMBO",
-        ] {
-            assert!(PAIRED_BASELINE_STRIP_ENVS.contains(&req), "missing strip env {req}");
-        }
-    }
-
-    #[test]
-    fn test_cli_arg_parsing_all_subcommands() {
-        let cmd_all = parse_cli_args([
-            "hexudon",
-            "bench-all",
-            "--budget",
-            "2.0",
-            "--verbose-days",
-        ])
-        .expect("parse bench-all");
-        assert_eq!(
-            cmd_all,
-            CliCommand::BenchAll(BenchSuiteArgs {
-                budget_sec: 2.0,
-                teams: None,
-                threads: 0,
-                maps: None,
-                out: PathBuf::from(".bench/rust_full_results.json"),
-                verbose_days: true,
-                coverage_retries: 0,
-            })
-        );
-
-        let cmd_play = parse_cli_args([
-            "hexudon",
-            "play",
-            "--server",
-            "vn",
-            "--url",
-            "https://hexudon.hairbui76.id.vn",
-            "--token",
-            "t",
-            "--game-id",
-            "g1",
-            "--mode",
-            "competitive",
-        ])
-        .expect("parse play vn");
-        assert_eq!(
-            cmd_play,
-            CliCommand::Play(PlayArgs {
-                server: ServerKind::Vn,
-                auth: AuthArgs {
-                    url: Some("https://hexudon.hairbui76.id.vn".to_string()),
-                    token: Some("t".to_string()),
-                    ..AuthArgs::default()
-                },
-                game_id: Some("g1".to_string()),
-                question: None,
-                mode: Some(MatchMode::Competitive),
-                margin_sec: 3.0,
-                budget_sec: 2.0,
-                threads: 0,
-                cluster_bind: None,
-                verbose: false,
-            })
-        );
-
-        let cmd_play_jp = parse_cli_args([
-            "hexudon",
-            "play",
-            "--server=jp",
-            "--url=http://127.0.0.1:8080",
-            "--token=tok123",
-            "--margin=2.5",
-            "--budget=1.2",
-            "--threads=4",
-            "--cluster-bind=0.0.0.0:9737",
-            "--verbose",
-        ])
-        .expect("parse play jp");
-        assert_eq!(
-            cmd_play_jp,
-            CliCommand::Play(PlayArgs {
-                server: ServerKind::Jp,
-                auth: AuthArgs {
-                    url: Some("http://127.0.0.1:8080".to_string()),
-                    token: Some("tok123".to_string()),
-                    ..AuthArgs::default()
-                },
-                game_id: None,
-                question: None,
-                mode: None,
-                margin_sec: 2.5,
-                budget_sec: 1.2,
-                threads: 4,
-                cluster_bind: Some("0.0.0.0:9737".to_string()),
-                verbose: true,
-            })
-        );
-
-        let cmd_worker_default = parse_cli_args([
-            "hexudon",
-            "worker",
-            "--connect",
-            "192.168.137.1:9737",
-        ])
-        .expect("parse worker default");
-        assert_eq!(
-            cmd_worker_default,
-            CliCommand::Worker(WorkerArgs {
-                connect: "192.168.137.1:9737".to_string(),
-                threads: 0,
-            })
-        );
-
-        let cmd_worker_threads = parse_cli_args([
-            "hexudon",
-            "worker",
-            "--connect=127.0.0.1:9737",
-            "--threads=8",
-        ])
-        .expect("parse worker threads");
-        assert_eq!(
-            cmd_worker_threads,
-            CliCommand::Worker(WorkerArgs {
-                connect: "127.0.0.1:9737".to_string(),
-                threads: 8,
-            })
-        );
-        assert!(parse_cli_args(["hexudon", "worker"]).is_err());
-
-        let cmd_mock = parse_cli_args([
-            "hexudon",
-            "bench-mock",
-            "--budget",
-            "0.5",
-            "--threads",
-            "8",
-            "--maps",
-            "Q01",
-            "--out",
-            ".bench/custom_mock.json",
-        ])
-        .expect("parse bench-mock");
-        assert_eq!(
-            cmd_mock,
-            CliCommand::BenchMock(BenchSuiteArgs {
-                budget_sec: 0.5,
-                teams: None,
-                threads: 8,
-                maps: Some("Q01".to_string()),
-                out: PathBuf::from(".bench/custom_mock.json"),
-                verbose_days: false,
-                coverage_retries: 0,
-            })
-        );
-
-        let cmd_vn = parse_cli_args([
-            "hexudon", "bench-vn", "--maps", "Q2", "--coverage-retries", "50",
-        ]).expect("parse bench-vn");
-        assert_eq!(
-            cmd_vn,
-            CliCommand::BenchVn(BenchSuiteArgs {
-                budget_sec: 2.0,
-                teams: None,
-                threads: 0,
-                maps: Some("Q2".to_string()),
-                out: PathBuf::from(".bench/vn_rust.json"),
-                verbose_days: false,
-                coverage_retries: 50,
-            })
-        );
-
-        let cmd_jp = parse_cli_args([
-            "hexudon",
-            "bench-jp",
-            "--teams",
-            "6",
-            "--budget",
-            "1.5",
-        ])
-        .expect("parse bench-jp");
-        assert_eq!(
-            cmd_jp,
-            CliCommand::BenchJp(BenchSuiteArgs {
-                budget_sec: 1.5,
-                teams: Some(6),
-                threads: 0,
-                maps: None,
-                out: PathBuf::from(".bench/jp_rust.json"),
-                verbose_days: false,
-                coverage_retries: 0,
-            })
-        );
-
-        assert_eq!(
-            parse_cli_args(["hexudon", "--help"]).expect("parse --help"),
-            CliCommand::Help
-        );
-        assert!(parse_cli_args(["hexudon", "play", "--server", "jp"]).is_err());
-        assert!(parse_cli_args(["hexudon", "unknown-cmd"]).is_err());
-
-        // VN play defaults: server=vn, question resolved later, account file override.
-        match parse_cli_args(["hexudon", "play", "-q", "Q2", "--account", "x.txt"]).unwrap() {
-            CliCommand::Play(p) => {
-                assert_eq!(p.server, ServerKind::Vn);
-                assert_eq!(p.question.as_deref(), Some("Q2"));
-                assert_eq!(p.auth.account, Some(PathBuf::from("x.txt")));
-                assert_eq!(p.mode, None);
-            }
-            other => panic!("unexpected {:?}", other),
-        }
-        assert!(matches!(parse_cli_args(["hexudon", "games"]).unwrap(), CliCommand::Games(_)));
-        match parse_cli_args(["hexudon", "practice-all", "--maps", "Q3", "--no-reset", "--budget=1"]).unwrap() {
-            CliCommand::PracticeAll(a) => {
-                assert_eq!(a.maps.as_deref(), Some("Q3"));
-                assert!(!a.reset);
-                assert_eq!(a.budget_sec, 1.0);
-            }
-            other => panic!("unexpected {:?}", other),
-        }
-        match parse_cli_args(["hexudon", "selfplay", "--map", "Q01", "--clients=20", "--day-seconds=6"]).unwrap() {
-            CliCommand::SelfPlay(s) => {
-                assert_eq!(s.map, "Q01");
-                assert_eq!(s.clients, 20);
-                assert_eq!(s.budget_sec, 0.5);
-                assert_eq!(s.threads, 1);
-                assert_eq!(s.day_seconds, 6.0);
-                assert_eq!(s.out, PathBuf::from(".bench/selfplay.json"));
-            }
-            other => panic!("unexpected {:?}", other),
-        }
-        assert_eq!(
-            parse_live_finish_line("x\nVN match finished: days=10 chains=20 daily_sum=198 udons=640 mismatches=0\n"),
-            Some((10, 20, 198, 640, 0, false))
-        );
-        assert_eq!(
-            parse_live_finish_line("VN match finished: days=10 chains=20 daily_sum=198 udons=640 mismatches=0 score_verified=true"),
-            Some((10, 20, 198, 640, 0, true))
-        );
-        match parse_cli_args(["hexudon", "diagnose", "--map", "semi_m4", "--teams=8"]).unwrap() {
-            CliCommand::Diagnose(d) => {
-                assert_eq!(d.map, "semi_m4");
-                assert_eq!(d.teams, 8);
-                assert_eq!(d.budget_sec, 2.0);
-            }
-            other => panic!("unexpected {:?}", other),
-        }
-    }
-
-    #[test]
-    fn parse_diagnose_accepts_from_day_and_state_in() {
-        let cmd = parse_cli_args([
-            "hexudon",
-            "diagnose",
-            "--map",
-            "Q1",
-            "--teams",
-            "1",
-            "--budget",
-            "0.05",
-            "--from-day",
-            "6",
-            "--to-day",
-            "8",
-            "--state-in",
-            ".bench/diagnose_Q1.json",
-        ])
-        .expect("diagnose flags should parse");
-        match cmd {
-            CliCommand::Diagnose(d) => {
-                assert_eq!(d.from_day, 6);
-                assert_eq!(d.to_day, Some(8));
-                assert_eq!(
-                    d.state_in.as_deref(),
-                    Some(std::path::Path::new(".bench/diagnose_Q1.json"))
-                );
-            }
-            _ => panic!("expected Diagnose command"),
-        }
-    }
-
-    #[test]
-    fn test_parse_kv_account_file() {
-        let kv = parse_kv("# c\nurl=https://x\nusername= u1 \npassword=\n\ngame_id=g=1\n");
-        assert_eq!(kv.get("url").map(String::as_str), Some("https://x"));
-        assert_eq!(kv.get("username").map(String::as_str), Some("u1"));
-        assert!(!kv.contains_key("password"));
-        assert_eq!(kv.get("game_id").map(String::as_str), Some("g=1"));
-    }
-
-    #[test]
-    fn compare_selfplay_pair_resolves_complete_tie_and_rejects_missing_timing() {
-        let base_ok = parse_json(
-            r#"{"distinct_types":25,"cumulative_daily_types":149,"total_servings":159,"cumulative_response_time":12.9864948}"#,
-        )
-        .unwrap();
-        let cand_ok = parse_json(
-            r#"{"distinct_types":25,"cumulative_daily_types":149,"total_servings":159,"cumulative_response_time":12.967943}"#,
-        )
-        .unwrap();
-        let base_null = parse_json(
-            r#"{"distinct_types":25,"cumulative_daily_types":149,"total_servings":159,"cumulative_response_time":null}"#,
-        )
-        .unwrap();
-        let cand_null = parse_json(
-            r#"{"distinct_types":25,"cumulative_daily_types":149,"total_servings":159,"cumulative_response_time":null}"#,
-        )
-        .unwrap();
-
-        assert_eq!(
-            compare_selfplay_pair(&base_ok, &cand_ok),
-            Some(("win", "cumulative_response_time"))
-        );
-        assert_eq!(
-            compare_selfplay_pair(&cand_ok, &base_ok),
-            Some(("loss", "cumulative_response_time"))
-        );
-        assert_eq!(
-            compare_selfplay_pair(&cand_ok, &cand_ok),
-            Some(("tie", "cumulative_response_time"))
-        );
-        assert_eq!(compare_selfplay_pair(&base_null, &cand_ok), None);
-        assert_eq!(compare_selfplay_pair(&base_ok, &cand_null), None);
-        assert_eq!(compare_selfplay_pair(&base_null, &cand_null), None);
-    }
-}
+#[path = "main_tests.rs"]
+mod tests;

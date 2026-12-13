@@ -102,6 +102,13 @@ fn now_unix() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
+/// `startsAt` for a new match. HEXUDON_SERVE_SELECT_SEC (unset = 0) puts it that many seconds
+/// ahead, like the VN agent-selection window, so live clients get a real role window locally.
+fn starts_at_unix() -> f64 {
+    let ahead = std::env::var("HEXUDON_SERVE_SELECT_SEC").ok().and_then(|v| v.parse::<f64>().ok());
+    now_unix() + ahead.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(0.0)
+}
+
 fn obj(pairs: Vec<(&str, JsonVal)>) -> JsonVal {
     JsonVal::Obj(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
 }
@@ -144,7 +151,7 @@ impl LocalMatch {
                 });
             if let Some(prob) = prob_slot {
                 prob.push(("players".to_string(), num(players)));
-                prob.push(("startsAt".to_string(), num(now_unix())));
+                prob.push(("startsAt".to_string(), num(starts_at_unix())));
                 if let Some(s) = opts.day_seconds {
                     let n = prob
                         .iter()
@@ -157,7 +164,7 @@ impl LocalMatch {
                 pairs.retain(|(k, _)| k != "teams");
             } else {
                 pairs.push(("players".to_string(), num(players)));
-                pairs.push(("startsAt".to_string(), num(now_unix())));
+                pairs.push(("startsAt".to_string(), num(starts_at_unix())));
                 if let Some(s) = opts.day_seconds {
                     let n = opts.cfg_json.get("daySteps").and_then(|d| d.as_arr()).map_or(0, |a| a.len());
                     pairs.push(("daySeconds".to_string(), JsonVal::Arr(vec![num(s); n])));
@@ -884,10 +891,10 @@ pub fn serve_on(listener: TcpListener, m: LocalMatch) {
     }
 }
 
-/// Finds a map config by name in `.bench/vn/*_maps.json` or `official/jp/maps/*.json`.
+/// Finds a map config by name in `official/vn/maps/*_maps.json` or `official/jp/maps/*.json`.
 pub fn find_bench_map(repo_root: &std::path::Path, name: &str) -> Result<JsonVal, String> {
     let mut known = Vec::new();
-    for f in [".bench/vn/practice_maps.json", ".bench/vn/mock_contest_maps.json"] {
+    for f in ["official/vn/maps/practice_maps.json", "official/vn/maps/mock_contest_maps.json"] {
         let Ok(text) = std::fs::read_to_string(repo_root.join(f)) else { continue };
         let doc = parse_json(&text).map_err(|e| format!("{}: {}", f, e))?;
         for m in doc.get("maps").and_then(|v| v.as_arr()).unwrap_or(&[]) {

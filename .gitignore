@@ -1,26 +1,32 @@
+/rust_v2/target/
+/rust_v2/bin/
+/target/
+/.bench/
+/.secrets/
+/logs/
+/tools/contest/contest.local.json
+/.claude/settings.local.json
+/CLAUDE.local.md
+/.agents/skills/procon37-*/
+/.agents/skills/yomiyasu/
+/.agents/hooks.json
+/.agents/rules/
+/.superpowers/
+/.collab/
+/abvku/
+/archive/
+/lan/
+/THI.bat
+/tools/cli-remote-bot/
+/tools/contest-mode/
+/tools/run-2pc.ps1
+/rust_v2/src/udon_hunt.rs
+/rust_v2/src/udon_hunt/
+__pycache__/
 .idea/
 .vscode/
 .cache/
-.superpowers/
 scratch/
-
-# Local credentials (NEVER commit)
-.secrets/
-
-# Offline benchmark outputs and local datasets
-.bench/
-
-# Collaboration logs
-.collab/from_*.md
-.collab/scoreboard.jsonl
-
-# Official JP local server binary (re-download from procon.gr.jp, see official/README.md)
-official/jp/server/*.exe
-
-# Native Rust build artifacts
-rust_v2/bin/*.dll
-rust_v2/bin/*.exe
-rust_v2/target/
 *.o
 *.exp
 *.lib

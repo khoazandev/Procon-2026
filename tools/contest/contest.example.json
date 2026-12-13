@@ -1,0 +1,15 @@
+{
+  "url": "https://contest.example",
+  "team_id": 0,
+  "exe": "rust_v2/bin/hexudon.exe",
+  "engine_exe": "",
+  "peer": "",
+  "cluster_bind": "0.0.0.0:9737",
+  "pc2_hint": "",
+  "pc2_ssh_host": "peer",
+  "pc2_repo": "",
+  "token_file": ".secrets/cluster-token.txt",
+  "select_ms": 9000,
+  "margin": 3,
+  "poll_min_ms": 220
+}

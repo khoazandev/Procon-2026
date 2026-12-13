@@ -2,13 +2,6 @@ use crate::grid::{BitMask256, GridInfo, INF_DIST, MAX_AGENTS, MAX_CELLS, MAX_CHA
 use crate::sim::{simulate_day_trace, FlatPlan};
 use crate::wire::{make_emergency_wait_plan, MatchConfig};
 
-const HEAP_CAP: usize = MAX_CELLS * 6 + 8;
-
-#[inline]
-fn box_arr<T: Copy, const N: usize>(val: T) -> Box<[T; N]> {
-    vec![val; N].into_boxed_slice().try_into().unwrap_or_else(|_| unreachable!())
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TacticalStyle {
     Blitz,
@@ -22,890 +15,13 @@ pub struct SeedDayOut {
     pub spot_tours: Vec<Vec<i32>>,
 }
 
-struct LazySssp {
-    n: usize,
-    grid: Box<GridInfo>,
-    is_target: Box<[u8; MAX_CELLS]>,
-    num_targets: usize,
-    enter_delta: [Box<[i32; MAX_CELLS]>; 3],
-    modes: [i32; 3], // 0: primary patrol, 1: eco patrol (1), 2: tanker (2)
-    slot_map: Box<[i32; 3 * MAX_CELLS]>,
-    num_entries: usize,
-    slab_valid: Vec<u8>,
-    slab_steps: Vec<i32>,
-    slab_fuel: Vec<i32>,
-    slab_pcell: Vec<i16>,
-    slab_pdir: Vec<i8>,
-    dist_k: Box<[u32; MAX_CELLS]>,
-    seen_gen: Box<[u32; MAX_CELLS]>,
-    gen_id: u32,
-    pool_node: Vec<u16>,
-    pool_dist: Vec<u32>,
-    pool_next: Vec<i32>,
-}
+mod sssp;
+use sssp::*;
 
-impl LazySssp {
-    fn new(
-        cfg: &MatchConfig,
-        road_state: &[i32],
-        spot_stocks: &[i32],
-        agent_cells: &[i32],
-        is_last_day: bool,
-        next_ds: i32,
-        primary_mode: i32,
-    ) -> Self {
-        let n = cfg.num_cells.min(MAX_CELLS).max(1);
-        let grid = Box::new(GridInfo::new(cfg.width, cfg.height, &cfg.terrain, road_state));
-        let mut is_target = box_arr::<u8, MAX_CELLS>(0);
-        let mut num_targets = 0usize;
-        for &ac in agent_cells.iter().take(cfg.num_agents) {
-            if ac >= 0 && (ac as usize) < n && grid.is_pond[ac as usize] == 0 && is_target[ac as usize] == 0 {
-                is_target[ac as usize] = 1;
-                num_targets += 1;
-            }
-        }
-        for &sc in cfg.spot_cell.iter().take(cfg.num_spots) {
-            if sc >= 0 && (sc as usize) < n && grid.is_pond[sc as usize] == 0 && is_target[sc as usize] == 0 {
-                is_target[sc as usize] = 1;
-                num_targets += 1;
-            }
-        }
-        let mut road_pen = box_arr::<i32, MAX_CELLS>(0);
-        let mut spot_bonus = box_arr::<i32, MAX_CELLS>(0);
-
-        if !is_last_day {
-            let eff_players = (cfg.players.max(1)) as f64;
-            let eff_busy = if cfg.busy > 0.0 { cfg.busy } else { 4.0 };
-            let eff_jam = if cfg.jammed > eff_busy { cfg.jammed } else { eff_busy * 2.0 };
-            let fragile = eff_busy * eff_players <= 2.5;
-            let urgency = if next_ds <= 76 { 1.35 } else { 0.95 };
-            for c in 0..n {
-                if grid.is_road[c] != 0 {
-                    let sc_c = grid.step_cost[c] as i32;
-                    let proj_flow = (sc_c as f64) / eff_players;
-                    if proj_flow >= eff_jam {
-                        let base = if fragile { 14_000.0 } else { 5_500.0 };
-                        road_pen[c] = (base * urgency) as i32;
-                    } else if proj_flow >= eff_busy {
-                        let base = if fragile { 5_200.0 } else { 1_400.0 };
-                        road_pen[c] = (base * urgency) as i32;
-                    }
-                }
-            }
-        }
-        for s in 0..cfg.num_spots.min(spot_stocks.len()) {
-            if spot_stocks[s] > 0 {
-                let sc = cfg.spot_cell[s] as usize;
-                if sc < n {
-                    spot_bonus[sc] = 1;
-                }
-            }
-        }
-
-        let modes = [primary_mode, 1, 2];
-        let build_enter_delta = |mk: i32| -> Box<[i32; MAX_CELLS]> {
-            let mut v_out = box_arr::<i32, MAX_CELLS>(0);
-            for v in 0..n {
-                let rd_v = grid.is_road[v] as i32;
-                let pen_v = road_pen[v];
-                let sb_v = if mk == 2 { 0 } else { spot_bonus[v] };
-                v_out[v] = match mk {
-                    0 | 1 => rd_v + (pen_v.min(3_200) >> 6) - sb_v,
-                    2 => rd_v * 2 + (pen_v.min(3_000) >> 6),
-                    3 => rd_v + (pen_v.min(6_400) >> 6) - sb_v,
-                    _ => rd_v * 4 + (pen_v.min(6_400) >> 5) - sb_v,
-                };
-            }
-            v_out
-        };
-        let enter_delta = [
-            build_enter_delta(modes[0]),
-            build_enter_delta(modes[1]),
-            build_enter_delta(modes[2]),
-        ];
-
-        let init_cap = (num_targets + 16) * n;
-        Self {
-            n,
-            grid,
-            is_target,
-            num_targets,
-            enter_delta,
-            modes,
-            slot_map: box_arr::<i32, { 3 * MAX_CELLS }>(-1),
-            num_entries: 0,
-            slab_valid: vec![0u8; init_cap],
-            slab_steps: vec![0i32; init_cap],
-            slab_fuel: vec![0i32; init_cap],
-            slab_pcell: vec![0i16; init_cap],
-            slab_pdir: vec![0i8; init_cap],
-            dist_k: box_arr::<u32, MAX_CELLS>(0),
-            seen_gen: box_arr::<u32, MAX_CELLS>(0),
-            gen_id: 0,
-            pool_node: vec![0u16; HEAP_CAP],
-            pool_dist: vec![0u32; HEAP_CAP],
-            pool_next: vec![0i32; HEAP_CAP],
-        }
-    }
-
-    #[inline]
-    fn ensure(&mut self, slot: usize, src: usize) -> usize {
-        let eff_slot = if slot == 1 && self.modes[0] == 1 { 0 } else { slot };
-        let n = self.n;
-        let key = eff_slot * MAX_CELLS + src;
-        let existing = self.slot_map[key];
-        if existing >= 0 {
-            return existing as usize;
-        }
-
-        let idx = self.num_entries;
-        self.num_entries += 1;
-        let base_off = idx * n;
-        if base_off + n > self.slab_steps.len() {
-            let new_len = (base_off + n * 16).max(self.slab_steps.len() * 2);
-            self.slab_valid.resize(new_len, 0);
-            self.slab_steps.resize(new_len, 0);
-            self.slab_fuel.resize(new_len, 0);
-            self.slab_pcell.resize(new_len, 0);
-            self.slab_pdir.resize(new_len, 0);
-        }
-
-        let mode_kind = self.modes[eff_slot];
-
-        if src < n && self.grid.is_pond[src] == 0 {
-            self.gen_id = self.gen_id.wrapping_add(1);
-            if self.gen_id == 0 {
-                self.seen_gen.fill(0);
-                self.gen_id = 1;
-            }
-            let cur_gen = self.gen_id;
-
-            let grid = &*self.grid;
-            let step_cost = &grid.step_cost;
-            let fuel_cost = &grid.fuel_cost;
-            let neigh = &grid.neigh;
-            let is_tgt = &*self.is_target;
-            let mut rem_targets = if eff_slot != 2 { self.num_targets } else { usize::MAX };
-            let enter_d = &*self.enter_delta[eff_slot];
-            let dist_k = &mut *self.dist_k;
-            let seen_gen = &mut *self.seen_gen;
-            let pool_node = &mut self.pool_node;
-            let pool_dist = &mut self.pool_dist;
-            let pool_next = &mut self.pool_next;
-            let val_sl = &mut self.slab_valid[base_off..base_off + n];
-            let st_sl = &mut self.slab_steps[base_off..base_off + n];
-            let fl_sl = &mut self.slab_fuel[base_off..base_off + n];
-            let pc_sl = &mut self.slab_pcell[base_off..base_off + n];
-            let pd_sl = &mut self.slab_pdir[base_off..base_off + n];
-
-            let mut head = [-1i32; 512];
-            seen_gen[src] = cur_gen;
-            dist_k[src] = 0;
-            val_sl[src] = 1;
-            st_sl[src] = 0;
-            fl_sl[src] = 0;
-            pc_sl[src] = -1;
-            pd_sl[src] = -1;
-            pool_node[0] = src as u16;
-            pool_dist[0] = 0;
-            pool_next[0] = -1;
-            head[0] = 0;
-            let mut psz = 1usize;
-            let mut in_q = 1usize;
-            let mut cur_b = 0usize;
-
-            while in_q > 0 {
-                while head[cur_b] < 0 {
-                    cur_b = (cur_b + 1) & 511;
-                }
-                let eidx = head[cur_b] as usize;
-                head[cur_b] = pool_next[eidx];
-                in_q -= 1;
-
-                let u = pool_node[eidx] as usize;
-                let top_d = pool_dist[eidx];
-                if top_d > dist_k[u] || val_sl[u] == 2 {
-                    continue;
-                }
-                val_sl[u] = 2;
-                if eff_slot != 2 && is_tgt[u] != 0 {
-                    rem_targets -= 1;
-                    if rem_targets == 0 {
-                        break;
-                    }
-                }
-                let sc = step_cost[u] as i32;
-                let fc = fuel_cost[u] as i32;
-                let ns = st_sl[u] + sc;
-                let nf = fl_sl[u] + fc;
-                let nb_row = &neigh[u];
-                let u_base = match mode_kind {
-                    0 => sc * 64 + fc,
-                    1 => fc * 128 + sc * 8,
-                    2 => sc * 64,
-                    3 => sc * 64 + fc * 22,
-                    _ => sc * 64 + fc * 72,
-                };
-
-                let mut d = 0usize;
-                while d < 6 {
-                    let v_i = nb_row[d];
-                    d += 1;
-                    if v_i < 0 {
-                        continue;
-                    }
-                    let v = v_i as usize;
-                    let unvisited = seen_gen[v] != cur_gen;
-                    if !unvisited && val_sl[v] == 2 {
-                        continue;
-                    }
-                    let ew = (u_base + enter_d[v]).clamp(1, 511) as u32;
-                    let nd = top_d + ew;
-                    let cur_dk = dist_k[v];
-                    if unvisited
-                        || nd < cur_dk
-                        || (nd == cur_dk
-                            && (ns < st_sl[v] || (ns == st_sl[v] && nf < fl_sl[v])))
-                    {
-                        seen_gen[v] = cur_gen;
-                        dist_k[v] = nd;
-                        val_sl[v] = 1;
-                        st_sl[v] = ns;
-                        fl_sl[v] = nf;
-                        pc_sl[v] = u as i16;
-                        pd_sl[v] = (d - 1) as i8;
-                        if psz >= pool_node.len() {
-                            let new_cap = pool_node.len() * 2;
-                            pool_node.resize(new_cap, 0);
-                            pool_dist.resize(new_cap, 0);
-                            pool_next.resize(new_cap, 0);
-                        }
-                        let b = (nd as usize) & 511;
-                        pool_node[psz] = v as u16;
-                        pool_dist[psz] = nd;
-                        pool_next[psz] = head[b];
-                        head[b] = psz as i32;
-                        psz += 1;
-                        in_q += 1;
-                    }
-                }
-            }
-        }
-
-        self.slot_map[key] = idx as i32;
-        idx
-    }
-
-    #[inline]
-    fn dist(&mut self, slot: usize, u: i32, v: i32) -> (i32, i32) {
-        if u < 0 || v < 0 || (u as usize) >= self.n || (v as usize) >= self.n {
-            return (INF_DIST, INF_DIST);
-        }
-        if u == v {
-            return (0, 0);
-        }
-        let idx = self.ensure(slot, u as usize);
-        let off = idx * self.n + (v as usize);
-        if self.slab_valid[off] == 0 {
-            (INF_DIST, INF_DIST)
-        } else {
-            (self.slab_steps[off], self.slab_fuel[off])
-        }
-    }
-
-    fn path_dirs(&mut self, slot: usize, u: i32, v: i32) -> Option<(Vec<i32>, i32, i32)> {
-        if u == v {
-            return Some((Vec::new(), 0, 0));
-        }
-        let (ds, df) = self.dist(slot, u, v);
-        if ds >= INF_DIST {
-            return None;
-        }
-        let idx = self.ensure(slot, u as usize);
-        let base_off = idx * self.n;
-        let mut rev = Vec::with_capacity(32);
-        let mut cur = v as usize;
-        let target = u as usize;
-        let mut guard = 0usize;
-        while cur != target {
-            guard += 1;
-            if guard > self.n {
-                return None;
-            }
-            let d = self.slab_pdir[base_off + cur];
-            let p = self.slab_pcell[base_off + cur];
-            if d < 0 || p < 0 {
-                return None;
-            }
-            rev.push(d as i32);
-            cur = p as usize;
-        }
-        rev.reverse();
-        Some((rev, ds, df))
-    }
-}
-
-#[derive(Clone)]
-struct RoutePlanEval {
-    steps: i32,
-    end_fuel: i32,
-    mid_refuel: [i16; 2],
-    leg_slots: Vec<usize>,
-}
-
-#[inline]
-fn ensure_node_row(
-    sssp: &mut LazySssp,
-    slot: usize,
-    u_id: usize,
-    m_nodes: usize,
-    node_cells: &[i32],
-    table: &mut [(i32, i32)],
-    ready: &mut [bool],
-) {
-    if !ready[u_id] {
-        ready[u_id] = true;
-        let uc = node_cells[u_id];
-        if uc >= 0 && (uc as usize) < sssp.n {
-            let idx = sssp.ensure(slot, uc as usize);
-            let base_off = idx * sssp.n;
-            let row = &mut table[u_id * m_nodes..(u_id + 1) * m_nodes];
-            for v_id in 0..m_nodes {
-                let vc = node_cells[v_id];
-                if vc == uc {
-                    row[v_id] = (0, 0);
-                } else if vc >= 0 && (vc as usize) < sssp.n {
-                    let off = base_off + (vc as usize);
-                    if sssp.slab_valid[off] != 0 {
-                        row[v_id] = (sssp.slab_steps[off], sssp.slab_fuel[off]);
-                    }
-                }
-            }
-        }
-    }
-}
-
-#[inline]
-fn calc_tour_min_s0(
-    sssp: &mut LazySssp,
-    start_id: usize,
-    route: &[usize],
-    m_nodes: usize,
-    node_cells: &[i32],
-    d0: &mut [(i32, i32)],
-    d0_ready: &mut [bool],
-) -> i32 {
-    let mut sum = 0i32;
-    let mut pid = start_id;
-    for &sp in route {
-        if !d0_ready[pid] {
-            ensure_node_row(sssp, 0, pid, m_nodes, node_cells, d0, d0_ready);
-        }
-        let ds = d0[pid * m_nodes + sp].0;
-        if ds >= INF_DIST {
-            return INF_DIST;
-        }
-        sum += ds;
-        pid = sp;
-    }
-    sum
-}
+mod tour_eval;
+use tour_eval::*;
 
 #[allow(clippy::too_many_arguments)]
-fn eval_patrol_tour_cost(
-    sssp: &mut LazySssp,
-    m_nodes: usize,
-    node_cells: &[i32],
-    d0: &mut [(i32, i32)],
-    d0_ready: &mut [bool],
-    d1: &mut [(i32, i32)],
-    d1_ready: &mut [bool],
-    fuel_limit: i32,
-    start_id: usize,
-    start_fuel: i32,
-    day_steps: i32,
-    num_tankers: usize,
-    min_end_fuel: i32,
-    prefer_eco_pre_refuel: bool,
-    route: &[usize],
-) -> Option<(i32, i32, i32)> {
-    if route.is_empty() {
-        return Some((0, start_fuel, 0));
-    }
-
-    let max_burn = start_fuel - min_end_fuel;
-
-    // Fast path: check pure primary (slot 0) first via flat d0 slice
-    if sssp.modes[0] != 1 {
-        let is_pure_min_step = sssp.modes[0] == 0;
-        let mut fast_s = 0i32;
-        let mut fast_f = 0i32;
-        let mut prev_id = start_id;
-        let mut fast_ok = true;
-        for &sp in route {
-            if !d0_ready[prev_id] {
-                ensure_node_row(sssp, 0, prev_id, m_nodes, node_cells, d0, d0_ready);
-            }
-            let (ds, df) = d0[prev_id * m_nodes + sp];
-            if ds >= INF_DIST {
-                return None;
-            }
-            fast_s += ds;
-            if fast_s > day_steps {
-                if is_pure_min_step {
-                    return None;
-                }
-                fast_ok = false;
-                break;
-            }
-            fast_f += df;
-            if fast_f > max_burn {
-                fast_ok = false;
-                break;
-            }
-            prev_id = sp;
-        }
-        if fast_ok {
-            return Some((fast_s, start_fuel - fast_f, 0));
-        }
-    }
-
-    if num_tankers == 0 || prefer_eco_pre_refuel || fuel_limit < 110 {
-        let mut eco_s = 0i32;
-        let mut eco_f = 0i32;
-        let mut prev_id = start_id;
-        let mut eco_ok = true;
-        for &sp in route {
-            if !d1_ready[prev_id] {
-                ensure_node_row(sssp, 1, prev_id, m_nodes, node_cells, d1, d1_ready);
-            }
-            let (ds, df) = d1[prev_id * m_nodes + sp];
-            if ds >= INF_DIST {
-                eco_ok = false;
-                break;
-            }
-            eco_s += ds;
-            eco_f += df;
-            if eco_s > day_steps || eco_f > max_burn {
-                eco_ok = false;
-                break;
-            }
-            prev_id = sp;
-        }
-
-        if eco_ok {
-            let mut cur_s = eco_s;
-            let mut cur_f = eco_f;
-            if sssp.modes[0] != 1 {
-                let mut pid = start_id;
-                for &sp in route {
-                    if !d0_ready[pid] {
-                        ensure_node_row(sssp, 0, pid, m_nodes, node_cells, d0, d0_ready);
-                    }
-                    let (ds0, df0) = d0[pid * m_nodes + sp];
-                    let (ds1, df1) = d1[pid * m_nodes + sp];
-                    if ds0 < INF_DIST
-                        && cur_s + (ds0 - ds1) <= day_steps
-                        && cur_f + (df0 - df1) <= max_burn
-                    {
-                        cur_s += ds0 - ds1;
-                        cur_f += df0 - df1;
-                    }
-                    pid = sp;
-                }
-            }
-            return Some((cur_s, start_fuel - cur_f, 0));
-        }
-    }
-
-    if num_tankers == 0 {
-        return None;
-    }
-
-    let mut cur_t = 0i32;
-    let mut cur_f = start_fuel;
-    let mut ref_cnt = 0i32;
-    let mut pid = start_id;
-    let pref_slot = if prefer_eco_pre_refuel || fuel_limit < 110 { 1 } else { 0 };
-    let post_slot = if fuel_limit < 110 { 1 } else { pref_slot };
-
-    for (i, &sp) in route.iter().enumerate() {
-        if pref_slot == 0 {
-            if !d0_ready[pid] {
-                ensure_node_row(sssp, 0, pid, m_nodes, node_cells, d0, d0_ready);
-            }
-        } else if !d1_ready[pid] {
-            ensure_node_row(sssp, 1, pid, m_nodes, node_cells, d1, d1_ready);
-        }
-        let (mut ds, mut df) = if pref_slot == 0 {
-            d0[pid * m_nodes + sp]
-        } else {
-            d1[pid * m_nodes + sp]
-        };
-        let mut chosen_slot = pref_slot;
-        if df > cur_f && chosen_slot == 0 && ref_cnt >= 2 {
-            if !d1_ready[pid] {
-                ensure_node_row(sssp, 1, pid, m_nodes, node_cells, d1, d1_ready);
-            }
-            let (ds1, df1) = d1[pid * m_nodes + sp];
-            if df1 <= cur_f && cur_t + ds1 <= day_steps {
-                ds = ds1;
-                df = df1;
-                chosen_slot = 1;
-            }
-        }
-        if ds >= INF_DIST {
-            return None;
-        }
-        if df > cur_f {
-            if ref_cnt >= 2 {
-                return None;
-            }
-            ref_cnt += 1;
-            cur_f = fuel_limit;
-            cur_t += if i == 0 { 8 } else { 6 };
-            if post_slot == 0 {
-                if !d0_ready[pid] {
-                    ensure_node_row(sssp, 0, pid, m_nodes, node_cells, d0, d0_ready);
-                }
-            } else if !d1_ready[pid] {
-                ensure_node_row(sssp, 1, pid, m_nodes, node_cells, d1, d1_ready);
-            }
-            let (ds_r, df_r) = if post_slot == 0 {
-                d0[pid * m_nodes + sp]
-            } else {
-                d1[pid * m_nodes + sp]
-            };
-            if df_r <= cur_f {
-                ds = ds_r;
-                df = df_r;
-                chosen_slot = post_slot;
-            } else {
-                if !d1_ready[pid] {
-                    ensure_node_row(sssp, 1, pid, m_nodes, node_cells, d1, d1_ready);
-                }
-                let (ds1, df1) = d1[pid * m_nodes + sp];
-                ds = ds1;
-                df = df1;
-                chosen_slot = 1;
-            }
-            if ds >= INF_DIST || df > cur_f {
-                return None;
-            }
-        }
-        if cur_t + ds > day_steps {
-            if chosen_slot != 0 {
-                if !d0_ready[pid] {
-                    ensure_node_row(sssp, 0, pid, m_nodes, node_cells, d0, d0_ready);
-                }
-                let (ds0, df0) = d0[pid * m_nodes + sp];
-                if ds0 < INF_DIST && cur_t + ds0 <= day_steps && df0 <= cur_f {
-                    ds = ds0;
-                    df = df0;
-                } else {
-                    return None;
-                }
-            } else {
-                return None;
-            }
-        }
-        cur_t += ds;
-        cur_f -= df;
-        pid = sp;
-    }
-
-    if cur_t > day_steps {
-        return None;
-    }
-    Some((cur_t, cur_f, ref_cnt))
-}
-
-fn eval_patrol_tour(
-    sssp: &mut LazySssp,
-    cfg: &MatchConfig,
-    start_cell: i32,
-    start_fuel: i32,
-    day_steps: i32,
-    num_tankers: usize,
-    min_end_fuel: i32,
-    prefer_eco_pre_refuel: bool,
-    route: &[usize],
-) -> Option<RoutePlanEval> {
-    if route.is_empty() {
-        return Some(RoutePlanEval {
-            steps: 0,
-            end_fuel: start_fuel,
-            mid_refuel: [-1, -1],
-            leg_slots: Vec::new(),
-        });
-    }
-
-    let len = route.len();
-    let max_burn = start_fuel - min_end_fuel;
-
-    // Fast path: pure primary (slot 0) on all legs when steps and fuel both suffice
-    if sssp.modes[0] != 1 {
-        let is_pure_min_step = sssp.modes[0] == 0;
-        let mut fast_s = 0i32;
-        let mut fast_f = 0i32;
-        let mut prev = start_cell;
-        let mut fast_ok = true;
-        for &sp in route {
-            let dst = cfg.spot_cell[sp];
-            let (ds, df) = sssp.dist(0, prev, dst);
-            if ds >= INF_DIST {
-                return None;
-            }
-            fast_s += ds;
-            if fast_s > day_steps {
-                if is_pure_min_step {
-                    return None;
-                }
-                fast_ok = false;
-                break;
-            }
-            fast_f += df;
-            if fast_f > max_burn {
-                fast_ok = false;
-                break;
-            }
-            prev = dst;
-        }
-        if fast_ok {
-            return Some(RoutePlanEval {
-                steps: fast_s,
-                end_fuel: start_fuel - fast_f,
-                mid_refuel: [-1, -1],
-                leg_slots: vec![0usize; len],
-            });
-        }
-    }
-
-    // Hybrid zero-refuel path: eco (slot 1) baseline upgraded per-leg to primary (slot 0)
-    if num_tankers == 0 || prefer_eco_pre_refuel || cfg.fuel_limit < 110 {
-        let mut eco_s = 0i32;
-        let mut eco_f = 0i32;
-        let mut prev = start_cell;
-        let mut eco_ok = true;
-        for &sp in route {
-            let dst = cfg.spot_cell[sp];
-            let (ds, df) = sssp.dist(1, prev, dst);
-            if ds >= INF_DIST {
-                eco_ok = false;
-                break;
-            }
-            eco_s += ds;
-            eco_f += df;
-            prev = dst;
-        }
-
-        if eco_ok && eco_f <= max_burn && eco_s <= day_steps {
-            let mut leg_slots = vec![1usize; len];
-            let mut cur_s = eco_s;
-            let mut cur_f = eco_f;
-            if sssp.modes[0] != 1 {
-                let mut prev_c = start_cell;
-                for (i, &sp) in route.iter().enumerate() {
-                    let dst = cfg.spot_cell[sp];
-                    let (ds0, df0) = sssp.dist(0, prev_c, dst);
-                    let (ds1, df1) = sssp.dist(1, prev_c, dst);
-                    if ds0 < INF_DIST
-                        && cur_s + (ds0 - ds1) <= day_steps
-                        && cur_f + (df0 - df1) <= start_fuel - min_end_fuel
-                    {
-                        cur_s += ds0 - ds1;
-                        cur_f += df0 - df1;
-                        leg_slots[i] = 0;
-                    }
-                    prev_c = dst;
-                }
-            }
-            return Some(RoutePlanEval {
-                steps: cur_s,
-                end_fuel: start_fuel - cur_f,
-                mid_refuel: [-1, -1],
-                leg_slots,
-            });
-        }
-    }
-
-    if num_tankers == 0 {
-        return None;
-    }
-
-    // With tanker support: allow up to 2 mid-day refuel checkpoints
-    let mut cur_t = 0i32;
-    let mut cur_f = start_fuel;
-    let mut mid_refuel = [-1i16; 2];
-    let mut ref_cnt = 0usize;
-    let mut leg_slots = Vec::with_capacity(len);
-    let mut prev_c = start_cell;
-
-    for (i, &sp) in route.iter().enumerate() {
-        let dst = cfg.spot_cell[sp];
-        let pref_slot = if prefer_eco_pre_refuel || cfg.fuel_limit < 110 { 1 } else { 0 };
-        let (mut ds, mut df) = sssp.dist(pref_slot, prev_c, dst);
-        let mut chosen_slot = pref_slot;
-        if df > cur_f && chosen_slot == 0 && ref_cnt >= 2 {
-            let (ds1, df1) = sssp.dist(1, prev_c, dst);
-            if df1 <= cur_f && cur_t + ds1 <= day_steps {
-                ds = ds1;
-                df = df1;
-                chosen_slot = 1;
-            }
-        }
-        if ds >= INF_DIST {
-            return None;
-        }
-        if df > cur_f {
-            if ref_cnt >= 2 {
-                return None;
-            }
-            mid_refuel[ref_cnt] = i as i16;
-            ref_cnt += 1;
-            cur_f = cfg.fuel_limit;
-            cur_t += if i == 0 { 8 } else { 6 };
-            let post_slot = if cfg.fuel_limit < 110 { 1 } else { pref_slot };
-            let (ds_r, df_r) = sssp.dist(post_slot, prev_c, dst);
-            if df_r <= cur_f {
-                ds = ds_r;
-                df = df_r;
-                chosen_slot = post_slot;
-            } else {
-                let (ds1, df1) = sssp.dist(1, prev_c, dst);
-                ds = ds1;
-                df = df1;
-                chosen_slot = 1;
-            }
-            if ds >= INF_DIST || df > cur_f {
-                return None;
-            }
-        }
-        if cur_t + ds > day_steps {
-            if chosen_slot != 0 {
-                let (ds0, df0) = sssp.dist(0, prev_c, dst);
-                if ds0 < INF_DIST && cur_t + ds0 <= day_steps && df0 <= cur_f {
-                    ds = ds0;
-                    df = df0;
-                    chosen_slot = 0;
-                } else {
-                    return None;
-                }
-            } else {
-                return None;
-            }
-        }
-        cur_t += ds;
-        cur_f -= df;
-        leg_slots.push(chosen_slot);
-        prev_c = dst;
-    }
-
-    if cur_t > day_steps {
-        return None;
-    }
-    Some(RoutePlanEval {
-        steps: cur_t,
-        end_fuel: cur_f,
-        mid_refuel,
-        leg_slots,
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dfs_seed_eod_sweep(
-    sssp: &mut LazySssp,
-    fuel_limit: i32,
-    day_steps: i32,
-    danger_line: i32,
-    cur_c: i32,
-    cur_t: i32,
-    avail: &[usize],
-    p_cell: &[i32; MAX_AGENTS],
-    p_t: &[i32; MAX_AGENTS],
-    p_f: &[i32; MAX_AGENTS],
-    vis_mask: u8,
-    cur_val: i64,
-    seq: &[usize; MAX_AGENTS],
-    seq_len: usize,
-    best_val: &mut i64,
-    best_seq: &mut [usize; MAX_AGENTS],
-    best_len: &mut usize,
-) {
-    if seq_len > 0 {
-        let mut eff_val = cur_val;
-        if sssp.grid.is_road[cur_c as usize] != 0 && cur_t >= day_steps {
-            eff_val -= 2_500;
-        }
-        if eff_val > *best_val {
-            *best_val = eff_val;
-            *best_len = seq_len;
-            best_seq[..seq_len].copy_from_slice(&seq[..seq_len]);
-        }
-    }
-
-    for (idx, &aid) in avail.iter().enumerate() {
-        if (vis_mask & (1u8 << idx)) != 0 {
-            continue;
-        }
-        let end_c = p_cell[aid];
-        let stop_t = p_t[aid];
-        let (ds, _) = sssp.dist(2, cur_c, end_c);
-        if ds >= INF_DIST {
-            continue;
-        }
-        let arr_tk = cur_t + ds;
-        let t_meet = 1.max(arr_tk.max(stop_t));
-        if t_meet > day_steps {
-            continue;
-        }
-        let mut gain = 0i64;
-        let mut co_mask = 0u8;
-        for (j, &aj) in avail.iter().enumerate() {
-            if (vis_mask & (1u8 << j)) == 0 && p_cell[aj] == end_c && p_t[aj] <= t_meet {
-                let deficit = (fuel_limit - p_f[aj]).max(0) as i64;
-                let starve_l = danger_line.min(20).max(6);
-                let mult = if p_f[aj] < starve_l {
-                    1_800
-                } else if p_f[aj] < danger_line {
-                    420
-                } else {
-                    95
-                };
-                gain += deficit * mult + if p_f[aj] < 6 { 45_000 } else { 0 };
-                co_mask |= 1u8 << j;
-            }
-        }
-        if co_mask == 0 {
-            continue;
-        }
-        if sssp.grid.is_road[end_c as usize] != 0 && arr_tk < t_meet {
-            gain -= ((t_meet - arr_tk) as i64) * 400;
-        }
-        let mut nxt_seq = *seq;
-        nxt_seq[seq_len] = aid;
-        dfs_seed_eod_sweep(
-            sssp,
-            fuel_limit,
-            day_steps,
-            danger_line,
-            end_c,
-            t_meet,
-            avail,
-            p_cell,
-            p_t,
-            p_f,
-            vis_mask | co_mask,
-            cur_val + gain,
-            &nxt_seq,
-            seq_len + 1,
-            best_val,
-            best_seq,
-            best_len,
-        );
-    }
-}
-
 pub fn seed_day_fast(
     cfg: &MatchConfig,
     road_state: &[i32],
@@ -1007,13 +123,17 @@ pub fn seed_day_fast(
     let mut d1_vec = vec![(INF_DIST, INF_DIST); m_nodes * m_nodes];
     let mut d1_ready = vec![false; m_nodes];
 
+    let mut tour_fuels = [0; MAX_AGENTS];
+    tour_fuels[..na].copy_from_slice(&agent_fuels[..na]);
+    let tour_steps = [day_steps; MAX_AGENTS];
+
     let mut tours: Vec<Vec<usize>> = vec![Vec::new(); na];
     let mut in_tour = [BitMask256::default(); MAX_AGENTS];
     let mut min_s0 = [0i32; MAX_AGENTS];
     let mut cur_evals: Vec<RoutePlanEval> = (0..na)
         .map(|a| RoutePlanEval {
             steps: 0,
-            end_fuel: agent_fuels[a],
+            end_fuel: tour_fuels[a],
             mid_refuel: [-1, -1],
             leg_slots: Vec::new(),
         })
@@ -1054,8 +174,8 @@ pub fn seed_day_fast(
                 &mut sssp,
                 cfg,
                 agent_cells[aid],
-                agent_fuels[aid],
-                day_steps,
+                tour_fuels[aid],
+                tour_steps[aid],
                 tankers.len(),
                 min_end_f_cover,
                 prefer_eco_pre,
@@ -1139,13 +259,13 @@ pub fn seed_day_fast(
                         };
                         let approx_delta = exact_ds.max(0);
                         if (approx_delta >= best_p_delta && best_p_slot.is_some())
-                            || (sssp.modes[0] == 0 && base_min_s0 + exact_ds > day_steps)
+                            || (sssp.modes[0] == 0 && base_min_s0 + exact_ds > tour_steps[aid])
                         {
                             continue;
                         }
 
                         if pure_slot0
-                            && base_steps + exact_ds <= day_steps
+                            && base_steps + exact_ds <= tour_steps[aid]
                             && base_end_f - exact_df >= min_end_f_cover
                         {
                             let real_delta = exact_ds.max(0);
@@ -1171,8 +291,8 @@ pub fn seed_day_fast(
                             &mut d1_ready,
                             cfg.fuel_limit,
                             ns + aid,
-                            agent_fuels[aid],
-                            day_steps,
+                            tour_fuels[aid],
+                            tour_steps[aid],
                             tankers.len(),
                             min_end_f_cover,
                             prefer_eco_pre,
@@ -1223,8 +343,8 @@ pub fn seed_day_fast(
                 &mut sssp,
                 cfg,
                 agent_cells[aid],
-                agent_fuels[aid],
-                day_steps,
+                tour_fuels[aid],
+                tour_steps[aid],
                 tankers.len(),
                 min_end_f_cover,
                 prefer_eco_pre,
@@ -1298,9 +418,9 @@ pub fn seed_day_fast(
                                 ff += df;
                                 prev_id = sp;
                             }
-                            if ok0 && fs <= day_steps && agent_fuels[aid] - ff >= min_end_f_cover {
-                                Some((fs, agent_fuels[aid] - ff, 0))
-                            } else if ok0 && sssp.modes[0] == 0 && fs > day_steps {
+                            if ok0 && fs <= tour_steps[aid] && tour_fuels[aid] - ff >= min_end_f_cover {
+                                Some((fs, tour_fuels[aid] - ff, 0))
+                            } else if ok0 && sssp.modes[0] == 0 && fs > tour_steps[aid] {
                                 None
                             } else {
                                 eval_patrol_tour_cost(
@@ -1313,8 +433,8 @@ pub fn seed_day_fast(
                                     &mut d1_ready,
                                     cfg.fuel_limit,
                                     ns + aid,
-                                    agent_fuels[aid],
-                                    day_steps,
+                                    tour_fuels[aid],
+                                    tour_steps[aid],
                                     tankers.len(),
                                     min_end_f_cover,
                                     prefer_eco_pre,
@@ -1332,8 +452,8 @@ pub fn seed_day_fast(
                                 &mut d1_ready,
                                 cfg.fuel_limit,
                                 ns + aid,
-                                agent_fuels[aid],
-                                day_steps,
+                                tour_fuels[aid],
+                                tour_steps[aid],
                                 tankers.len(),
                                 min_end_f_cover,
                                 prefer_eco_pre,
@@ -1346,8 +466,8 @@ pub fn seed_day_fast(
                                     &mut sssp,
                                     cfg,
                                     agent_cells[aid],
-                                    agent_fuels[aid],
-                                    day_steps,
+                                    tour_fuels[aid],
+                                    tour_steps[aid],
                                     tankers.len(),
                                     min_end_f_cover,
                                     prefer_eco_pre,
@@ -1403,7 +523,7 @@ pub fn seed_day_fast(
                 let base_steps = cur_evals[aid].steps;
                 let base_end_f = cur_evals[aid].end_fuel;
                 let base_min_s0 = min_s0[aid];
-                if base_steps + 2 > day_steps {
+                if base_steps + 2 > tour_steps[aid] {
                     continue;
                 }
                 let pure_slot0 = sssp.modes[0] != 1
@@ -1455,12 +575,12 @@ pub fn seed_day_fast(
                         };
                         let approx_delta = exact_ds.max(0);
                         if approx_delta * 4 >= best_cost
-                            || (sssp.modes[0] == 0 && base_min_s0 + exact_ds > day_steps)
+                            || (sssp.modes[0] == 0 && base_min_s0 + exact_ds > tour_steps[aid])
                         {
                             continue;
                         }
                         if pure_slot0
-                            && base_steps + exact_ds <= day_steps
+                            && base_steps + exact_ds <= tour_steps[aid]
                             && base_end_f - exact_df >= min_end_f_extra
                         {
                             let cost = approx_delta * 4 + exact_df.max(0);
@@ -1484,8 +604,8 @@ pub fn seed_day_fast(
                             &mut d1_ready,
                             cfg.fuel_limit,
                             ns + aid,
-                            agent_fuels[aid],
-                            day_steps,
+                            tour_fuels[aid],
+                            tour_steps[aid],
                             tankers.len(),
                             min_end_f_extra,
                             prefer_eco_pre,
@@ -1507,8 +627,8 @@ pub fn seed_day_fast(
                     &mut sssp,
                     cfg,
                     agent_cells[aid],
-                    agent_fuels[aid],
-                    day_steps,
+                    tour_fuels[aid],
+                    tour_steps[aid],
                     tankers.len(),
                     min_end_f_extra,
                     prefer_eco_pre,
@@ -1563,6 +683,26 @@ pub fn seed_day_fast(
     for (ti, &tid) in tankers.iter().enumerate() {
         tk_cell[ti] = agent_cells[tid];
     }
+
+    let sync_refuel = |acts: &mut [Vec<(i32, i32)>],
+                       aid: usize,
+                       tid: usize,
+                       patrol_time: &mut i32,
+                       tanker_time: &mut i32| {
+        let meet = 1.max((*patrol_time).max(*tanker_time));
+        if meet > day_steps {
+            return false;
+        }
+        if *patrol_time < meet {
+            acts[aid].push((1, meet - *patrol_time));
+            *patrol_time = meet;
+        }
+        if *tanker_time < meet {
+            acts[tid].push((1, meet - *tanker_time));
+            *tanker_time = meet;
+        }
+        true
+    };
 
     let emit_patrol_segment = |sssp_m: &mut LazySssp,
                                cur_c: &mut i32,
@@ -1747,21 +887,13 @@ pub fn seed_day_fast(
                             }
                         }
                     }
-                    if p_cell[aid] == best_mc && tk_cell[ti] == best_mc {
-                        let t_meet = 1.max(p_t[aid].max(tk_t[ti]));
-                        if t_meet <= day_steps {
-                            if p_t[aid] < t_meet {
-                                acts[aid].push((1, t_meet - p_t[aid]));
-                                p_t[aid] = t_meet;
-                            }
-                            if tk_t[ti] < t_meet {
-                                acts[tid].push((1, t_meet - tk_t[ti]));
-                                tk_t[ti] = t_meet;
-                            }
-                            p_f[aid] = cfg.fuel_limit;
-                            if wave == 0 {
-                                wave0_ok[aid] = true;
-                            }
+                    if p_cell[aid] == best_mc
+                        && tk_cell[ti] == best_mc
+                        && sync_refuel(&mut acts, aid, tid, &mut p_t[aid], &mut tk_t[ti])
+                    {
+                        p_f[aid] = cfg.fuel_limit;
+                        if wave == 0 {
+                            wave0_ok[aid] = true;
                         }
                     }
                 }
@@ -2040,119 +1172,4 @@ pub fn seed_day_fast(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::grid::GridInfo;
-    use crate::sim::simulate_day_trace;
-
-    #[test]
-    fn test_seed_day_fast_styles_produce_valid_plans_and_spot_tours() {
-        let mock_s = std::fs::read_to_string(
-            crate::wire::test_repo_root().join(".bench/vn/mock_contest_maps.json"),
-        )
-        .unwrap();
-        let mock_j = crate::json::parse_json(&mock_s).unwrap();
-        let maps = mock_j.get("maps").unwrap().as_arr().unwrap();
-        let cfg = crate::wire::parse_match_config(maps[0].get("config").unwrap()).unwrap();
-
-        let na = cfg.num_agents;
-        let mut agent_types = vec![0i32; na];
-        agent_types[na - 1] = 1;
-        let agent_fuels = vec![cfg.fuel_limit; na];
-        let road_state = vec![0i32; cfg.num_cells];
-        let grid = Box::new(GridInfo::new(cfg.width, cfg.height, &cfg.terrain, &road_state));
-
-        for style in [TacticalStyle::Blitz, TacticalStyle::Balanced, TacticalStyle::Eco] {
-            let out = seed_day_fast(
-                &cfg,
-                &road_state,
-                &cfg.spot_stock,
-                &BitMask256::default(),
-                &agent_types,
-                &cfg.agent_starts,
-                &agent_fuels,
-                1,
-                style,
-            );
-            assert_eq!(out.spot_tours.len(), na);
-            assert!(out.spot_tours[na - 1].is_empty(), "tanker spot tour must be empty");
-            let total_tour_spots: usize = out.spot_tours[..na - 1].iter().map(|t| t.len()).sum();
-            assert!(total_tour_spots >= 15, "expected >=15 spots in tour, got {}", total_tour_spots);
-
-            let tr = simulate_day_trace(
-                &grid,
-                cfg.day_steps[0],
-                cfg.fuel_limit,
-                cfg.num_spots,
-                na,
-                &cfg.cell_spot,
-                &cfg.spot_chain,
-                &cfg.spot_stock,
-                &agent_types,
-                &cfg.agent_starts,
-                &agent_fuels,
-                None,
-                &out.plan,
-                true,
-            );
-            assert!(tr.valid, "seed plan invalid for {:?}: err={}", style, tr.error_code);
-            assert!(tr.daily_chains >= 15, "expected >=15 daily_chains, got {}", tr.daily_chains);
-        }
-    }
-
-    #[test]
-    fn test_lazy_sssp_diamond_tie_break_reaches_distant_target() {
-        // 8x3 hex map where two paths from src=8 ((0,1) PLAIN) reach target mid=2 ((2,0) PLAIN spot)
-        // with identical composite key dist_k[2] = 515:
-        //   Upper (popped earlier at d=322): 8 -> 0 (MOUNTAIN spot: 128) -> 1 (MOUNTAIN: 194) -> 2 (193) = 515, (steps=8, fuel=5)
-        //   Lower (popped later at d=387):  8 -> 16 -> 17 -> 10 -> 2 (129+129+129+128) = 515, (steps=8, fuel=4)
-        // Lower path pushes node 2 a second time with strictly better fuel tie-break (4 < 5).
-        // Without settled-node tracking, popping node 2 twice decrements rem_targets (4 -> 2 -> 1 -> 0)
-        // prematurely before reaching far_spot=7 ((7,0) PLAIN spot at dist_k=1159).
-        let raw = r#"{
-          "daySeconds": [30.0],
-          "daySteps": [90],
-          "fuelLimits": 100,
-          "players": 1,
-          "busyThreshold": 4,
-          "jammedThreshold": 8,
-          "agents": [8],
-          "spots": [
-            {"pos": 0, "brand": 0, "stocks": 1},
-            {"pos": 2, "brand": 1, "stocks": 1},
-            {"pos": 7, "brand": 2, "stocks": 1}
-          ],
-          "map": {
-            "width": 8,
-            "height": 3,
-            "cells": [
-              [2, 2, 0, 0, 0, 0, 0, 0],
-              [0, 3, 0, 3, 3, 3, 3, 3],
-              [0, 0, 3, 3, 3, 3, 3, 3]
-            ]
-          }
-        }"#;
-        let cfg = crate::wire::parse_match_config(&crate::json::parse_json(raw).unwrap()).unwrap();
-        let road_state = vec![0i32; cfg.num_cells];
-        let mut sssp = LazySssp::new(
-            &cfg,
-            &road_state,
-            &cfg.spot_stock,
-            &cfg.agent_starts,
-            true,
-            0,
-            0,
-        );
-        assert_eq!(sssp.num_targets, 4);
-        assert_eq!(
-            sssp.dist(0, 8, 2),
-            (8, 4),
-            "equal-nd fuel tie-break must select lower PLAIN path (8 steps, 4 fuel)"
-        );
-        assert_eq!(
-            sssp.dist(0, 8, 7),
-            (18, 9),
-            "LazySssp must not exit prematurely on duplicate tie-break pop before distant target 7"
-        );
-    }
-}
+mod tests;

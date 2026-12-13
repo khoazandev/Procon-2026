@@ -865,6 +865,10 @@ fn get_opencl_runner() -> Option<&'static Mutex<OpenClRunner>> {
         .as_ref()
 }
 
+pub(crate) fn opencl_initialized() -> bool {
+    OPENCL_RUNNER.get().is_some()
+}
+
 pub fn opencl_gpu_available() -> bool {
     get_opencl_runner().is_some()
 }
@@ -1674,7 +1678,7 @@ mod tests {
     #[test]
     fn test_crowd_mc_cpu_and_gpu_quantiles_monotonic_on_mock_q11() {
         let mock_s = std::fs::read_to_string(
-            crate::wire::test_repo_root().join(".bench/vn/mock_contest_maps.json"),
+            crate::wire::test_repo_root().join("official/vn/maps/mock_contest_maps.json"),
         )
         .unwrap();
         let mock_j = parse_json(&mock_s).unwrap();
@@ -1858,7 +1862,7 @@ mod tests {
 
         // 2. Concurrent multi-threaded OpenCL / CPU calls with observed opponents
         let mock_s = std::fs::read_to_string(
-            crate::wire::test_repo_root().join(".bench/vn/mock_contest_maps.json"),
+            crate::wire::test_repo_root().join("official/vn/maps/mock_contest_maps.json"),
         )
         .unwrap();
         let mock_j = parse_json(&mock_s).unwrap();

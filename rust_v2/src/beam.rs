@@ -1,4 +1,4 @@
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrd};
 use std::thread;
@@ -222,6 +222,120 @@ fn find_island_target_cell(
     best_cell
 }
 
+#[inline]
+fn beam_selection_reserve_s(total_budget_s: f64) -> f64 {
+    if total_budget_s <= 0.0 {
+        return 0.0;
+    }
+    (total_budget_s * 0.12)
+        .clamp(0.004, 0.080)
+        .min(total_budget_s * 0.40)
+}
+
+fn select_arena_indices_bounded(
+    prob: &SolverProblem,
+    arena: &[BeamArenaNode],
+    emit_cap: usize,
+    deadline: Instant,
+) -> Vec<usize> {
+    if arena.is_empty() || Instant::now() >= deadline {
+        return Vec::new();
+    }
+    let num_chains = prob.num_chains.min(MAX_CHAINS);
+    let mut best_for_chain = vec![(i64::MIN, usize::MAX); 2 * num_chains];
+    let top_cap = (emit_cap * 8).min(arena.len()).max(emit_cap);
+    let mut top_heap: BinaryHeap<Reverse<(i64, Reverse<usize>)>> =
+        BinaryHeap::with_capacity(top_cap + 1);
+    let start_i = if arena.len() > 1 { 1 } else { 0 };
+    for i in start_i..arena.len() {
+        if (i & 255) == 0 && Instant::now() >= deadline {
+            return Vec::new();
+        }
+        let node = &arena[i];
+        let r = usize::from(node.need_refuel != 0);
+        if r == 0 || prob.num_tankers > 0 {
+            for wi in 0..4usize {
+                let mut bits = node.chain_mask.w[wi];
+                while bits != 0 {
+                    let b = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    let ch = (wi << 6) + b;
+                    if ch < num_chains {
+                        let slot = &mut best_for_chain[r * num_chains + ch];
+                        if slot.1 == usize::MAX || node.score > slot.0 {
+                            *slot = (node.score, i);
+                        }
+                    }
+                }
+            }
+        }
+        let key = (node.score, Reverse(i));
+        if top_heap.len() < top_cap {
+            top_heap.push(Reverse(key));
+        } else if let Some(&worst) = top_heap.peek() {
+            if key > worst.0 {
+                top_heap.pop();
+                top_heap.push(Reverse(key));
+            }
+        }
+    }
+    if Instant::now() >= deadline {
+        return Vec::new();
+    }
+    let mut chosen_indices: Vec<usize> = Vec::with_capacity(emit_cap);
+    let mut seen_chain_hashes: Vec<u64> = Vec::with_capacity(emit_cap);
+    // Pass 0: guarantee >= 1 representative per reached chain (both solo and refuel-backed)
+    for req_ref in 0..2usize {
+        if req_ref == 1 && prob.num_tankers == 0 {
+            continue;
+        }
+        for ch in 0..num_chains {
+            if chosen_indices.len() >= emit_cap {
+                break;
+            }
+            let idx = best_for_chain[req_ref * num_chains + ch].1;
+            if idx != usize::MAX && !chosen_indices.contains(&idx) {
+                let ch_h = arena[idx].chain_hash ^ ((arena[idx].need_refuel as u64) << 63);
+                if !seen_chain_hashes.contains(&ch_h) {
+                    seen_chain_hashes.push(ch_h);
+                }
+                chosen_indices.push(idx);
+            }
+        }
+    }
+    let mut top_order: Vec<usize> = top_heap
+        .into_iter()
+        .map(|Reverse((_, Reverse(idx)))| idx)
+        .collect();
+    top_order.sort_unstable_by(|&a, &b| {
+        arena[b].score.cmp(&arena[a].score).then_with(|| a.cmp(&b))
+    });
+    // Pass A: distinct chain_hash states first
+    for &idx in &top_order {
+        if chosen_indices.len() >= emit_cap {
+            break;
+        }
+        let ch_h = arena[idx].chain_hash ^ ((arena[idx].need_refuel as u64) << 63);
+        if !seen_chain_hashes.contains(&ch_h) {
+            seen_chain_hashes.push(ch_h);
+            chosen_indices.push(idx);
+        }
+    }
+    // Pass B: fill remaining up to emit_cap
+    for &idx in &top_order {
+        if chosen_indices.len() >= emit_cap {
+            break;
+        }
+        if !chosen_indices.contains(&idx) {
+            chosen_indices.push(idx);
+        }
+    }
+    if chosen_indices.is_empty() && !arena.is_empty() {
+        chosen_indices.push(0);
+    }
+    chosen_indices
+}
+
 impl ChokudaiBeamEngine {
     pub fn search_patrol_columns(
         prob: &SolverProblem,
@@ -261,10 +375,14 @@ impl ChokudaiBeamEngine {
         let start_all = Instant::now();
         let total_budget_s = (cfg.time_budget_ms.max(2.0)) * 0.001;
         let total_deadline = start_all + Duration::from_secs_f64(total_budget_s);
+        let select_reserve_s = beam_selection_reserve_s(total_budget_s);
+        let global_search_deadline = total_deadline
+            .checked_sub(Duration::from_secs_f64(select_reserve_s))
+            .unwrap_or(start_all);
 
         let num_nodes = repr.pareto.num_nodes;
         let max_depth = cfg.max_depth.clamp(1, 32);
-        let max_width = cfg.max_width.clamp(2, 512);
+        let max_width = cfg.max_width.clamp(2, 1_024);
         let day_steps_u16 = prob.day_steps as u16;
 
         let mut rng = SplitMix64::new(cfg.seed ^ 0x9E37_79B9_2026_0002);
@@ -401,10 +519,11 @@ impl ChokudaiBeamEngine {
         } else {
             hw_threads.clamp(2, 16)
         };
+        let max_variants = if cfg.max_width > 256 { 6usize } else { 4usize };
         let variants_per_patrol = if cfg!(test) || cfg.time_budget_ms < 22.0 {
             1usize
         } else {
-            ((n_workers + prob.num_patrols - 1) / prob.num_patrols.max(1)).clamp(2, 4)
+            ((n_workers + prob.num_patrols - 1) / prob.num_patrols.max(1)).clamp(2, max_variants)
         };
 
         let mut tasks: Vec<(usize, usize)> =
@@ -416,7 +535,8 @@ impl ChokudaiBeamEngine {
         }
         let num_tasks = tasks.len().max(1);
         let waves = ((num_tasks + n_workers - 1) / n_workers).max(1) as f64;
-        let per_task_s = ((total_budget_s / waves) * 0.90).max(0.0015);
+        let search_budget_s = (total_budget_s - select_reserve_s).max(0.001);
+        let per_task_s = ((search_budget_s / waves) * 0.90).max(0.0015);
 
         let run_beam_task = |p_slot: usize, v_idx: usize| -> Vec<PatrolColumn> {
             let aid = prob.patrol_ids[p_slot];
@@ -429,8 +549,13 @@ impl ChokudaiBeamEngine {
             }
 
             let now_i = Instant::now();
-            let rem_tot = total_deadline.saturating_duration_since(now_i).as_secs_f64();
-            let p_deadline = now_i + Duration::from_secs_f64(per_task_s.min(rem_tot.max(0.001)));
+            if now_i >= global_search_deadline {
+                return Vec::new();
+            }
+            let (p_deadline, sel_deadline) = (
+                (now_i + Duration::from_secs_f64(per_task_s)).min(global_search_deadline),
+                Some(total_deadline),
+            );
 
             let mut start_node = repr.pareto.agent_to_node[aid];
             if (start_node as usize) >= num_nodes {
@@ -468,18 +593,29 @@ impl ChokudaiBeamEngine {
                 && (prob.eve_of_bottleneck || prob.horizon_min_steps <= 76)
                 && prob.day_steps >= 72;
             let eco_jam = if fragile_setup { 8i64 } else { 2i64 };
-            let (step_pen_w, fuel_pen_w, sing_mult, jam_mult, v_refuel_trig) = match v_idx {
-                0 => (19_000i64, 4_200i64, 1i64, 1i64, refuel_trigger),
-                1 => (12_500i64, 5_200i64, 1i64, eco_jam, refuel_trigger),
-                2 => (
-                    18_500i64,
-                    3_000i64,
-                    2i64,
-                    1i64,
-                    ((prob.fuel_limit * 3) / 5).max(refuel_trigger),
-                ),
-                _ => (13_500i64, 3_800i64, 2i64, eco_jam, refuel_trigger),
-            };
+            let (step_pen_w, fuel_pen_w, sing_mult, jam_mult, v_refuel_trig, udon_step_w) =
+                match v_idx {
+                    0 => (19_000i64, 4_200i64, 1i64, 1i64, refuel_trigger, 45_000i64),
+                    1 => (12_500i64, 5_200i64, 1i64, eco_jam, refuel_trigger, 45_000i64),
+                    2 => (
+                        18_500i64,
+                        3_000i64,
+                        2i64,
+                        1i64,
+                        ((prob.fuel_limit * 3) / 5).max(refuel_trigger),
+                        45_000i64,
+                    ),
+                    3 => (13_500i64, 3_800i64, 2i64, eco_jam, refuel_trigger, 45_000i64),
+                    4 => (
+                        10_500i64,
+                        2_800i64,
+                        1i64,
+                        1i64,
+                        ((prob.fuel_limit * 3) / 5).max(refuel_trigger),
+                        140_000i64,
+                    ),
+                    _ => (8_500i64, 3_600i64, 1i64, eco_jam, refuel_trigger, 140_000i64),
+                };
             let target_isl = eod_islands[(p_slot + v_idx) % prob.num_patrols.max(1)];
             let mut local_rng = SplitMix64::new(
                 cfg.seed
@@ -580,15 +716,14 @@ impl ChokudaiBeamEngine {
                 });
             }
 
-            let mut pass = 0usize;
             loop {
-                if pass >= 1 && Instant::now() >= p_deadline {
+                if Instant::now() >= p_deadline {
                     break;
                 }
                 let mut any_popped = false;
 
                 for d in 0..max_depth {
-                    if pass >= 1 && (d & 3) == 3 && Instant::now() >= p_deadline {
+                    if (d & 3) == 3 && Instant::now() >= p_deadline {
                         break;
                     }
                     if popped_cnt[d] >= max_width {
@@ -754,7 +889,7 @@ impl ChokudaiBeamEngine {
                                 let nxt_score = cur.score
                                     + chain_gain
                                     + pass_gain
-                                    + 45_000
+                                    + udon_step_w
                                     + pot_bonus
                                     + isl_bonus
                                     - step_pen
@@ -962,69 +1097,73 @@ impl ChokudaiBeamEngine {
                     }
                 }
 
-                pass += 1;
                 if !any_popped {
                     break;
                 }
             }
 
             // Select diverse top states across all depths to materialize into PatrolColumns
-            let mut order: Vec<usize> = (0..arena.len()).collect();
-            order.sort_unstable_by(|&a, &b| arena[b].score.cmp(&arena[a].score));
-
             let emit_cap = max_width.clamp(20, 48);
-            let mut chosen_indices: Vec<usize> = Vec::with_capacity(emit_cap);
-            let mut seen_chain_hashes: Vec<u64> = Vec::with_capacity(emit_cap);
+            let chosen_indices: Vec<usize> = if let Some(dl) = sel_deadline {
+                select_arena_indices_bounded(prob, &arena, emit_cap, dl)
+            } else {
+                let mut order: Vec<usize> = (0..arena.len()).collect();
+                order.sort_unstable_by(|&a, &b| arena[b].score.cmp(&arena[a].score));
 
-            // Pass 0: guarantee >= 1 representative per reached chain (both solo and refuel-backed)
-            for req_ref in [0u8, 1u8] {
-                if req_ref == 1 && prob.num_tankers == 0 {
-                    continue;
-                }
-                for ch in 0..prob.num_chains.min(MAX_CHAINS) {
-                    if chosen_indices.len() >= emit_cap {
-                        break;
+                let mut chosen: Vec<usize> = Vec::with_capacity(emit_cap);
+                let mut seen_chain_hashes: Vec<u64> = Vec::with_capacity(emit_cap);
+
+                // Pass 0: guarantee >= 1 representative per reached chain (both solo and refuel-backed)
+                for req_ref in [0u8, 1u8] {
+                    if req_ref == 1 && prob.num_tankers == 0 {
+                        continue;
                     }
-                    if let Some(&idx) = order.iter().find(|&&i| {
-                        (i > 0 || arena.len() == 1)
-                            && arena[i].need_refuel == req_ref
-                            && arena[i].chain_mask.get(ch as i32)
-                    }) {
-                        if !chosen_indices.contains(&idx) {
-                            let ch_h =
-                                arena[idx].chain_hash ^ ((arena[idx].need_refuel as u64) << 63);
-                            if !seen_chain_hashes.contains(&ch_h) {
-                                seen_chain_hashes.push(ch_h);
+                    for ch in 0..prob.num_chains.min(MAX_CHAINS) {
+                        if chosen.len() >= emit_cap {
+                            break;
+                        }
+                        if let Some(&idx) = order.iter().find(|&&i| {
+                            (i > 0 || arena.len() == 1)
+                                && arena[i].need_refuel == req_ref
+                                && arena[i].chain_mask.get(ch as i32)
+                        }) {
+                            if !chosen.contains(&idx) {
+                                let ch_h =
+                                    arena[idx].chain_hash ^ ((arena[idx].need_refuel as u64) << 63);
+                                if !seen_chain_hashes.contains(&ch_h) {
+                                    seen_chain_hashes.push(ch_h);
+                                }
+                                chosen.push(idx);
                             }
-                            chosen_indices.push(idx);
                         }
                     }
                 }
-            }
 
-            // Pass A: distinct chain_hash states first
-            for &idx in &order {
-                if chosen_indices.len() >= emit_cap {
-                    break;
+                // Pass A: distinct chain_hash states first
+                for &idx in &order {
+                    if chosen.len() >= emit_cap {
+                        break;
+                    }
+                    if idx == 0 && arena.len() > 1 {
+                        continue;
+                    }
+                    let ch_h = arena[idx].chain_hash ^ ((arena[idx].need_refuel as u64) << 63);
+                    if !seen_chain_hashes.contains(&ch_h) {
+                        seen_chain_hashes.push(ch_h);
+                        chosen.push(idx);
+                    }
                 }
-                if idx == 0 && arena.len() > 1 {
-                    continue;
+                // Pass B: fill remaining up to emit_cap
+                for &idx in &order {
+                    if chosen.len() >= emit_cap {
+                        break;
+                    }
+                    if !chosen.contains(&idx) {
+                        chosen.push(idx);
+                    }
                 }
-                let ch_h = arena[idx].chain_hash ^ ((arena[idx].need_refuel as u64) << 63);
-                if !seen_chain_hashes.contains(&ch_h) {
-                    seen_chain_hashes.push(ch_h);
-                    chosen_indices.push(idx);
-                }
-            }
-            // Pass B: fill remaining up to emit_cap
-            for &idx in &order {
-                if chosen_indices.len() >= emit_cap {
-                    break;
-                }
-                if !chosen_indices.contains(&idx) {
-                    chosen_indices.push(idx);
-                }
-            }
+                chosen
+            };
 
             let push_unique_patrol_col = |list: &mut Vec<PatrolColumn>, col: PatrolColumn| {
                 if !list.iter().any(|c| {
@@ -1039,6 +1178,9 @@ impl ChokudaiBeamEngine {
             };
 
             for idx in chosen_indices {
+                if sel_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    break;
+                }
                 let node = &arena[idx];
                 let (mut kinds, mut vals, end_c, end_t, end_f) =
                     reconstruct_node_actions(prob, repr, &arena, idx);
@@ -1049,7 +1191,8 @@ impl ChokudaiBeamEngine {
                 };
 
                 // Optional EOD IslandBridgePotential positioning variant if spare steps & fuel > safe_fuel_line
-                if !prob.is_last_day
+                if !sel_deadline.is_some_and(|dl| Instant::now() >= dl)
+                    && !prob.is_last_day
                     && end_t < prob.day_steps
                     && end_f > prob.safe_fuel_line
                     && !prob.apsp_dir.is_empty()
@@ -1103,16 +1246,18 @@ impl ChokudaiBeamEngine {
                                 } else {
                                     RefuelSource::None
                                 };
-                                if let Some(col_pos) = build_column_from_actions(
-                                    prob,
-                                    Some(repr),
-                                    p_slot,
-                                    pos_k,
-                                    pos_v,
-                                    r_src2,
-                                    cfg.source_tag,
-                                ) {
-                                    push_unique_patrol_col(&mut patrol_cols, col_pos);
+                                if !sel_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                                    if let Some(col_pos) = build_column_from_actions(
+                                        prob,
+                                        Some(repr),
+                                        p_slot,
+                                        pos_k,
+                                        pos_v,
+                                        r_src2,
+                                        cfg.source_tag,
+                                    ) {
+                                        push_unique_patrol_col(&mut patrol_cols, col_pos);
+                                    }
                                 }
                             }
                         }
@@ -1149,6 +1294,9 @@ impl ChokudaiBeamEngine {
                     push_col_act(&mut kinds, &mut vals, 1, prob.day_steps - mt);
                 }
 
+                if sel_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                    break;
+                }
                 if let Some(col) = build_column_from_actions(
                     prob,
                     Some(repr),
@@ -1162,7 +1310,10 @@ impl ChokudaiBeamEngine {
                 }
             }
 
-            if patrol_cols.is_empty() && v_idx == 0 {
+            if patrol_cols.is_empty()
+                && v_idx == 0
+                && !sel_deadline.is_some_and(|dl| Instant::now() >= dl)
+            {
                 let mut wk = Vec::new();
                 let mut wv = Vec::new();
                 push_col_act(&mut wk, &mut wv, 1, prob.day_steps);
@@ -1185,6 +1336,9 @@ impl ChokudaiBeamEngine {
         let mut task_outs: Vec<Vec<PatrolColumn>> = (0..tasks.len()).map(|_| Vec::new()).collect();
         if n_workers <= 1 || tasks.len() <= 1 {
             for (ti, &(p_slot, v_idx)) in tasks.iter().enumerate() {
+                if Instant::now() >= global_search_deadline {
+                    break;
+                }
                 task_outs[ti] = run_beam_task(p_slot, v_idx);
             }
         } else {
@@ -1198,6 +1352,9 @@ impl ChokudaiBeamEngine {
                     scope.spawn(move || {
                         let mut local = Vec::new();
                         loop {
+                            if Instant::now() >= global_search_deadline {
+                                break;
+                            }
                             let ti = next_ref.fetch_add(1, AtomicOrd::Relaxed);
                             if ti >= tasks_ref.len() {
                                 break;
@@ -1222,831 +1379,9 @@ impl ChokudaiBeamEngine {
         }
         all_cols
     }
-
-    /// Generates anchored patrol columns forced to visit each chain in `target_chains`,
-    /// followed by greedy multi-chain extensions so `ExactSetPackingStitcher` can swap in
-    /// sparse/missed chains without dropping cluster coverage.
-    pub fn seed_uncovered_chain_columns(
-        prob: &SolverProblem,
-        repr: Option<&DayRepresentation>,
-        target_chains: &BitMask256,
-        source_tag: u8,
-    ) -> Vec<PatrolColumn> {
-        Self::seed_uncovered_chain_columns_until(prob, repr, target_chains, source_tag, None)
-    }
-
-    pub(crate) fn seed_uncovered_chain_columns_until(
-        prob: &SolverProblem,
-        repr: Option<&DayRepresentation>,
-        target_chains: &BitMask256,
-        source_tag: u8,
-        deadline: Option<Instant>,
-    ) -> Vec<PatrolColumn> {
-        let expired = || deadline.is_some_and(|end| Instant::now() >= end);
-        if prob.num_patrols == 0
-            || prob.day_steps <= 0
-            || prob.apsp_steps.is_empty()
-            || target_chains.popcount() == 0
-            || expired()
-        {
-            return Vec::new();
-        }
-
-        fn mark_visit(
-            prob: &SolverProblem,
-            aid: usize,
-            cell: i32,
-            vis_spots: &mut BitMask256,
-            vis_chains: &mut BitMask256,
-        ) {
-            if cell < 0 || (cell as usize) >= prob.grid.n {
-                return;
-            }
-            let sp = prob.cell_spot[cell as usize];
-            if sp >= 0
-                && (sp as usize) < prob.num_spots
-                && prob.spot_stock[sp as usize] > 0
-                && !prob.agent_daily_coll[aid].get(sp)
-                && !vis_spots.get(sp)
-            {
-                vis_spots.set(sp);
-                vis_chains.set(prob.spot_chain[sp as usize]);
-            }
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        fn walk_leg(
-            prob: &SolverProblem,
-            aid: usize,
-            mode: usize,
-            dst: i32,
-            cur_c: &mut i32,
-            cur_t: &mut i32,
-            cur_f: &mut i32,
-            kinds: &mut Vec<u8>,
-            vals: &mut Vec<i16>,
-            vis_spots: &mut BitMask256,
-            vis_chains: &mut BitMask256,
-        ) -> bool {
-            let mut guard = 0usize;
-            while *cur_c != dst && kinds.len() + 2 <= ACT_SAFE_CAP && guard < prob.grid.n {
-                guard += 1;
-                let d = prob.p_dir(mode, *cur_c, dst);
-                if d < 0 {
-                    return false;
-                }
-                let cu = *cur_c as usize;
-                let sc = prob.grid.step_cost[cu] as i32;
-                let fc = prob.grid.fuel_cost[cu] as i32;
-                let nb = prob.grid.neigh[cu][d as usize];
-                if nb < 0 || *cur_t + sc > prob.day_steps || *cur_f < fc {
-                    return false;
-                }
-                if *cur_t == 0 && kinds.is_empty() && sc >= 2 {
-                    mark_visit(prob, aid, *cur_c, vis_spots, vis_chains);
-                }
-                push_col_act(kinds, vals, 0, d as i32);
-                *cur_t += sc;
-                *cur_f -= fc;
-                *cur_c = nb;
-                mark_visit(prob, aid, *cur_c, vis_spots, vis_chains);
-            }
-            *cur_c == dst
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        fn finish_col(
-            prob: &SolverProblem,
-            repr: Option<&DayRepresentation>,
-            p_slot: usize,
-            mut kinds: Vec<u8>,
-            mut vals: Vec<i16>,
-            end_c: i32,
-            mut end_t: i32,
-            end_f: i32,
-            refuel_src: RefuelSource<'_>,
-            source_tag: u8,
-        ) -> Option<PatrolColumn> {
-            if !prob.is_last_day
-                && end_t < prob.day_steps
-                && prob.grid.is_road[end_c as usize] != 0
-                && prob.cell_spot[end_c as usize] < 0
-                && kinds.len() + 2 <= ACT_SAFE_CAP
-            {
-                let cu = end_c as usize;
-                let sc = prob.grid.step_cost[cu] as i32;
-                let fc = prob.grid.fuel_cost[cu] as i32;
-                if end_t + sc <= prob.day_steps && end_f - fc >= prob.starve_fuel_line.max(1) {
-                    for dir in 0..6 {
-                        let nb = prob.grid.neigh[cu][dir];
-                        if nb >= 0 && prob.grid.is_road[nb as usize] == 0 {
-                            push_col_act(&mut kinds, &mut vals, 0, dir as i32);
-                            end_t += sc;
-                            break;
-                        }
-                    }
-                }
-            }
-            if end_t < prob.day_steps {
-                push_col_act(&mut kinds, &mut vals, 1, prob.day_steps - end_t);
-            }
-            build_column_from_actions(prob, repr, p_slot, kinds, vals, refuel_src, source_tag)
-        }
-
-        #[allow(clippy::too_many_arguments)]
-        fn extend_and_emit(
-            prob: &SolverProblem,
-            repr: Option<&DayRepresentation>,
-            target_chains: &BitMask256,
-            p_slot: usize,
-            aid: usize,
-            mode: usize,
-            mut cur_c: i32,
-            mut cur_t: i32,
-            mut cur_f: i32,
-            mut kinds: Vec<u8>,
-            mut vals: Vec<i16>,
-            mut vis_spots: BitMask256,
-            mut vis_chains: BitMask256,
-            req_cell: Option<i32>,
-            source_tag: u8,
-            out: &mut Vec<PatrolColumn>,
-            deadline: Option<Instant>,
-        ) {
-            let expired = || deadline.is_some_and(|end| Instant::now() >= end);
-            if expired() {
-                return;
-            }
-            let rsrc = || match req_cell {
-                Some(rc) => RefuelSource::PlannedCell(rc),
-                None => RefuelSource::None,
-            };
-            if let Some(col) = finish_col(
-                prob,
-                repr,
-                p_slot,
-                kinds.clone(),
-                vals.clone(),
-                cur_c,
-                cur_t,
-                cur_f,
-                rsrc(),
-                source_tag,
-            ) {
-                out.push(col);
-            }
-            for _ in 0..11 {
-                let rem_s = prob.day_steps - cur_t;
-                if rem_s <= 0 || expired() {
-                    break;
-                }
-                let mut best_next: Option<(usize, usize)> = None;
-                let mut best_sc = i64::MIN;
-                for s in 0..prob.num_spots {
-                    if prob.spot_stock[s] <= 0
-                        || vis_spots.get(s as i32)
-                        || prob.agent_daily_coll[aid].get(s as i32)
-                    {
-                        continue;
-                    }
-                    let dst = prob.spot_cell[s];
-                    for m in [mode, 1usize, 0] {
-                        let ds = prob.p_steps(m, cur_c, dst);
-                        let df = prob.p_fuel(m, cur_c, dst);
-                        if ds <= 0 || ds > rem_s || df > cur_f {
-                            continue;
-                        }
-                        let ch = prob.spot_chain[s];
-                        let is_new_daily = !vis_chains.get(ch);
-                        if !is_new_daily && !prob.is_last_day && cur_f - df < prob.starve_fuel_line {
-                            continue;
-                        }
-                        let mut sc = 8_000i64 - (ds as i64) * 900 - (df as i64) * 450;
-                        if is_new_daily {
-                            sc += 450_000;
-                            if target_chains.get(ch) {
-                                sc += 4_500_000;
-                            }
-                            if !prob.match_chain_mask.get(ch) {
-                                sc += 1_200_000;
-                            }
-                        }
-                        if !prob.is_last_day && cur_f - df < prob.starve_fuel_line {
-                            let g = (prob.starve_fuel_line - (cur_f - df)) as i64;
-                            sc -= g * g * 1_800;
-                        }
-                        if sc > best_sc {
-                            best_sc = sc;
-                            best_next = Some((s, m));
-                        }
-                    }
-                }
-                let Some((s_nxt, m_nxt)) = best_next else { break };
-                let prev_c_cnt = vis_chains.popcount();
-                let dst = prob.spot_cell[s_nxt];
-                if !walk_leg(
-                    prob,
-                    aid,
-                    m_nxt,
-                    dst,
-                    &mut cur_c,
-                    &mut cur_t,
-                    &mut cur_f,
-                    &mut kinds,
-                    &mut vals,
-                    &mut vis_spots,
-                    &mut vis_chains,
-                ) {
-                    break;
-                }
-                if vis_chains.popcount() > prev_c_cnt {
-                    if let Some(col) = finish_col(
-                        prob,
-                        repr,
-                        p_slot,
-                        kinds.clone(),
-                        vals.clone(),
-                        cur_c,
-                        cur_t,
-                        cur_f,
-                        rsrc(),
-                        source_tag,
-                    ) {
-                        out.push(col);
-                    }
-                }
-            }
-        }
-
-        let mut out = Vec::new();
-        let mut r_cands = Vec::new();
-        if prob.num_tankers > 0 {
-            if prob.tanker_hub_cell >= 0 {
-                r_cands.push(prob.tanker_hub_cell);
-            }
-            for p_slot in 0..prob.num_patrols {
-                r_cands.push(prob.agent_cell[prob.patrol_ids[p_slot]]);
-            }
-            for ti in 0..prob.num_tankers {
-                r_cands.push(prob.agent_cell[prob.tanker_ids[ti]]);
-            }
-            for rci in 0..prob.relay_cnt {
-                r_cands.push(prob.relay_cells[rci]);
-            }
-            for s in 0..prob.num_spots {
-                r_cands.push(prob.spot_cell[s]);
-            }
-            r_cands.sort_unstable();
-            r_cands.dedup();
-        }
-
-        'chains: for ch in 0..prob.num_chains.min(MAX_CHAINS) {
-            if !target_chains.get(ch as i32) {
-                continue;
-            }
-            for s0 in 0..prob.num_spots {
-                if prob.spot_chain[s0] != ch as i32 || prob.spot_stock[s0] <= 0 {
-                    continue;
-                }
-                let dst0 = prob.spot_cell[s0];
-                for p_slot in 0..prob.num_patrols {
-                    if expired() {
-                        break 'chains;
-                    }
-                    let aid = prob.patrol_ids[p_slot];
-                    if prob.agent_daily_coll[aid].get(s0 as i32) {
-                        continue;
-                    }
-                    let start_c = prob.agent_cell[aid];
-                    let init_f = prob.agent_fuel[aid];
-
-                    let mut any_solo = false;
-                    for m in [0usize, 1, 3] {
-                        if expired() {
-                            break 'chains;
-                        }
-                        let ds = prob.p_steps(m, start_c, dst0);
-                        let df = prob.p_fuel(m, start_c, dst0);
-                        if ds < 0 || ds > prob.day_steps || df > init_f {
-                            continue;
-                        }
-                        let mut cur_c = start_c;
-                        let mut cur_t = 0i32;
-                        let mut cur_f = init_f;
-                        let mut kinds = Vec::with_capacity(48);
-                        let mut vals = Vec::with_capacity(48);
-                        let mut vis_spots = BitMask256::default();
-                        let mut vis_chains = BitMask256::default();
-                        if dst0 == start_c {
-                            mark_visit(prob, aid, start_c, &mut vis_spots, &mut vis_chains);
-                        } else if !walk_leg(
-                            prob,
-                            aid,
-                            m,
-                            dst0,
-                            &mut cur_c,
-                            &mut cur_t,
-                            &mut cur_f,
-                            &mut kinds,
-                            &mut vals,
-                            &mut vis_spots,
-                            &mut vis_chains,
-                        ) {
-                            continue;
-                        }
-                        any_solo = true;
-                        extend_and_emit(
-                            prob,
-                            repr,
-                            target_chains,
-                            p_slot,
-                            aid,
-                            m,
-                            cur_c,
-                            cur_t,
-                            cur_f,
-                            kinds,
-                            vals,
-                            vis_spots,
-                            vis_chains,
-                            None,
-                            source_tag,
-                            &mut out,
-                            deadline,
-                        );
-                    }
-
-                    if expired() {
-                        break 'chains;
-                    }
-
-                    // En-route 2-stop harvest (start_c -> s_mid -> dst0) for distant anchors (>= 14 steps)
-                    let ds_direct = prob.p_steps(0, start_c, dst0);
-                    if ds_direct >= 14 && ds_direct <= prob.day_steps {
-                        let mut best_mid: Option<(usize, usize)> = None;
-                        let mut best_mid_sc = i32::MAX;
-                        for s_mid in 0..prob.num_spots {
-                            if s_mid == s0
-                                || prob.spot_stock[s_mid] <= 0
-                                || prob.spot_chain[s_mid] == ch as i32
-                                || prob.agent_daily_coll[aid].get(s_mid as i32)
-                            {
-                                continue;
-                            }
-                            let c_mid = prob.spot_cell[s_mid];
-                            if c_mid == start_c || c_mid == dst0 {
-                                continue;
-                            }
-                            for m in [0usize, 1] {
-                                let d1 = prob.p_steps(m, start_c, c_mid);
-                                let d2 = prob.p_steps(m, c_mid, dst0);
-                                let f1 = prob.p_fuel(m, start_c, c_mid);
-                                let f2 = prob.p_fuel(m, c_mid, dst0);
-                                if d1 <= 0
-                                    || d2 <= 0
-                                    || d1 + d2 > prob.day_steps
-                                    || d1 + d2 > prob.p_steps(m, start_c, dst0).saturating_add(6)
-                                    || f1 + f2 > init_f
-                                {
-                                    continue;
-                                }
-                                let det_sc = (d1 + d2) * 10
-                                    - if target_chains.get(prob.spot_chain[s_mid]) {
-                                        60
-                                    } else {
-                                        0
-                                    };
-                                if det_sc < best_mid_sc {
-                                    best_mid_sc = det_sc;
-                                    best_mid = Some((s_mid, m));
-                                }
-                            }
-                        }
-                        if let Some((s_mid, m_mid)) = best_mid {
-                            let c_mid = prob.spot_cell[s_mid];
-                            let mut cur_c = start_c;
-                            let mut cur_t = 0i32;
-                            let mut cur_f = init_f;
-                            let mut kinds = Vec::with_capacity(48);
-                            let mut vals = Vec::with_capacity(48);
-                            let mut vis_spots = BitMask256::default();
-                            let mut vis_chains = BitMask256::default();
-                            if walk_leg(
-                                prob,
-                                aid,
-                                m_mid,
-                                c_mid,
-                                &mut cur_c,
-                                &mut cur_t,
-                                &mut cur_f,
-                                &mut kinds,
-                                &mut vals,
-                                &mut vis_spots,
-                                &mut vis_chains,
-                            ) && walk_leg(
-                                prob,
-                                aid,
-                                m_mid,
-                                dst0,
-                                &mut cur_c,
-                                &mut cur_t,
-                                &mut cur_f,
-                                &mut kinds,
-                                &mut vals,
-                                &mut vis_spots,
-                                &mut vis_chains,
-                            ) {
-                                extend_and_emit(
-                                    prob,
-                                    repr,
-                                    target_chains,
-                                    p_slot,
-                                    aid,
-                                    m_mid,
-                                    cur_c,
-                                    cur_t,
-                                    cur_f,
-                                    kinds,
-                                    vals,
-                                    vis_spots,
-                                    vis_chains,
-                                    None,
-                                    source_tag,
-                                    &mut out,
-                                    deadline,
-                                );
-                            }
-                        }
-                    }
-
-                    if (!any_solo || init_f < (prob.fuel_limit * 3) / 5)
-                        && prob.num_tankers > 0
-                        && !prob.tk_steps.is_empty()
-                        && prob.p_steps(0, start_c, dst0) <= prob.day_steps
-                    {
-                        let mut best_rc: Option<(i32, i32)> = None;
-                        let mut best_tot_t = INF_DIST;
-                        for &rc in &r_cands {
-                            if rc < 0 || (rc as usize) >= prob.grid.n || prob.grid.is_pond[rc as usize] != 0 {
-                                continue;
-                            }
-                            let tk_d = (0..prob.num_tankers)
-                                .map(|ti| prob.t_steps(prob.agent_cell[prob.tanker_ids[ti]], rc))
-                                .min()
-                                .unwrap_or(INF_DIST);
-                            if tk_d >= INF_DIST {
-                                continue;
-                            }
-                            let p_d1 = prob.p_steps(1, start_c, rc);
-                            let p_f1 = prob.p_fuel(1, start_c, rc);
-                            if p_d1 < 0 || p_f1 > init_f {
-                                continue;
-                            }
-                            let t_meet = 1.max(tk_d.max(p_d1));
-                            let p_d2 = prob.p_steps(0, rc, dst0);
-                            let p_f2 = prob.p_fuel(0, rc, dst0);
-                            if p_d2 < 0 || p_f2 > prob.fuel_limit || t_meet + p_d2 > prob.day_steps {
-                                continue;
-                            }
-                            if t_meet + p_d2 < best_tot_t {
-                                best_tot_t = t_meet + p_d2;
-                                best_rc = Some((rc, t_meet));
-                            }
-                        }
-                        if let Some((rc, t_meet)) = best_rc {
-                            let mut cur_c = start_c;
-                            let mut cur_t = 0i32;
-                            let mut cur_f = init_f;
-                            let mut kinds = Vec::with_capacity(48);
-                            let mut vals = Vec::with_capacity(48);
-                            let mut vis_spots = BitMask256::default();
-                            let mut vis_chains = BitMask256::default();
-                            if (rc == start_c
-                                || walk_leg(
-                                    prob,
-                                    aid,
-                                    1,
-                                    rc,
-                                    &mut cur_c,
-                                    &mut cur_t,
-                                    &mut cur_f,
-                                    &mut kinds,
-                                    &mut vals,
-                                    &mut vis_spots,
-                                    &mut vis_chains,
-                                ))
-                                && cur_t <= t_meet
-                            {
-                                if rc == start_c && prob.grid.step_cost[start_c as usize] >= 2 {
-                                    mark_visit(prob, aid, start_c, &mut vis_spots, &mut vis_chains);
-                                }
-                                if cur_t < t_meet {
-                                    push_col_act(&mut kinds, &mut vals, 1, t_meet - cur_t);
-                                    cur_t = t_meet;
-                                }
-                                cur_f = prob.fuel_limit;
-                                if walk_leg(
-                                    prob,
-                                    aid,
-                                    0,
-                                    dst0,
-                                    &mut cur_c,
-                                    &mut cur_t,
-                                    &mut cur_f,
-                                    &mut kinds,
-                                    &mut vals,
-                                    &mut vis_spots,
-                                    &mut vis_chains,
-                                ) {
-                                    extend_and_emit(
-                                        prob,
-                                        repr,
-                                        target_chains,
-                                        p_slot,
-                                        aid,
-                                        0,
-                                        cur_c,
-                                        cur_t,
-                                        cur_f,
-                                        kinds,
-                                        vals,
-                                        vis_spots,
-                                        vis_chains,
-                                        Some(rc),
-                                        source_tag,
-                                        &mut out,
-                                        deadline,
-                                    );
-                                }
-                            }
-                        }
-                    }
-
-                    // Post-Anchor Refuel: start -> dst0 -> nearest Tanker rendezvous -> harvest more chains
-                    if any_solo
-                        && prob.num_tankers > 0
-                        && !prob.tk_steps.is_empty()
-                        && dst0 != start_c
-                    {
-                        let ds0 = prob.p_steps(1, start_c, dst0);
-                        let df0 = prob.p_fuel(1, start_c, dst0);
-                        if ds0 > 0 && ds0 < prob.day_steps && df0 <= init_f && init_f - df0 < prob.safe_fuel_line.max(24) {
-                            let mut best_post_rc: Option<(i32, i32)> = None;
-                            let mut best_post_t = INF_DIST;
-                            for &rc in &r_cands {
-                                if rc < 0 || (rc as usize) >= prob.grid.n || prob.grid.is_pond[rc as usize] != 0 {
-                                    continue;
-                                }
-                                let tk_d = (0..prob.num_tankers)
-                                    .map(|ti| prob.t_steps(prob.agent_cell[prob.tanker_ids[ti]], rc))
-                                    .min()
-                                    .unwrap_or(INF_DIST);
-                                let p_d2 = prob.p_steps(1, dst0, rc);
-                                let p_f2 = prob.p_fuel(1, dst0, rc);
-                                if tk_d >= INF_DIST || p_d2 < 0 || df0 + p_f2 > init_f {
-                                    continue;
-                                }
-                                let t_meet = 1.max(tk_d.max(ds0 + p_d2));
-                                if t_meet < prob.day_steps && t_meet < best_post_t {
-                                    best_post_t = t_meet;
-                                    best_post_rc = Some((rc, t_meet));
-                                }
-                            }
-                            if let Some((rc, t_meet)) = best_post_rc {
-                                let mut cur_c = start_c;
-                                let mut cur_t = 0i32;
-                                let mut cur_f = init_f;
-                                let mut kinds = Vec::with_capacity(48);
-                                let mut vals = Vec::with_capacity(48);
-                                let mut vis_spots = BitMask256::default();
-                                let mut vis_chains = BitMask256::default();
-                                if walk_leg(
-                                    prob,
-                                    aid,
-                                    1,
-                                    dst0,
-                                    &mut cur_c,
-                                    &mut cur_t,
-                                    &mut cur_f,
-                                    &mut kinds,
-                                    &mut vals,
-                                    &mut vis_spots,
-                                    &mut vis_chains,
-                                ) && (rc == cur_c
-                                    || walk_leg(
-                                        prob,
-                                        aid,
-                                        1,
-                                        rc,
-                                        &mut cur_c,
-                                        &mut cur_t,
-                                        &mut cur_f,
-                                        &mut kinds,
-                                        &mut vals,
-                                        &mut vis_spots,
-                                        &mut vis_chains,
-                                    ))
-                                    && cur_t <= t_meet
-                                {
-                                    if cur_t < t_meet {
-                                        push_col_act(&mut kinds, &mut vals, 1, t_meet - cur_t);
-                                        cur_t = t_meet;
-                                    }
-                                    cur_f = prob.fuel_limit;
-                                    extend_and_emit(
-                                        prob,
-                                        repr,
-                                        target_chains,
-                                        p_slot,
-                                        aid,
-                                        0,
-                                        cur_c,
-                                        cur_t,
-                                        cur_f,
-                                        kinds,
-                                        vals,
-                                        vis_spots,
-                                        vis_chains,
-                                        Some(rc),
-                                        source_tag,
-                                        &mut out,
-                                        deadline,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        out
-    }
 }
+
+mod uncovered_seed;
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_chokudai_beam_generates_strict_valid_columns_on_final_m1() {
-        use crate::grid::BitMask256;
-        use crate::json::parse_json;
-        use crate::pool::{ExactSetPackingStitcher, RoutePool, SOURCE_BEAM_LOCAL};
-        use crate::repr::DayRepresentation;
-        use crate::sim::simulate_day_trace;
-        use crate::solver::SolverProblem;
-        use crate::wire::parse_match_config;
-
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
-        let fm1_s = std::fs::read_to_string(root.join("official/jp/maps/final_m1.json")).unwrap();
-        let cfg = parse_match_config(&parse_json(&fm1_s).unwrap()).unwrap();
-        let rs = vec![0i32; cfg.num_cells];
-        let mut roles = vec![0i32; cfg.num_agents];
-        roles[cfg.num_agents - 1] = 1; // 1 tanker
-        let fuels = vec![cfg.fuel_limit; cfg.num_agents];
-
-        let repr = DayRepresentation::build(
-            &cfg, &rs, None, &cfg.spot_stock, &BitMask256::default(),
-            &roles, &cfg.agent_starts, 1, None,
-        );
-        let prob = SolverProblem::from_config(
-            &cfg, &rs, None, &cfg.spot_stock, &BitMask256::default(),
-            &roles, &cfg.agent_starts, &fuels, 1, 2,
-        );
-
-        let cols = ChokudaiBeamEngine::search_patrol_columns(
-            &prob,
-            &repr,
-            &BeamConfig {
-                max_width: 32,
-                max_depth: 10,
-                time_budget_ms: 35.0,
-                seed: 2026,
-                source_tag: SOURCE_BEAM_LOCAL,
-                missed_chains_hint: BitMask256::default(),
-            },
-        );
-        assert!(!cols.is_empty(), "ChokudaiBeamEngine must produce feasible PatrolColumns");
-        let mut pool = RoutePool::new(prob.num_patrols);
-        for c in cols {
-            pool.insert(c);
-        }
-        let stitched = ExactSetPackingStitcher::stitch_best(&prob, Some(&repr), &pool, None, 20.0).unwrap();
-        let tr = simulate_day_trace(
-            &prob.grid, prob.day_steps, prob.fuel_limit, prob.num_spots, prob.num_agents,
-            &prob.cell_spot[..prob.grid.n], &prob.spot_chain[..prob.num_spots], &prob.spot_stock[..prob.num_spots],
-            &roles, &cfg.agent_starts, &fuels, None, &stitched.plan, true,
-        );
-        assert!(tr.valid, "stitched beam plan invalid err={}", tr.error_code);
-        assert!(tr.daily_chains >= 8, "expected >=8 chains from 35ms beam on final_m1, got {}", tr.daily_chains);
-    }
-
-    #[test]
-    fn test_chokudai_beam_low_fuel_one_stop_refuel_and_zero_day_steps() {
-        use crate::grid::BitMask256;
-        use crate::json::parse_json;
-        use crate::pool::{ExactSetPackingStitcher, RoutePool, SOURCE_BEAM_LOCAL};
-        use crate::repr::DayRepresentation;
-        use crate::sim::simulate_day_trace;
-        use crate::solver::SolverProblem;
-        use crate::wire::parse_match_config;
-
-        let cfg_json = parse_json(r#"{
-          "map": {
-            "width": 6,
-            "height": 1,
-            "cells": [[0, 0, 0, 0, 0, 0]]
-          },
-          "spots": [
-            {"id": 0, "x": 4, "y": 0, "brand": 0, "stocks": 1}
-          ],
-          "agents": [0, 0],
-          "daySteps": [16, 16],
-          "fuelLimits": 20,
-          "busyThreshold": 4.0,
-          "jammedThreshold": 8.0,
-          "players": 2
-        }"#).unwrap();
-        let cfg = parse_match_config(&cfg_json).unwrap();
-        let rs = vec![0i32; cfg.num_cells];
-        let roles = [0, 1];
-        let fuels = [1, 20];
-        let repr = DayRepresentation::build(
-            &cfg, &rs, None, &cfg.spot_stock, &BitMask256::default(),
-            &roles, &cfg.agent_starts, 1, None,
-        );
-        let prob = SolverProblem::from_config(
-            &cfg, &rs, None, &cfg.spot_stock, &BitMask256::default(),
-            &roles, &cfg.agent_starts, &fuels, 1, 1,
-        );
-
-        let cols = ChokudaiBeamEngine::search_patrol_columns(
-            &prob,
-            &repr,
-            &BeamConfig {
-                max_width: 16,
-                max_depth: 6,
-                time_budget_ms: 20.0,
-                seed: 77,
-                source_tag: SOURCE_BEAM_LOCAL,
-                missed_chains_hint: BitMask256::default(),
-            },
-        );
-        assert!(cols.iter().any(|c| c.need_refuel_count == 1 && c.udon_count >= 1));
-        let mut pool = RoutePool::new(prob.num_patrols);
-        for c in cols {
-            pool.insert(c);
-        }
-        let st = ExactSetPackingStitcher::stitch_best(&prob, Some(&repr), &pool, None, 10.0).unwrap();
-        let tr = simulate_day_trace(
-            &prob.grid, prob.day_steps, prob.fuel_limit, prob.num_spots, prob.num_agents,
-            &prob.cell_spot[..prob.grid.n], &prob.spot_chain[..prob.num_spots], &prob.spot_stock[..prob.num_spots],
-            &roles, &cfg.agent_starts, &fuels, None, &st.plan, true,
-        );
-        assert!(tr.valid && tr.daily_chains == 1);
-
-        // Zero day_steps guard
-        let mut cfg0 = cfg.clone();
-        cfg0.day_steps[0] = 0;
-        let repr0 = DayRepresentation::build(
-            &cfg0, &rs, None, &cfg0.spot_stock, &BitMask256::default(),
-            &roles, &cfg0.agent_starts, 1, None,
-        );
-        let prob0 = SolverProblem::from_config(
-            &cfg0, &rs, None, &cfg0.spot_stock, &BitMask256::default(),
-            &roles, &cfg0.agent_starts, &fuels, 1, 1,
-        );
-        let cols0 = ChokudaiBeamEngine::search_patrol_columns(
-            &prob0,
-            &repr0,
-            &BeamConfig {
-                max_width: 8,
-                max_depth: 4,
-                time_budget_ms: 5.0,
-                seed: 1,
-                source_tag: SOURCE_BEAM_LOCAL,
-                missed_chains_hint: BitMask256::default(),
-            },
-        );
-        for c in &cols0 {
-            assert!(c.acts_kind.is_empty());
-        }
-
-        let mut tgt = BitMask256::default();
-        tgt.set(0);
-        let expired = ChokudaiBeamEngine::seed_uncovered_chain_columns_until(
-            &prob, Some(&repr), &tgt, SOURCE_BEAM_LOCAL, Some(Instant::now()),
-        );
-        assert!(expired.is_empty(), "an expired column phase must return no work");
-        let forced = ChokudaiBeamEngine::seed_uncovered_chain_columns(
-            &prob,
-            Some(&repr),
-            &tgt,
-            SOURCE_BEAM_LOCAL,
-        );
-        assert!(
-            forced.iter().any(|c| c.chain_mask.get(0)),
-            "forced uncovered-chain seeding must cover brand 0"
-        );
-    }
-}
+mod tests;

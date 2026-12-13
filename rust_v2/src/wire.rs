@@ -574,16 +574,16 @@ fn normalize_git_path(base: &std::path::Path, raw: &str) -> std::path::PathBuf {
 }
 
 #[cfg(test)]
-fn find_bench_vn_root_in_git_ancestors(path: &std::path::Path) -> Option<std::path::PathBuf> {
+fn find_vn_maps_root_in_git_ancestors(path: &std::path::Path) -> Option<std::path::PathBuf> {
     for g_anc in path.ancestors() {
         if g_anc.file_name().is_some_and(|n| n == ".git") {
             if let Some(parent) = g_anc.parent() {
-                if parent.join(".bench").join("vn").is_dir() {
+                if parent.join("official").join("vn").join("maps").is_dir() {
                     return Some(parent.to_path_buf());
                 }
             }
         }
-        if g_anc.join(".bench").join("vn").is_dir() {
+        if g_anc.join("official").join("vn").join("maps").is_dir() {
             return Some(g_anc.to_path_buf());
         }
     }
@@ -593,7 +593,7 @@ fn find_bench_vn_root_in_git_ancestors(path: &std::path::Path) -> Option<std::pa
 #[cfg(test)]
 pub(crate) fn resolve_repo_root_from(manifest_dir: &std::path::Path) -> std::path::PathBuf {
     for anc in manifest_dir.ancestors() {
-        if anc.join(".bench").join("vn").is_dir() {
+        if anc.join("official").join("vn").join("maps").is_dir() {
             return anc.to_path_buf();
         }
     }
@@ -608,12 +608,12 @@ pub(crate) fn resolve_repo_root_from(manifest_dir: &std::path::Path) -> std::pat
                         if commondir_file.is_file() {
                             if let Ok(common_raw) = std::fs::read_to_string(&commondir_file) {
                                 let common = normalize_git_path(&gitdir, common_raw.trim());
-                                if let Some(found) = find_bench_vn_root_in_git_ancestors(&common) {
+                                if let Some(found) = find_vn_maps_root_in_git_ancestors(&common) {
                                     return found;
                                 }
                             }
                         }
-                        if let Some(found) = find_bench_vn_root_in_git_ancestors(&gitdir) {
+                        if let Some(found) = find_vn_maps_root_in_git_ancestors(&gitdir) {
                             return found;
                         }
                     }
@@ -683,7 +683,7 @@ mod tests {
     #[test]
     fn test_load_all_real_mock_vn_and_jp_configs() {
         let root = test_repo_root();
-        let mock_s = std::fs::read_to_string(root.join(".bench/vn/mock_contest_maps.json")).unwrap();
+        let mock_s = std::fs::read_to_string(root.join("official/vn/maps/mock_contest_maps.json")).unwrap();
         let mock_j = crate::json::parse_json(&mock_s).unwrap();
         let arr = mock_j.get("maps").unwrap().as_arr().unwrap();
         assert_eq!(arr.len(), 8);
@@ -739,8 +739,8 @@ mod tests {
     fn test_repo_root_resolves_worktree_gitdir_file() {
         let real_repo = test_repo_root();
         assert!(
-            real_repo.join(".bench").join("vn").is_dir(),
-            "test_repo_root() must locate .bench/vn (got {})",
+            real_repo.join("official").join("vn").join("maps").is_dir(),
+            "test_repo_root() must locate official/vn/maps (got {})",
             real_repo.display()
         );
         let uniq = std::time::SystemTime::now()
@@ -764,6 +764,6 @@ mod tests {
         let resolved = resolve_repo_root_from(&probe_rust_v2);
         let _ = std::fs::remove_dir_all(&probe_root);
         assert_eq!(resolved, real_repo);
-        assert!(resolved.join(".bench").join("vn").is_dir());
+        assert!(resolved.join("official").join("vn").join("maps").is_dir());
     }
 }

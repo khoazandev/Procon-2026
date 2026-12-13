@@ -158,6 +158,13 @@ impl BitMask256 {
         self.w[2] |= rhs.w[2];
         self.w[3] |= rhs.w[3];
     }
+    #[inline(always)]
+    pub fn contains_all(&self, subset: &BitMask256) -> bool {
+        (self.w[0] & subset.w[0]) == subset.w[0]
+            && (self.w[1] & subset.w[1]) == subset.w[1]
+            && (self.w[2] & subset.w[2]) == subset.w[2]
+            && (self.w[3] & subset.w[3]) == subset.w[3]
+    }
 }
 
 impl std::ops::BitOrAssign for BitMask256 {
@@ -384,6 +391,26 @@ pub fn compute_sssp_mode(
         g, src, |u, _, v| sssp_edge_weight(g, u, v, mode_kind, road_pen, spot_bonus),
         out_steps, out_fuel, out_first_dir,
     );
+}
+
+/// Minimum fuel from each cell to each other cell, using the simulator's origin cost.
+pub(crate) fn build_fuel_distances(grid: &GridInfo) -> Vec<i32> {
+    let n = grid.n;
+    let mut distances = vec![INF_DIST; n * n];
+    let mut scratch = SsspScratch::new(n);
+    let mut steps = vec![0; n];
+    let mut first_dir = vec![-1; n];
+    for from in 0..n {
+        scratch.compute(
+            grid,
+            from,
+            |u, _, _| u64::from(grid.fuel_cost[u]),
+            &mut steps,
+            &mut distances[from * n..(from + 1) * n],
+            &mut first_dir,
+        );
+    }
+    distances
 }
 
 pub fn build_base_chain_dist(
