@@ -40,7 +40,7 @@ docs/           tài liệu thuật toán, kết quả, nhật ký nghiên cứu
 - [docs/algorithm.md](docs/algorithm.md): thuật toán
 - [docs/results.md](docs/results.md): kết quả
 - [docs/llm-strategy.md](docs/llm-strategy.md): cách làm việc với LLM agent
-- [docs/research-log.md](docs/research-log.md): nhật ký nghiên cứu
+- [docs/research-log.md](docs/research-log.md): nhật ký nghiên cứu (ý tưởng đã nhận, cờ đã loại và hướng nghiên cứu còn mở)
 - [tools/bench/README.md](tools/bench/README.md), [tools/contest/README.md](tools/contest/README.md)
 - [AGENTS.md](AGENTS.md): hướng dẫn cho agent
 
@@ -94,7 +94,7 @@ docs/           algorithm, results, research log
 - [docs/algorithm.md](docs/algorithm.md): algorithm
 - [docs/results.md](docs/results.md): results
 - [docs/llm-strategy.md](docs/llm-strategy.md): working with LLM agents
-- [docs/research-log.md](docs/research-log.md): research log
+- [docs/research-log.md](docs/research-log.md): research log (adopted ideas, rejected experiments, and open research directions)
 - [tools/bench/README.md](tools/bench/README.md), [tools/contest/README.md](tools/contest/README.md)
 - [AGENTS.md](AGENTS.md): agent guide (Vietnamese)
 
