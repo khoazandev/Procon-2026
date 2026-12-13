@@ -5,9 +5,9 @@ Nguồn và cách dùng. **Khi code và tài liệu trong thư mục này mâu t
 | Đường dẫn | Nguồn | Dùng để |
 |---|---|---|
 | `vn/2026_Procon_Problem_VI.pdf`, `_EN.pdf` | olp.vn/procon-pmmn/procon | Đề Procon Việt Nam 2026, giống NAPROCK 18 về luật |
-| `vn/openapi.json` | https://hexudon.hairbui76.id.vn/openapi.json | API của server tập luyện Việt Nam |
-| `vn/maps/practice_maps.json` | https://hexudon.hairbui76.id.vn | Bản đồ server tập luyện Việt Nam, đã bỏ tên và mã đội |
-| `vn/maps/mock_contest_maps.json` | https://hexudon.hairbui76.id.vn | Bản đồ server thi thử Việt Nam, đã bỏ tên và mã đội |
+| `vn/openapi.json` | server tập luyện Việt Nam (`/openapi.json`) | API của server tập luyện Việt Nam |
+| `vn/maps/practice_maps.json` | server tập luyện Việt Nam | Bản đồ server tập luyện Việt Nam, đã bỏ tên và mã đội |
+| `vn/maps/mock_contest_maps.json` | server tập luyện Việt Nam | Bản đồ server thi thử Việt Nam, đã bỏ tên và mã đội |
 | `jp/docs/qa*.txt`, `qa_action_detail.*` | procon.gr.jp, phần hỏi đáp Q1–Q62 | Ngữ nghĩa từng bước, thứ tự xử lý, các trường hợp biên |
 | `jp/docs/format.*`, `config_json.md`, `api_redoc.html` | procon.gr.jp | Định dạng JSON và API của Nhật |
 | `jp/maps/*.json` | procon.gr.jp, dữ liệu đề vòng chung kết 2026 | 15 bản đồ thật cùng 3 bản đồ tham khảo, dùng làm bộ benchmark |

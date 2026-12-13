@@ -171,7 +171,7 @@ function Invoke-Game([string]$gid) {
         if ($ClusterBind) { $rmArgs += @("-ClusterBind", "`"$ClusterBind`"") }
         if ($usePeer -and -not $NoEngine) { $rmArgs += @("-Peer", "`"$usePeer`"") }
         if ($NoEngine) { $rmArgs += "-NoEngine" }
-        if ($Url) { $rmArgs += @("-Url", "`"$Url`"") }
+        if ($base) { $rmArgs += @("-Url", "`"$base`"") }
         $t0 = (Get-Date).AddSeconds(-1)
         $p = Start-Process -FilePath "powershell.exe" -ArgumentList $rmArgs -NoNewWindow -PassThru
         $killAt = if ($startsAt -gt 0) { $endAt + 90 } else { [double]::MaxValue }

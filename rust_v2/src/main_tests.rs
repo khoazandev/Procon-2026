@@ -50,7 +50,7 @@ fn test_cli_arg_parsing_all_subcommands() {
         "--server",
         "vn",
         "--url",
-        "https://hexudon.hairbui76.id.vn",
+        "https://vn.example.org",
         "--token",
         "t",
         "--game-id",
@@ -64,7 +64,7 @@ fn test_cli_arg_parsing_all_subcommands() {
         CliCommand::Play(PlayArgs {
             server: ServerKind::Vn,
             auth: AuthArgs {
-                url: Some("https://hexudon.hairbui76.id.vn".to_string()),
+                url: Some("https://vn.example.org".to_string()),
                 token: Some("t".to_string()),
                 ..AuthArgs::default()
             },

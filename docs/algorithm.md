@@ -129,7 +129,7 @@ HEXUDON là bộ giải Rust thuần (`std`, không crate ngoài) cho bài toán
 
 | Biến môi trường | Mặc định | Tác dụng và nơi đọc (`rust_v2/src/...`) |
 |---|---|---|
-| `HEXUDON_URL` | URL VN dựng sẵn | URL máy chủ VN nếu không truyền `--url` (`main.rs`). |
+| `HEXUDON_URL` | Không đặt (bắt buộc với VN) | URL máy chủ VN nếu không truyền `--url` hoặc `url=` trong tệp tài khoản (`main.rs`). |
 | `HEXUDON_TOKEN` | Không đặt | Token xác thực JP/VN nếu không truyền `--token` (`main.rs`). |
 | `HEXUDON_USER` | Không đặt | Tên đăng nhập tài khoản VN khi không dùng token (`main.rs`). |
 | `HEXUDON_PASS` | Không đặt | Mật khẩu tài khoản VN khi không dùng token (`main.rs`). |

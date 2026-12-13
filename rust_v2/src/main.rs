@@ -12,8 +12,6 @@ use hexudon_v2::http_client::{
 };
 use hexudon_v2::json::{parse_json, to_json_string, JsonVal};
 
-const VN_DEFAULT_URL: &str = "https://hexudon.hairbui76.id.vn";
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ServerKind {
     Jp,
@@ -825,7 +823,9 @@ fn vn_session(a: &AuthArgs) -> Result<VnSession, String> {
             .or_else(|| std::env::var(env).ok().filter(|s| !s.is_empty()))
             .or_else(|| file.get(key).cloned())
     };
-    let url = pick(&a.url, "HEXUDON_URL", "url").unwrap_or_else(|| VN_DEFAULT_URL.to_string());
+    let url = pick(&a.url, "HEXUDON_URL", "url").ok_or_else(|| {
+        format!("missing VN server URL: pass --url, set HEXUDON_URL or add url= to {}", path.display())
+    })?;
     let token = match pick(&a.token, "HEXUDON_TOKEN", "token") {
         Some(t) => t,
         None => {
